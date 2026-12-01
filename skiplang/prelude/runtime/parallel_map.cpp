@@ -29,6 +29,7 @@ struct ParallelMapWorker {
   std::exception_ptr error;
   int64_t start = 0;
   int64_t end = 0;
+  double busy_ms = 0;
   ~ParallelMapWorker() {
     SKIP_release_Obstack(arena);
   }
@@ -74,12 +75,16 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
       in_parallel_map = true;
       parallel_map_worker_id = i + 1;
       SKIP_new_Obstack();
+      const auto worker_started = std::chrono::steady_clock::now();
       try {
         worker.results =
             sk_parallel_map_evaluate(job, worker.start, worker.end);
       } catch (...) {
         worker.error = std::current_exception();
       }
+      worker.busy_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - worker_started)
+                           .count();
       worker.arena = SKIP_detach_Obstack();
       in_parallel_map = false;
       parallel_map_worker_id = 0;
@@ -119,14 +124,24 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   }
   if (profile) {
     const auto done = std::chrono::steady_clock::now();
-    fprintf(
-        stderr,
-        "PARALLEL_MAP rows=%lld workers=%lld compute_ms=%.3f transfer_ms=%.3f "
-        "retain=%d\n",
-        (long long)count, (long long)workers,
-        std::chrono::duration<double, std::milli>(computed - started).count(),
-        std::chrono::duration<double, std::milli>(done - computed).count(),
-        (int)retain_arenas);
+    const double compute_ms =
+        std::chrono::duration<double, std::milli>(computed - started).count();
+    double busy_sum = 0, busy_min = state[0].busy_ms, busy_max = 0;
+    for (auto& worker : state) {
+      busy_sum += worker.busy_ms;
+      busy_min = std::min(busy_min, worker.busy_ms);
+      busy_max = std::max(busy_max, worker.busy_ms);
+    }
+    // idle_ms: worker time spent waiting for the slowest worker of the batch
+    // (or for thread startup), i.e. what dynamic scheduling could recover.
+    fprintf(stderr,
+            "PARALLEL_MAP rows=%lld workers=%lld compute_ms=%.3f "
+            "transfer_ms=%.3f retain=%d busy_min_ms=%.3f busy_max_ms=%.3f "
+            "idle_ms=%.3f\n",
+            (long long)count, (long long)workers, compute_ms,
+            std::chrono::duration<double, std::milli>(done - computed).count(),
+            (int)retain_arenas, busy_min, busy_max,
+            compute_ms * workers - busy_sum);
   }
   return results;
 }
