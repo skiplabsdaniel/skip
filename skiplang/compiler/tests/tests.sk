@@ -209,27 +209,48 @@ private fun splitModuleName(moduleName: String): (String, String) {
 // Discover @exptest-annotated functions. These are present when all
 // test .sk files are compiled into this binary (i.e. when `tests` is
 // not set in Skargo.toml, so Skargo auto-discovers all files in tests/).
+//
+// The macro body is expanded once per @exptest function (about a thousand),
+// into a single function that the frontend typechecks as one unit. Keep each
+// expansion to a single call so that function stays small.
 private macro fun addExpTestFunctions(
   tests: mutable Map<String, mutable Vector<T.Test>>,
 ): readonly Set<String> {
   coveredModules = mutable Set[];
   #forEachFunction (@exptest, #function, #functionName) {
-    // #functionName is "ModuleName.main"
-    testFn = #function;
-    (moduleName, _testName) = #functionName.splitFirst(".");
-    coveredModules.insert(moduleName);
-    (suite, testName) = splitModuleName(moduleName);
-    tests
-      .getOrAdd(suite, () -> mutable Vector[])
-      .push(
-        T.Test{
-          name => testName,
-          func => untracked () ~>
-            T.expectStdout(testFn, `tests/${suite}/${testName}.exp`),
-        },
-      );
+    addExpTestFunction(
+      tests,
+      coveredModules,
+      ExpTestFn(#function),
+      #functionName,
+    )
   };
   coveredModules
+}
+
+// A parameter of type `untracked () ~> void` cannot be captured by the test's
+// `~>` closure, but a field of an immutable object can.
+private class ExpTestFn(run: untracked () ~> void)
+
+private fun addExpTestFunction(
+  tests: mutable Map<String, mutable Vector<T.Test>>,
+  coveredModules: mutable Set<String>,
+  testFn: ExpTestFn,
+  functionName: String,
+): void {
+  // functionName is "ModuleName.main"
+  (moduleName, _testName) = functionName.splitFirst(".");
+  coveredModules.insert(moduleName);
+  (suite, testName) = splitModuleName(moduleName);
+  tests
+    .getOrAdd(suite, () -> mutable Vector[])
+    .push(
+      T.Test{
+        name => testName,
+        func => untracked () ~>
+          T.expectStdout(testFn.run, `tests/${suite}/${testName}.exp`),
+      },
+    )
 }
 
 private fun incrementalFrontendErrors(): void {
