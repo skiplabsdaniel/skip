@@ -165,7 +165,22 @@ fun parallelMapEvaluate(
   start: Int,
   end: Int,
 ): Array<ParallelOutcome> {
-  Array::fillBy(end - start, i -> job.evaluate(start + i))
+  if (Environ.varOpt("SKSTORE_PARALLEL_PROFILE").isNone()) {
+    return Array::fillBy(end - start, i -> job.evaluate(start + i))
+  };
+  Array::fillBy(end - start, i -> {
+    started = Time.time_ns();
+    outcome = job.evaluate(start + i);
+    ms = (Time.time_ns() - started) / 1000000;
+    if (ms >= 1000) {
+      print_error_ln(
+        `PARALLEL_ROW_SLOW dir=${job.parent.dirName} key=${job.keys[
+          start + i,
+        ]} ms=${ms}`,
+      )
+    };
+    outcome
+  })
 }
 
 @cpp_export("sk_parallel_map_results_create")
