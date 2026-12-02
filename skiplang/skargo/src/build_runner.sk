@@ -108,6 +108,9 @@ mutable class BuildRunner(
   fingerprint_dir: String,
   hashes: Map<Unit, UInt128>,
   skc_identity: String,
+  // In check mode, print the skc command of each checked root instead of
+  // running it (see print_skc_command).
+  print_skc_commands: Bool,
   fingerprints: mutable Map<Unit, UInt128> = mutable Map[],
   build_script_outputs: mutable Map<Unit, BuildScriptOutput> = mutable Map[],
   mutable checking: Bool = false,
@@ -116,7 +119,10 @@ mutable class BuildRunner(
   // must still emit its .sklib, so it compiles fully instead of `--check`.
   mutable sklib_needed: mutable Map<Unit, Bool> = mutable Map[],
 ) {
-  static fun create(bctx: BuildContext): mutable BuildRunner {
+  static fun create(
+    bctx: BuildContext,
+    print_skc_commands: Bool = false,
+  ): mutable BuildRunner {
     host_layout = Layout::create(bctx, "host", "dev");
     target_layout_dest = bctx.build_config.requested_arch match {
     | None() -> "host"
@@ -145,6 +151,7 @@ mutable class BuildRunner(
       fingerprint_dir,
       hashes.chill(),
       compute_skc_identity(bctx.target_data.skc.cmd),
+      print_skc_commands,
     )
   }
 
@@ -278,7 +285,7 @@ mutable class BuildRunner(
   mutable fun compile(check: Bool = false, jobs: Int = 1): void {
     this.!checking = check;
     this.!sklib_needed = this.compute_sklib_needed(check);
-    if (jobs > 1) {
+    if (jobs > 1 && !this.print_skc_commands) {
       this.compile_parallel(this.build_plan(), check, jobs)
     } else {
       this.compile_serial(this.build_plan(), check)
@@ -306,6 +313,11 @@ mutable class BuildRunner(
         unit.target.kind is BinTarget _ &&
         this.bctx.roots.contains(unit)
       ) {
+        continue
+      };
+
+      if (this.print_skc_commands && this.checks_unit(unit, check)) {
+        this.print_skc_command(unit);
         continue
       };
 
@@ -826,6 +838,41 @@ mutable class BuildRunner(
     this.post_skc(unit, separate_link, p)
   }
 
+  // Print the `skc --check` command of `unit` as one JSON line on stdout:
+  // {"target", "cwd", "env", "args"}, where `args` starts with the skc
+  // executable. The --init/--data state database is left out: the caller
+  // keeps its own, e.g. a language server checking edited sources.
+  private mutable fun print_skc_command(unit: Unit): void {
+    (skc, _) = this.skc_cmd(unit, /* check = */ true);
+    args = mutable Vector<String>[];
+    argv = skc.get_argv();
+    i = 0;
+    while (i < argv.size()) {
+      if (argv[i] == "--init" || argv[i] == "--data") {
+        !i = i + 2
+      } else {
+        args.push(argv[i]);
+        !i = i + 1
+      }
+    };
+    print_string(
+      JSON.Object[
+        "target" => JSON.String(unit.target.name),
+        "cwd" => JSON.String(skc.get_cwd().default(unit.pkg.root())),
+        "env" => JSON.Object::createFromItems(
+          skc
+            .get_env()
+            .items()
+            .map(kv -> (kv.i0, JSON.String(kv.i1)))
+            .collect(Array),
+        ),
+        "args" => JSON.Array::createFromItems(
+          args.map(arg -> JSON.String(arg)).collect(Array),
+        ),
+      ].encode(),
+    )
+  }
+
   // Removes `unit`'s state.db and switches `skc` to create a fresh one.
   private mutable fun discard_state_db(
     unit: Unit,
@@ -960,9 +1007,9 @@ mutable class BuildRunner(
       | _ -> false
       };
       !is_wasm &&
-        unit.target.kind is (BinTarget _
-        | TestTarget _
-        | LibTarget(LibraryTypeCdylib()))
+        unit.target.kind is (
+          BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
+        )
     };
 
     if (separate_link) {

@@ -31,7 +31,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 
 | Command | Alias | Key Flags & Behavior |
 | --- | --- | --- |
-| `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable). Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
+| `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable), `--print-skc-command`. Type-checks lib + tests; emits `.sklib` for lib deps. `--print-skc-command` builds what the checked roots depend on, then prints each root's `skc --check` command instead of running it, one JSON line per root on stdout: `{"target", "cwd", "env", "args"}` (`args[0]` is the skc executable; the `--init`/`--data` state database is omitted for the caller to supply). Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
 | `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |

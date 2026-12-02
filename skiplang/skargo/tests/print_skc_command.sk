@@ -1,0 +1,69 @@
+module alias T = SKTest;
+
+module SkargoPrintSkcCommandTests;
+
+const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+private fun write_file(path: String, contents: String): void {
+  _ = system(`mkdir -p ${Path.dirname(path)}`);
+  FileSystem.writeTextFile(path, contents)
+}
+
+// `skargo check --print-skc-command` builds the dependencies, then prints the
+// skc check command of the root instead of running it, without the state
+// database, so that a caller such as a language server can run it with its
+// own. It prints the command again when everything is fresh.
+@test
+fun test_check_prints_skc_command(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
+    Environ.current_exe()
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  root = Path.join(kManifestDir, "target", "it-print-skc-command");
+  _ = system(`rm -rf ${root}`);
+  write_file(
+    Path.join(root, "Skargo.toml"),
+    `[package]\nname = "printcmd"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+  );
+  // A type error: the check itself must not run.
+  write_file(
+    Path.join(root, "src/lib.sk"),
+    "module PrintCmd;\nfun value(): Int { \"text\" }\nmodule end;\n",
+  );
+
+  print = () -> {
+    System.popen{
+      args => Array[skargo, "check", "--print-skc-command"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(root),
+    }.fromSuccess()
+  };
+  for (_ in Range(0, 2)) {
+    p = print();
+    T.expectTrue(p.success(), p.stderr);
+    lines = p.stdout.trim().split("\n").collect(Array);
+    T.expectEq(lines.size(), 1, p.stdout);
+    command = JSON.decode(lines[0]).expectObject();
+    T.expectEq(command.getString("target"), "lib");
+    T.expectEq(command.getString("cwd"), root);
+    T.expectEq(
+      command.getObject("env").getString("SKARGO_PKG_NAME"),
+      "printcmd",
+    );
+    args = command.getArray("args").value.map(arg -> arg.expectString());
+    T.expectTrue(args.contains("--check"), p.stdout);
+    T.expectTrue(args.contains("src/lib.sk"), p.stdout);
+    T.expectFalse(args.contains("--init") || args.contains("--data"), p.stdout);
+    // The dependencies the command links against were built.
+    std_sklib = args
+      .find(arg -> arg.startsWith("std="))
+      .fromSome(p.stdout)
+      .splitFirst("=").i1;
+    T.expectTrue(FileSystem.exists(std_sklib), std_sklib)
+  }
+}
+
+module end;

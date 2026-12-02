@@ -23,7 +23,13 @@ fun check(): (Cli.Command, (GlobalContext, Cli.ParseResults) ~> void) {
           .about("Directory for all generated artifacts"),
       )
       .args(kProfileArgs)
-      .arg(kSkcOptArg),
+      .arg(kSkcOptArg)
+      .arg(
+        Cli.Arg::bool("print-skc-command").about(
+          "Build what the checked targets depend on, then print their skc " +
+            "check commands as JSON lines instead of running them",
+        ),
+      ),
     execCheck,
   )
 }
@@ -43,7 +49,10 @@ fun execCheck(gctx: GlobalContext, args: Cli.ParseResults): void {
   bctx = create_bctx(gctx, ws, opts);
   withTimer(
     () -> {
-      build_runner = BuildRunner::create(bctx);
+      build_runner = BuildRunner::create(
+        bctx,
+        args.getBool("print-skc-command"),
+      );
       build_runner.compile(/* check = */ true)
     },
     t ->
