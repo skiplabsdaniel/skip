@@ -103,6 +103,7 @@ class Diagnostics{
     root: String,
     sources: mutable SourceLines,
     relatedInformation: Bool,
+    paths: PathMappings = PathMappings(),
   ): Diagnostics {
     byPath = mutable Map<String, mutable Vector<JSON.Value>>[];
     unlocated = mutable Vector<String>[];
@@ -146,7 +147,7 @@ class Diagnostics{
                 tracePath = absolute(trace.path);
                 JSON.Object[
                   "location" => JSON.Object[
-                    "uri" => JSON.String(pathToUri(tracePath)),
+                    "uri" => JSON.String(paths.toClient(tracePath)),
                     "range" => lspRange(tracePath, trace.range),
                   ],
                   "message" => JSON.String(trace.message),

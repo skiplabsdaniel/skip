@@ -38,6 +38,41 @@ fun fileUris(): void {
 }
 
 @test
+fun pathMappings(): void {
+  T.expectEq(Sklsp.clientPath("C:\\Users\\me\\proj\\"), "c:/Users/me/proj");
+  T.expectEq(Sklsp.clientPath("/c:/Users/me"), "c:/Users/me");
+  T.expectEq(Sklsp.clientPath("/home/me/proj"), "/home/me/proj");
+  T.expectTrue(Sklsp.PathMapping::fromString("x").isNone());
+  windows = Sklsp.PathMappings(
+    Array[
+      Sklsp.PathMapping::fromString(
+        "C:\\Users\\me\\proj=/mnt/c/Users/me/proj/",
+      ).fromSome(),
+    ],
+  );
+  T.expectEq(
+    windows.toServer("file:///c%3A/Users/me/proj/src/a.sk"),
+    Some("/mnt/c/Users/me/proj/src/a.sk"),
+  );
+  T.expectEq(
+    windows.toServer("file:///C:/Users/me/proj"),
+    Some("/mnt/c/Users/me/proj"),
+  );
+  // Only whole path components match.
+  T.expectEq(
+    windows.toServer("file:///c%3A/Users/me/project/a.sk"),
+    Some("/c:/Users/me/project/a.sk"),
+  );
+  T.expectEq(
+    windows.toClient("/mnt/c/Users/me/proj/src/a.sk"),
+    "file:///c%3A/Users/me/proj/src/a.sk",
+  );
+  // Paths outside the mappings are unchanged.
+  T.expectEq(windows.toClient("/opt/skip/std.sk"), "file:///opt/skip/std.sk");
+  T.expectEq(Sklsp.PathMappings().toServer("file:///a/b"), Some("/a/b"))
+}
+
+@test
 fun utf16Columns(): void {
   // U+1F600 takes two UTF-16 code units.
   line = Some("a\U0001F600b");
@@ -425,6 +460,47 @@ fun editedDocuments(): void {
   );
   // The last valid text is not parsed again.
   T.expectEq(toolchain.parsed.collect(Array), Array["valid", "SYNTAX"])
+}
+
+// With a path mapping from the client, the server checks its own paths and
+// publishes the client's URIs.
+@test
+fun serverPathMappings(): void {
+  toolchain = fakeToolchain(
+    Array[
+      Sklsp.CheckResult(
+        false,
+        "{\"message\": \"Bad type\", \"traces\": [{\"file\": " +
+          "\"src/a.sk\", \"range\": null, \"message\": \"Bad type\"}], " +
+          "\"fix\": null}",
+      ),
+    ],
+  );
+  server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
+  _ = exchange(
+    server,
+    request(
+      1,
+      "initialize",
+      "{\"rootUri\": \"file:///c%3A/proj\", \"initializationOptions\": " +
+        "{\"pathMappings\": [{\"client\": \"c:/proj\", " +
+        "\"server\": \"/mnt/c/proj\"}]}}",
+    ),
+  );
+  _ = exchange(
+    server,
+    document("textDocument/didOpen", "/c%3A/proj/src/a.sk", "valid"),
+  );
+  T.expectEq(toolchain.resolved[0].i0, "/mnt/c/proj");
+  T.expectEq(
+    toolchain.checked.map(check -> check.i2).collect(Array),
+    Array[Array[("/mnt/c/proj/src/a.sk", "valid")]],
+  );
+  (published, _) = exchange(server, notify("textDocument/didSave"));
+  T.expectTrue(
+    published[0].contains("\"uri\": \"file:///c%3A/proj/src/a.sk\""),
+    published[0],
+  )
 }
 
 module end;

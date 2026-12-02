@@ -24,6 +24,15 @@ fun main(): void {
         .about("skfmt executable used to parse edited documents"),
     )
     .arg(
+      Cli.Arg::string("path-mapping")
+        .repeatable()
+        .value_name("CLIENT=SERVER")
+        .about(
+          "Map the client's paths under CLIENT to the server's under SERVER, " +
+            "e.g. c:/Users/me/proj=/mnt/c/Users/me/proj",
+        ),
+    )
+    .arg(
       Cli.Arg::string("target-dir")
         .value_name("PATH")
         .about(
@@ -46,7 +55,21 @@ fun main(): void {
 
   skargo = args.getString("skargo");
   server = mutable Server(
-    Options{targetDir => args.maybeGetString("target-dir")},
+    Options{
+      targetDir => args.maybeGetString("target-dir"),
+      pathMappings => args
+        .getArray("path-mapping", Some(Array[]))
+        .map(mapping ->
+          PathMapping::fromString(mapping) match {
+          | Some(parsed) -> parsed
+          | None() ->
+            print_error(
+              `Invalid --path-mapping: ${mapping} (expected CLIENT=SERVER)`,
+            );
+            skipExit(1)
+          }
+        ),
+    },
     mutable SystemToolchain(skargo, args.getString("skfmt")),
   );
   reader = mutable IO.BufferedReader(IO.stdin());

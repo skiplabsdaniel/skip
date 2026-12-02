@@ -14,8 +14,79 @@ fun uriToPath(uri: String): ?String {
   Some(percentDecode(rest))
 }
 
+// A Windows path such as `c:/x` gets the leading `/` of `file:///c%3A/x`.
 fun pathToUri(path: String): String {
-  "file://" + percentEncode(path)
+  "file://" + (if (path.startsWith("/")) "" else "/") + percentEncode(path)
+}
+
+// A prefix of the client's paths and the corresponding prefix of the
+// server's, when they see the sources at different places, e.g. VS Code on
+// Windows (`c:/Users/me/proj`) and the server in WSL (`/mnt/c/Users/me/proj`).
+class PathMapping(client: String, server: String) {
+  // Parse `CLIENT=SERVER`.
+  static fun fromString(mapping: String): ?PathMapping {
+    (client, server) = mapping.splitLast("=");
+    if (client.isEmpty() || server.isEmpty()) None() else {
+      Some(PathMapping(clientPath(client), server.stripSuffix("/")))
+    }
+  }
+}
+
+class PathMappings(mappings: Array<PathMapping> = Array[]) {
+  // The server's path of a client URI.
+  fun toServer(uri: String): ?String {
+    uriToPath(uri).map(path -> {
+      client = clientPath(path);
+      this.mappings.findMap(mapping ->
+        replacePrefix(client, mapping.client, mapping.server)
+      ).default(path)
+    })
+  }
+
+  // The client's URI of a server path.
+  fun toClient(path: String): String {
+    pathToUri(
+      this.mappings.findMap(mapping ->
+        replacePrefix(path, mapping.server, mapping.client)
+      ).default(path),
+    )
+  }
+}
+
+// Normalize a client path: `/` separators, no `/` before a drive letter, and
+// a lower case drive letter, as VS Code writes them.
+fun clientPath(path: String): String {
+  slashes = path.replace("\\", "/");
+  chars = slashes.chars();
+  withoutSlash = if (chars.size() >= 3 && chars[0] == '/' && chars[2] == ':') {
+    slashes.stripPrefix("/")
+  } else {
+    slashes
+  };
+  driveChars = withoutSlash.chars();
+  normalized = if (driveChars.size() >= 2 && driveChars[1] == ':') {
+    drive = driveChars[0].toString();
+    drive.lowercase() + withoutSlash.stripPrefix(drive)
+  } else {
+    withoutSlash
+  };
+  normalized.stripSuffix("/")
+}
+
+// `path` with `prefix` replaced by `replacement`, if `prefix` is `path` or
+// one of its parent directories.
+private fun replacePrefix(
+  path: String,
+  prefix: String,
+  replacement: String,
+): ?String {
+  if (path == prefix) {
+    Some(replacement)
+  } else if (path.startsWith(prefix + "/")) {
+    Some(replacement + path.stripPrefix(prefix))
+  } else {
+    None()
+  }
 }
 
 private fun percentDecode(text: String): String {

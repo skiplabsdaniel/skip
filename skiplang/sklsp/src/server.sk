@@ -10,7 +10,10 @@
 
 module Sklsp;
 
-class Options{targetDir: ?String = None()}
+class Options{
+  targetDir: ?String = None(),
+  pathMappings: Array<PathMapping> = Array[],
+}
 
 const kDocumentNotifications: Array<String> = Array[
   "textDocument/didOpen",
@@ -32,6 +35,7 @@ mutable class Server(
   private mutable commands: ?Array<SkcCommand> = None(),
   private mutable targetDir: ?String = None(),
   private mutable relatedInformation: Bool = false,
+  private mutable paths: PathMappings = PathMappings(),
   private mutable shutdownRequested: Bool = false,
   // Paths with published diagnostics, to clear them once fixed.
   private mutable published: Set<String> = Set[],
@@ -119,8 +123,37 @@ mutable class Server(
       | Some(JSON.String(value)) -> Some(value)
       | _ -> None()
       };
+    // The client's mappings take precedence over the command line's.
+    clientMappings = fields.maybeGet("initializationOptions") match {
+    | Some(JSON.Object(options)) ->
+      options.maybeGet("pathMappings") match {
+      | Some(JSON.Array(mappings)) ->
+        mappings
+          .map(mapping ->
+            mapping match {
+            | JSON.Object(entry) ->
+              (
+                stringField(entry, "client"),
+                stringField(entry, "server"),
+              ) match {
+              | (Some(client), Some(server)) ->
+                PathMapping::fromString(`${client}=${server}`)
+              | _ -> None()
+              }
+            | _ -> None()
+            }
+          )
+          .filterNone()
+          .collect(Array)
+      | _ -> Array[]
+      }
+    | _ -> Array[]
+    };
+    this.!paths = PathMappings(
+      clientMappings.concat(this.options.pathMappings),
+    );
     root = stringField(fields, "rootUri")
-      .flatMap(uri -> uriToPath(uri))
+      .flatMap(uri -> this.paths.toServer(uri))
       .default(stringField(fields, "rootPath").default(getcwd()));
     this.!root = Some(root);
     this.!targetDir = Some(
@@ -158,7 +191,7 @@ mutable class Server(
     document = nested(params, Array["textDocument"]);
     document
       .flatMap(d -> d.maybeGetString("uri"))
-      .flatMap(uri -> uriToPath(uri)) match {
+      .flatMap(uri -> this.paths.toServer(uri)) match {
     | None() -> void
     | Some(path) ->
       method match {
@@ -259,14 +292,15 @@ mutable class Server(
           .collect(Map),
       ),
       this.relatedInformation,
+      this.paths,
     );
     messages = mutable Vector<JSON.Value>[];
     for (path => items in diagnostics.byPath) {
-      messages.push(publish(path, items))
+      messages.push(publish(this.paths.toClient(path), items))
     };
     for (path in this.published) {
       if (!diagnostics.byPath.containsKey(path)) {
-        messages.push(publish(path, Array[]))
+        messages.push(publish(this.paths.toClient(path), Array[]))
       }
     };
     this.!published = diagnostics.byPath.keys().collect(Set);
@@ -290,11 +324,11 @@ mutable class Server(
   }
 }
 
-private fun publish(path: String, diagnostics: Array<JSON.Value>): JSON.Value {
+private fun publish(uri: String, diagnostics: Array<JSON.Value>): JSON.Value {
   notification(
     "textDocument/publishDiagnostics",
     JSON.Object[
-      "uri" => JSON.String(pathToUri(path)),
+      "uri" => JSON.String(uri),
       "diagnostics" => JSON.Array::createFromItems(diagnostics),
     ],
   )
