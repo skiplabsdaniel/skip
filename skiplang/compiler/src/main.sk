@@ -71,6 +71,14 @@ fun main(): void {
     .arg(Cli.Arg::bool("canonize-paths").negatable())
     .arg(Cli.Arg::bool("check").about("Run the front end only."))
     .arg(
+      Cli.Arg::string("query")
+        .value_name("KIND:FILE:LINE:COLUMN")
+        .about(
+          "With --check, answer a source query as JSON on stdout: hover, " +
+            "definition or references at a 0-based position.",
+        ),
+    )
+    .arg(
       Cli.Arg::string("source-override")
         .repeatable()
         .value_name("PATH=FILE")

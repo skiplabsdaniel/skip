@@ -1,0 +1,487 @@
+// Source queries on the typed program, for tools such as a language server:
+// the type at a position (hover), the declaration of the name at a position
+// (definition), and the occurrences of that name (references).
+//
+// `skc --check --query KIND:FILE:LINE:COLUMN` answers with one JSON object
+// on stdout, with 0-based positions whose columns count Unicode scalar
+// values, as in `--error-format=json`.
+
+module alias T = SkipTypedAst;
+module alias N = SkipNamedAst;
+
+module SkipQuery;
+
+base class Kind {
+  children =
+  | Hover()
+  | Definition()
+  | References()
+
+  static fun fromString(name: String): ?Kind {
+    name match {
+    | "hover" -> Some(Hover())
+    | "definition" -> Some(Definition())
+    | "references" -> Some(References())
+    | _ -> None()
+    }
+  }
+}
+
+class Query(kind: Kind, path: String, line: Int, column: Int) {
+  // Parse `KIND:FILE:LINE:COLUMN`; FILE may contain `:`.
+  static fun fromString(query: String): ?Query {
+    parts = query.split(":").collect(Array);
+    if (parts.size() < 4) return None();
+    n = parts.size();
+    (
+      Kind::fromString(parts[0]),
+      parts[n - 2].toIntOption(),
+      parts[n - 1].toIntOption(),
+    ) match {
+    | (Some(kind), Some(line), Some(column)) if (line >= 0 && column >= 0) ->
+      Some(
+        Query(
+          kind,
+          Path.resolve(parts.slice(1, n - 2).join(":")),
+          line,
+          column,
+        ),
+      )
+    | _ -> None()
+    }
+  }
+}
+
+// What a name designates. Locals are renamed uniquely within their
+// definition (`x!3`), which `def` identifies.
+base class Target uses Hashable, Equality {
+  children =
+  | TFun(name: String)
+  | TClass(name: String)
+  | TConst(name: String)
+  | TMember(className: String, member: String)
+  | TLocal(def: String, name: String)
+}
+
+// A name, or an expression, at a source range.
+class Occurrence{
+  pos: FileRange,
+  target: ?Target,
+  declaration: Bool,
+  type: ?N.Type_,
+}
+
+mutable class Collector(
+  context: mutable SKStore.Context,
+  occurrences: mutable Vector<Occurrence> = mutable Vector[],
+  mutable currentDef: String = "",
+  members: mutable Map<(String, String), String> = mutable Map[],
+) {
+  mutable fun add(
+    pos: FileRange,
+    target: ?Target,
+    declaration: Bool,
+    type: ?N.Type_,
+  ): void {
+    this.occurrences.push(Occurrence{pos, target, declaration, type})
+  }
+
+  mutable fun local(binding: T.Binding, declaration: Bool): void {
+    (type, (pos, name), _) = binding;
+    this.add(pos, Some(TLocal(this.currentDef, name)), declaration, Some(type))
+  }
+
+  // The class that declares `member` as seen on `className`: inherited
+  // members are declared by an ancestor.
+  mutable fun member(className: String, member: String): Target {
+    declaring = this.members.maybeGet((className, member)) match {
+    | Some(cached) -> cached
+    | None() ->
+      found = classDef(this.context, className) match {
+      | Some(c) ->
+        c.methods.maybeGetNoPos(member).map(m -> m.source.i1) match {
+        | Some(methodSource) -> methodSource
+        | None() ->
+          c.fields
+            .maybeGetNoPos(member)
+            .map(f -> f.source.i1)
+            .default(className)
+        }
+      | None() -> className
+      };
+      this.members![(className, member)] = found;
+      found
+    };
+    TMember(declaring, member)
+  }
+
+  mutable fun visitor(): mutable T.Visitor<mutable Collector> {
+    mutable T.Visitor{
+      state => this,
+      onExpr => Array[
+        (collector, expr) -> {
+          collector.expr(expr);
+          expr
+        },
+      ],
+      onType => Array[
+        (collector, type) -> {
+          collector.type(type);
+          type
+        },
+      ],
+      onPattern => Array[
+        (collector, pattern) -> {
+          collector.pattern(pattern);
+          pattern
+        },
+      ],
+      onMethod_def => Array[],
+    }
+  }
+
+  mutable fun expr(expr: T.Expr): void {
+    (type, (pos, e)) = expr;
+    e match {
+    | T.Fun((namePos, name), _) ->
+      this.add(namePos, Some(TFun(name)), false, Some(type))
+    | T.Local((namePos, name)) ->
+      this.add(namePos, Some(TLocal(this.currentDef, name)), false, Some(type))
+    | T.Const((namePos, name)) ->
+      this.add(namePos, Some(TConst(name)), false, Some(type))
+    | T.Object((namePos, name), _, _)
+    | T.Classname((namePos, name)) ->
+      this.add(namePos, Some(TClass(name)), false, Some(type))
+    | T.Dot(info)
+    | T.StaticDot(info) ->
+      this.add(
+        info.field.i0,
+        Some(this.member(info.source.i1, info.field.i1)),
+        false,
+        Some(type),
+      )
+    | T.Bind(binding, _, _) -> this.local(binding, true)
+    | T.Lambda(params, _, _, _) -> params.each(p -> this.local(p, true))
+    | T.Assign((_, (namePos, name)), _) ->
+      this.add(namePos, Some(TLocal(this.currentDef, name)), false, None())
+    | _ -> void
+    };
+    this.add(pos, None(), false, Some(type))
+  }
+
+  // A class named in a type. Inferred types keep the position where the type
+  // was written, so the same occurrence can be seen several times.
+  mutable fun type(type: N.Type_): void {
+    type.i1 match {
+    | N.Tapply(_, (namePos, name), _) if (namePos != FileRange.none) ->
+      this.add(namePos, Some(TClass(name)), false, None())
+    | _ -> void
+    }
+  }
+
+  mutable fun pattern(pattern: T.Pattern): void {
+    (_, (_, p)) = pattern;
+    p match {
+    | T.Pat_var(binding)
+    | T.Pat_as(_, binding) ->
+      this.local(binding, true)
+    | T.Pat_type(T.Tid_object((namePos, name)), _, _) ->
+      this.add(namePos, Some(TClass(name)), false, None())
+    | _ -> void
+    }
+  }
+
+  mutable fun parameters(params: Parameters<T.Parameter>): void {
+    params.each(p ->
+      this.add(
+        p.name.i0,
+        Some(TLocal(this.currentDef, p.name.i1)),
+        true,
+        Some(p.type),
+      )
+    )
+  }
+
+  mutable fun def(def: T.Def): void {
+    visitor = this.visitor();
+    def match {
+    | T.DFun(f) ->
+      this.!currentDef = f.name.i1;
+      this.add(f.name.i0, Some(TFun(f.name.i1)), true, None());
+      this.parameters(f.params);
+      _ = visitor.visitFun_def(f)
+    | T.DConst(c) ->
+      this.!currentDef = c.name.i1;
+      this.add(c.name.i0, Some(TConst(c.name.i1)), true, Some(c.type));
+      c.value.each(v -> _ = visitor.visitExpr(v))
+    | T.DClass(c) ->
+      this.!currentDef = c.name.i1;
+      this.add(c.name.i0, Some(TClass(c.name.i1)), true, None());
+      c.params.each(params ->
+        params.params.each(p ->
+          if (params.source.i1 == c.name.i1) {
+            this.add(
+              p.name.i0,
+              Some(TMember(c.name.i1, p.name.i1)),
+              true,
+              Some(p.type),
+            )
+          }
+        )
+      );
+      for ((name, m) in c.methods.itemsNoPos()) {
+        // Inherited methods are declared, and checked, by their source.
+        if (m.source.i1 != c.name.i1) continue;
+        this.!currentDef = `${c.name.i1}::${name}`;
+        this.add(m.name.i0, Some(TMember(c.name.i1, name)), true, None());
+        this.parameters(m.params);
+        _ = visitor.visitMethod_def(m)
+      };
+      for ((name, k) in c.consts.itemsNoPos()) {
+        if (k.source.map(s -> s.i1 != c.name.i1).default(false)) continue;
+        this.!currentDef = `${c.name.i1}::${name}`;
+        this.add(k.name.i0, Some(TMember(c.name.i1, name)), true, Some(k.type));
+        k.value.each(v -> _ = visitor.visitExpr(v))
+      }
+    }
+  }
+}
+
+fun classDef(context: mutable SKStore.Context, name: String): ?T.Class_def {
+  SkipTyping.dir.getArray(context, SKStore.SID(name)).find(_ -> true) match {
+  | Some(SkipTyping.DefFile(T.DClass(c))) -> Some(c)
+  | _ -> None()
+  }
+}
+
+// The typed definitions of the files for which `select` holds.
+private fun defs(
+  context: mutable SKStore.Context,
+  select: FileCache.InputSource -> Bool,
+): Array<T.Def> {
+  SkipTyping.dir.items(context)
+    .flatMap(item -> item.i1)
+    .map(file -> file.value)
+    .filter(def -> select(defPos(def).file))
+    .collect(Array)
+}
+
+private fun defPos(def: T.Def): FileRange {
+  def match {
+  | T.DFun(f) -> f.name.i0
+  | T.DClass(c) -> c.name.i0
+  | T.DConst(c) -> c.name.i0
+  }
+}
+
+// Resolves positions, and narrows qualified names (`Mod.foo`, `C::bar`) to
+// their last identifier, which a rename replaces.
+mutable class Positions(
+  context: mutable SKStore.Context,
+  symbols: mutable Map<
+    FileCache.InputSource,
+    Map<SourcePositions.Symbol, Position>,
+  > = mutable Map[],
+  lines: mutable Map<FileCache.InputSource, Array<String>> = mutable Map[],
+) {
+  mutable fun range(pos: FileRange): TextRange {
+    pos.range.resolve(
+      if (pos.range.start.symbol.isEmpty() && pos.range.end.symbol.isEmpty()) {
+        Map[]
+      } else {
+        this.symbols.getOrAdd(pos.file, () ->
+          SourcePositions.dir.getArray(this.context, pos.file)[0].value
+        )
+      },
+    )
+  }
+
+  // The range of the name itself within the range of its occurrence, e.g.
+  // `Square` in `Geo.Square(3)`: its first occurrence as an identifier on
+  // the first line.
+  mutable fun nameRange(pos: FileRange, name: String): TextRange {
+    range = this.range(pos);
+    short = name.splitLast(".").i1.splitLast("::").i1.splitFirst("!").i0;
+    lines = this.lines.getOrAdd(pos.file, () ->
+      FileCache.fileDir.getArray(this.context, pos.file)[0]
+        .value.split("\n")
+        .collect(Array)
+    );
+    line = range.start.line();
+    lines.maybeGet(line) match {
+    | None() -> range
+    | Some(text) ->
+      chars = text.chars();
+      size = short.length();
+      start = min(range.start.column(), chars.size());
+      end = if (range.end.line() == line) {
+        min(range.end.column(), chars.size())
+      } else {
+        chars.size()
+      };
+      isIdent = (i: Int) ->
+        i >= 0 &&
+          i < chars.size() &&
+          {
+            code = chars[i].code();
+            code == 95 ||
+              Chars.isDigitCode(code) ||
+              (code >= 65 && code <= 90) ||
+              (code >= 97 && code <= 122)
+          };
+      Range(start, max(start, end - size + 1)).find(i ->
+        String::fromChars(chars.slice(i, i + size).collect(Array)) == short &&
+          !isIdent(i - 1) &&
+          !isIdent(i + size)
+      ) match {
+      | Some(i) ->
+        TextRange.create(
+          Position.create(line, i),
+          Position.create(line, i + size),
+        )
+      | None() -> range
+      }
+    }
+  }
+}
+
+private fun contains(range: TextRange, line: Int, column: Int): Bool {
+  point = Position.create(line, column);
+  range.start <= point && point <= range.end
+}
+
+private fun size(range: TextRange): (Int, Int) {
+  (
+    range.end.line() - range.start.line(),
+    range.end.column() - range.start.column(),
+  )
+}
+
+private fun rangeJSON(range: TextRange): JSON.Value {
+  position = (p: Position) ->
+    JSON.Object[
+      "line" => JSON.IntNumber(p.line()),
+      "column" => JSON.IntNumber(p.column()),
+    ];
+  JSON.Object["start" => position(range.start), "end" => position(range.end)]
+}
+
+private fun targetName(target: Target): String {
+  target match {
+  | TFun(name)
+  | TClass(name)
+  | TConst(name)
+  | TLocal(_, name) ->
+    name
+  | TMember(_, member) -> member
+  }
+}
+
+// Answer `query` from the typed definitions in `context`.
+fun run(
+  context: mutable SKStore.Context,
+  query: Query,
+  package: ?String,
+): JSON.Value {
+  positions = mutable Positions(context);
+  inFile = mutable Collector(context);
+  defs(context, file -> file.path == query.path).each(def -> inFile.def(def));
+  // The smallest name, else expression, at the position.
+  located = inFile.occurrences
+    .map(o -> (o, positions.range(o.pos)))
+    .filter(entry -> contains(entry.i1, query.line, query.column))
+    .collect(Array);
+  smallest = (candidates: Array<(Occurrence, TextRange)>) ->
+    candidates.minBy(entry ~> size(entry.i1)).map(entry -> entry.i0);
+  name = smallest(
+    located.filter(entry -> entry.i0.target.isSome()).collect(Array),
+  );
+  location = (o: Occurrence) ->
+    JSON.Object[
+      "file" => JSON.String(o.pos.file.path),
+      "range" => rangeJSON(
+        positions.nameRange(o.pos, targetName(o.target.fromSome())),
+      ),
+    ];
+  query.kind match {
+  | Hover() ->
+    (name match {
+    | Some(o) -> Some(o)
+    | None() -> smallest(located)
+    }).flatMap(o -> o.type.map(type -> (o, type))) match {
+    | None() -> JSON.Null()
+    | Some((o, type)) ->
+      JSON.Object[
+        "type" => JSON.String(SkipTypes.to_string(None(), SortedMap[], type)),
+        "range" => rangeJSON(positions.range(o.pos)),
+      ]
+    }
+  | Definition() ->
+    name.flatMap(o -> o.target) match {
+    | None() -> JSON.Null()
+    | Some(target) ->
+      declarations = target match {
+      | TLocal _ -> inFile.occurrences.collect(Array)
+      | _ ->
+        // A global declaration is in the definition its name keys.
+        declaring = mutable Collector(context);
+        key = target match {
+        | TFun(n)
+        | TClass(n)
+        | TConst(n) ->
+          n
+        | TMember(c, _) -> c
+        | TLocal(d, _) -> d
+        };
+        SkipTyping.dir.getArray(context, SKStore.SID(key)).each(file ->
+          declaring.def(file.value)
+        );
+        declaring.occurrences.collect(Array)
+      };
+      JSON.Array::createFromItems(
+        declarations
+          .filter(o -> o.declaration && o.target == Some(target))
+          .map(location),
+      )
+    }
+  | References() ->
+    name.flatMap(o -> o.target) match {
+    | None() -> JSON.Null()
+    | Some(target) ->
+      everywhere = mutable Collector(context);
+      // A local is only used in its file; others are looked up in the
+      // package's files.
+      defs(context, file ->
+        file.path == query.path ||
+          (!(target is TLocal _) && file.pkg_opt == package)
+      ).each(def -> everywhere.def(def));
+      // An occurrence seen several times counts once, as a declaration if it
+      // is one.
+      seen = mutable Map<(String, TextRange), Occurrence>[];
+      for (o in everywhere.occurrences) {
+        if (o.target == Some(target)) {
+          key = (o.pos.file.path, positions.range(o.pos));
+          if (!seen.maybeGet(key).map(s -> s.declaration).default(false)) {
+            seen![key] = o
+          }
+        }
+      };
+      JSON.Array::createFromItems(
+        seen
+          .values()
+          .map(o ->
+            JSON.Object[
+              "file" => JSON.String(o.pos.file.path),
+              "range" => rangeJSON(
+                positions.nameRange(o.pos, targetName(target)),
+              ),
+              "declaration" => JSON.Bool(o.declaration),
+            ]
+          )
+          .collect(Array),
+      )
+    }
+  }
+}
+
+module end;

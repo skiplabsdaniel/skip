@@ -871,11 +871,13 @@ fun getOrInitializeBackend(
     (context, writer, key, values) ~> {
       conf = values.first.value;
 
-      throwIfFrontendErrors(context);
-
+      // A check reports the frontend errors after the update (see
+      // compilerPipeline), so that a query can be answered first.
       if (conf.check) {
         return void;
       };
+
+      throwIfFrontendErrors(context);
 
       if (conf.emit == "sklib") {
         // Native archive/preamble contents are filesystem inputs to packaging.
@@ -2012,6 +2014,7 @@ fun compilerPipeline(
           }
         },
       );
+      config.query.each(query -> answerQuery(context, config, query));
       throwIfFrontendErrors(context);
       progressOpt = context.getGlobal(specializationProgressKey);
       progressOpt match {
@@ -2107,6 +2110,21 @@ fun compilerPipeline(
   } else {
     steps
   }
+}
+
+const queryDoneKey: String = "COMPILER_QUERY_DONE";
+
+// Answer `query` once, before the frontend errors abort the check: the
+// definitions without errors are typed.
+fun answerQuery(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+  query: SkipQuery.Query,
+): void {
+  if (context.getGlobal(queryDoneKey).isSome()) return void;
+  context.setGlobal(queryDoneKey, SKStore.IntFile(1));
+  print_string(SkipQuery.run(context, query, config.lib_name).encode());
+  flushStdout()
 }
 
 // The number of leading pipeline steps that only prepare the compile:

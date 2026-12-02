@@ -60,6 +60,8 @@ class Config{
   // --source-override: the file to read instead of an input, by the input's
   // absolute path.
   source_overrides: Map<String, String> = Map[],
+  // --query: answered after typing, with --check.
+  query: ?SkipQuery.Query = None(),
   direct_dependencies: Array<String>,
   dependencies: Map<String, (String, Sklib.Metadata)>,
   exportedFunctions: UnorderedSet<String>,
@@ -159,6 +161,20 @@ class Config{
       }
     };
     input_files = input_files_vec.collect(Array);
+    query = results.maybeGetString("query").map(text ->
+      SkipQuery.Query::fromString(text) match {
+      | Some(parsed) if (results.getBool("check")) -> parsed
+      | Some _ ->
+        print_error("--query requires --check\n");
+        skipExit(1)
+      | None() ->
+        print_error(
+          `Invalid --query: ${text} (expected KIND:FILE:LINE:COLUMN, ` +
+            `KIND being hover, definition or references)\n`,
+        );
+        skipExit(1)
+      }
+    );
     source_overrides = mutable Map<String, String>[];
     for (override in results.getArray("source-override", Some(Array[]))) {
       (path, file) = override.splitFirst("=");
@@ -329,6 +345,7 @@ class Config{
       optConfig,
       input_files,
       source_overrides => source_overrides.chill(),
+      query,
       direct_dependencies,
       dependencies,
       exportedFunctions,
@@ -437,6 +454,7 @@ class Config{
   fun backendConfig(): this {
     this with {
       source_overrides => Map[],
+      query => None(),
       dependencies => this.dependencies.map((_, dep) ->
         (
           dep.i0,

@@ -281,6 +281,119 @@ private fun skfmtJsonErrors(): void {
   T.expectTrue(invalid.stderr.contains("Invalid --error-format: xml"))
 }
 
+// --query answers source queries from the typed definitions, even when
+// other definitions have errors.
+private fun sourceQueries(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  FileSystem.writeTextFile(
+    source,
+    "module Geo;\n" +
+      "\n" +
+      "base class Shape {\n" +
+      "  fun area(): Int;\n" +
+      "  fun twice(): Int { this.area() * 2 }\n" +
+      "}\n" +
+      "\n" +
+      "class Square(side: Int) extends Shape {\n" +
+      "  fun area(): Int { this.side * this.side }\n" +
+      "}\n" +
+      "\n" +
+      "fun total(shapes: Array<Shape>): Int {\n" +
+      "  sum = 0;\n" +
+      "  for (s in shapes) {\n" +
+      "    !sum = sum + s.twice()\n" +
+      "  };\n" +
+      "  sum\n" +
+      "}\n" +
+      "\n" +
+      "module end;\n" +
+      "\n" +
+      "fun main(): void {\n" +
+      "  sq = Geo.Square(3);\n" +
+      "  print_string(Geo.total(Array[sq]).toString());\n" +
+      "  _ = sq.side\n" +
+      "}\n" +
+      "\n" +
+      "fun broken(): Int { \"error elsewhere\" }\n",
+  );
+  // The answer, with ranges as `line:column-line:column`, `*` marking
+  // declarations.
+  ask = (kind: String, line: Int, column: Int) -> {
+    p = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--check",
+          source,
+          "--query",
+          `${kind}:${source}:${line}:${column}`,
+        ],
+      ),
+    ).fromSuccess();
+    // The check still fails on `broken`.
+    T.expectEq(p.exitcode(), 2, p.stderr);
+    range = (r: JSON.Object) -> {
+      start = r.getObject("start");
+      end = r.getObject("end");
+      `${start.getInt("line")}:${start.getInt("column")}-` +
+        `${end.getInt("line")}:${end.getInt("column")}`
+    };
+    JSON.decode(p.stdout.trim()) match {
+    | JSON.Null() -> "null"
+    | JSON.Object(fields) ->
+      hover = JSON.Object(fields);
+      `${hover.getString("type")} ${range(hover.getObject("range"))}`
+    | JSON.Array(locations) ->
+      locations
+        .map(value -> {
+          location = value.expectObject();
+          T.expectEq(location.getString("file"), source);
+          range(location.getObject("range")) +
+            if (location.maybeGetBool("declaration").default(false)) "*" else ""
+        })
+        .collect(Array)
+        .sorted()
+        .join(" ")
+    | other -> invariant_violation(`Unexpected answer: ${other}`)
+    }
+  };
+  try {
+    T.expectEq(ask("hover", 12, 2), "Int 12:2-12:5");
+    T.expectEq(ask("hover", 22, 2), "Geo.Square 22:2-22:4");
+    // An inherited method is declared by its base class.
+    T.expectEq(ask("definition", 14, 20), "4:6-4:11");
+    T.expectEq(ask("definition", 23, 20), "11:4-11:9");
+    T.expectEq(ask("definition", 24, 9), "7:13-7:17");
+    T.expectEq(ask("definition", 13, 12), "11:10-11:16");
+    T.expectEq(
+      ask("references", 12, 2),
+      "12:2-12:5* 14:11-14:14 14:5-14:8 16:2-16:5",
+    );
+    // Qualified names and constructor calls narrow to the name itself.
+    T.expectEq(ask("references", 7, 8), "22:11-22:17 7:6-7:12*");
+    T.expectEq(ask("references", 11, 5), "11:4-11:9* 23:19-23:24");
+    T.expectEq(
+      ask("references", 7, 14),
+      "24:9-24:13 7:13-7:17* 8:25-8:29 8:37-8:41",
+    );
+    T.expectEq(ask("hover", 1, 0), "null");
+
+    invalid = System.subprocess(
+      kSkcDispatch.concat(Array["skc", source, "--query", "bad"]),
+    ).fromSuccess();
+    T.expectEq(invalid.exitcode(), 1, invalid.stderr);
+    T.expectTrue(invalid.stderr.contains("Invalid --query: bad"))
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir])
+}
+
 // --source-override checks an input with the contents of another file, e.g.
 // a document being edited, while diagnostics still name the input.
 private fun sourceOverride(): void {
@@ -4857,6 +4970,7 @@ untracked fun main(): void {
       },
       T.Test{name => "json_error_format", func => () ~> jsonErrorFormat()},
       T.Test{name => "source_override", func => () ~> sourceOverride()},
+      T.Test{name => "source_queries", func => () ~> sourceQueries()},
       T.Test{
         name => "check_keeps_dependencies_on_errors",
         func => () ~> checkKeepsDependenciesOnErrors(),
