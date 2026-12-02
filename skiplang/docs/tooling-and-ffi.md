@@ -135,11 +135,13 @@ skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 
 ### `sklsp` (language server, `skiplang/sklsp/`)
 
-LSP over stdin/stdout. Once the client is initialized and on every `textDocument/didSave` (no unsaved buffers yet), it publishes the diagnostics of `skc --check --error-format=json`, run directly with its own `--init`/`--data` state. The skc commands come from `skargo check --print-skc-command`, run in the workspace root, which also builds the dependencies; they are resolved again after `Skargo.toml` is saved, or after a failed resolution.
+LSP over stdin/stdout, with full document synchronization. It publishes the diagnostics of `skc --check --error-format=json`, run directly with its own `--init`/`--data` state, once the client is initialized and after documents are opened, changed, saved or closed. Changes already received are handled before checking, so a burst of edits leads to one check.
 
-- **Flags**: `--skargo <PATH>` (default `skargo`), `--target-dir <PATH>` (default `<root>/target/sklsp`: the dependencies skargo builds, and the skc states in `state/<target>.db`, apart from the build's), `-V`/`--version`. The client's `initializationOptions.targetDir` overrides `--target-dir`.
+- **Commands**: from `skargo check --print-skc-command`, run in the workspace root, which also builds the dependencies; resolved again after `Skargo.toml` is saved, or after a failed resolution.
+- **Edited documents**: each open document is parsed with `skfmt --error-format=json`. If it parses, skc checks its text through `--source-override` and it becomes the document's last valid text; otherwise its syntax errors are published for it and skc checks its last valid text (or the file on disk), so other files keep up-to-date diagnostics.
+- **Flags**: `--skargo <PATH>` (default `skargo`), `--skfmt <PATH>` (default `skfmt`), `--target-dir <PATH>` (default `<root>/target/sklsp`: the dependencies skargo builds, the skc states in `state/<target>.db` and the documents' scratch copies in `buffers/`, apart from the build's), `-V`/`--version`. The client's `initializationOptions.targetDir` overrides `--target-dir`.
 - **Root**: `rootUri` (only `file:` URIs), else `rootPath`, else the server's working directory.
-- **Positions**: skc columns (Unicode scalar values) are converted to UTF-16 code units from the file on disk. Errors without source position, or a failed check without skc errors, are shown with `window/showMessage`.
+- **Positions**: skc columns (Unicode scalar values) are converted to UTF-16 code units from the document's text, or the file on disk. Errors without source position, or a failed check without skc errors, are shown with `window/showMessage`.
 
 ---
 

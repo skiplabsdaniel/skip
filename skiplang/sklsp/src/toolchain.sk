@@ -57,11 +57,24 @@ mutable base class Toolchain {
     targetDir: String,
   ): Result<Array<SkcCommand>, String>;
 
-  // Run `command` with its incremental state in `stateFile`.
-  mutable fun check(command: SkcCommand, stateFile: String): CheckResult;
+  // The syntax errors of `text`, the edited contents of `path`, reported
+  // against `path`. Scratch files go in `targetDir`.
+  mutable fun syntaxErrors(
+    path: String,
+    text: String,
+    targetDir: String,
+  ): Array<SkcError>;
+
+  // Run `command` with its incremental state in `targetDir`, reading each
+  // `(path, text)` of `overrides` instead of the file at `path`.
+  mutable fun check(
+    command: SkcCommand,
+    targetDir: String,
+    overrides: Array<(String, String)>,
+  ): CheckResult;
 }
 
-mutable class SystemToolchain(skargo: String) extends Toolchain {
+mutable class SystemToolchain(skargo: String, skfmt: String) extends Toolchain {
   mutable fun resolve(
     root: String,
     targetDir: String,
@@ -89,17 +102,61 @@ mutable class SystemToolchain(skargo: String) extends Toolchain {
     }
   }
 
-  mutable fun check(command: SkcCommand, stateFile: String): CheckResult {
-    _ = System.subprocess(Array["mkdir", "-p", Path.dirname(stateFile)]);
+  mutable fun syntaxErrors(
+    path: String,
+    text: String,
+    targetDir: String,
+  ): Array<SkcError> {
+    file = writeScratch(targetDir, path, "edited", text);
+    System.popen{args => Array[this.skfmt, "--error-format=json", file]} match {
+    | Success(p) if (!p.success()) ->
+      parseSkcErrors(p.stderr).map(error ->
+        error with {
+          traces => error.traces.map(trace ->
+            if (trace.path == file) trace with {path} else trace
+          ),
+        }
+      )
+    // Without skfmt, skc reports the syntax errors itself.
+    | _ -> Array[]
+    }
+  }
+
+  mutable fun check(
+    command: SkcCommand,
+    targetDir: String,
+    overrides: Array<(String, String)>,
+  ): CheckResult {
+    stateFile = Path.join(targetDir, "state", command.target + ".db");
+    mkdirs(Path.dirname(stateFile));
+    // Only the inputs of the command can be overridden.
+    inputs = command.args
+      .filter(arg -> arg.endsWith(".sk"))
+      .map(arg -> Path.resolve(command.cwd, arg))
+      .collect(Set);
+    overrideArgs = overrides
+      .filter(override -> inputs.contains(override.i0))
+      .map(override -> {
+        (path, text) = override;
+        `--source-override=${path}=${writeScratch(
+          targetDir,
+          path,
+          "checked",
+          text,
+        )}`
+      })
+      .collect(Array);
     run = (init: Bool) ->
       System.popen{
-        args => command.args.concat(
-          Array[
-            "--error-format=json",
-            if (init) "--init" else "--data",
-            stateFile,
-          ],
-        ),
+        args => command.args
+          .concat(overrideArgs)
+          .concat(
+            Array[
+              "--error-format=json",
+              if (init) "--init" else "--data",
+              stateFile,
+            ],
+          ),
         env => command.env,
         cwd => Some(command.cwd),
       };
@@ -116,6 +173,27 @@ mutable class SystemToolchain(skargo: String) extends Toolchain {
       CheckResult(false, `Could not run ${command.args[0]}: ${err}`)
     }
   }
+}
+
+// Write `text` to a scratch file for `path` and return the file's path.
+private fun writeScratch(
+  targetDir: String,
+  path: String,
+  kind: String,
+  text: String,
+): String {
+  dir = Path.join(targetDir, "buffers");
+  mkdirs(dir);
+  file = Path.join(
+    dir,
+    `${hash(path).toStringHex()}.${kind}.${Path.basename(path)}`,
+  );
+  FileSystem.writeTextFile(file, text);
+  file
+}
+
+private fun mkdirs(dir: String): void {
+  _ = System.subprocess(Array["mkdir", "-p", dir])
 }
 
 module end;

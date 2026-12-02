@@ -111,12 +111,17 @@ private fun notify(method: String, params: String = "{}"): String {
   `{"jsonrpc": "2.0", "method": "${method}", "params": ${params}}`
 }
 
-// A toolchain that records its calls and replays canned results.
+// A toolchain that records its calls and replays canned results. A text
+// containing SYNTAX has a syntax error.
 mutable class FakeToolchain(
   resolutions: mutable Vector<Result<Array<Sklsp.SkcCommand>, String>>,
   outputs: mutable Vector<Sklsp.CheckResult>,
   resolved: mutable Vector<(String, String)> = mutable Vector[],
-  checked: mutable Vector<(String, String)> = mutable Vector[],
+  // (target, targetDir, overrides) of each check.
+  checked: mutable Vector<
+    (String, String, Array<(String, String)>),
+  > = mutable Vector[],
+  parsed: mutable Vector<String> = mutable Vector[],
 ) extends Sklsp.Toolchain {
   mutable fun resolve(
     root: String,
@@ -129,12 +134,34 @@ mutable class FakeToolchain(
     result
   }
 
+  mutable fun syntaxErrors(
+    path: String,
+    text: String,
+    _targetDir: String,
+  ): Array<Sklsp.SkcError> {
+    this.parsed.push(text);
+    if (!text.contains("SYNTAX")) return Array[];
+    Array[
+      Sklsp.SkcError{
+        message => "Expected identifier",
+        traces => Array[
+          Sklsp.SkcTrace{
+            path,
+            range => Some((Sklsp.SkcPosition(0, 1), Sklsp.SkcPosition(0, 2))),
+            message => "Expected identifier",
+          },
+        ],
+      },
+    ]
+  }
+
   mutable fun check(
     command: Sklsp.SkcCommand,
-    stateFile: String,
+    targetDir: String,
+    overrides: Array<(String, String)>,
   ): Sklsp.CheckResult {
     result = this.outputs[min(this.checked.size(), this.outputs.size() - 1)];
-    this.checked.push((command.target, stateFile));
+    this.checked.push((command.target, targetDir, overrides));
     result
   }
 }
@@ -158,6 +185,15 @@ private fun fakeToolchain(
     Vector::mcreateFromItems(resolutions),
     Vector::mcreateFromItems(outputs),
   )
+}
+
+// Handle `body`, then run the check it made pending, if any.
+private fun exchange(
+  server: mutable Sklsp.Server,
+  body: String,
+): (Array<String>, ?Int) {
+  (messages, exitCode) = server.handle(body);
+  (messages.concat(server.check()).map(message -> message.encode()), exitCode)
 }
 
 @test
@@ -184,10 +220,7 @@ fun serverLifecycle(): void {
     ],
   );
   server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
-  handle = (body: String) -> {
-    (messages, exitCode) = server.handle(body);
-    (messages.map(message -> message.encode()), exitCode)
-  };
+  handle = (body: String) -> exchange(server, body);
 
   // Requests fail before `initialize`.
   (early, _) = handle(request(1, "textDocument/hover"));
@@ -215,7 +248,7 @@ fun serverLifecycle(): void {
   );
   T.expectEq(
     toolchain.checked.collect(Array),
-    Array[("lib", "/root/target/sklsp/state/lib.db")],
+    Array[("lib", "/root/target/sklsp", Array<(String, String)>[])],
   );
   T.expectEq(published.size(), 2);
   T.expectTrue(
@@ -274,17 +307,18 @@ fun manifestChanges(): void {
     ],
   );
   server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
-  _ = server.handle(request(1, "initialize", "{\"rootPath\": \"/root\"}"));
-  _ = server.handle(notify("initialized"));
-  (failed, _) = server.handle(
+  _ = exchange(server, request(1, "initialize", "{\"rootPath\": \"/root\"}"));
+  _ = exchange(server, notify("initialized"));
+  (failed, _) = exchange(
+    server,
     notify(
       "textDocument/didSave",
       "{\"textDocument\": {\"uri\": \"file:///root/Skargo.toml\"}}",
     ),
   );
   T.expectEq(failed.size(), 1);
-  T.expectTrue(failed[0].encode().contains("failed to parse manifest"));
-  _ = server.handle(notify("textDocument/didSave"));
+  T.expectTrue(failed[0].contains("failed to parse manifest"));
+  _ = exchange(server, notify("textDocument/didSave"));
   T.expectEq(toolchain.resolved.size(), 3);
   T.expectEq(
     toolchain.checked.map(check -> check.i0).collect(Array),
@@ -306,8 +340,8 @@ fun targetDirOptions(): void {
   targetDir = (options: Sklsp.Options, params: String) -> {
     toolchain = fakeToolchain(Array[Sklsp.CheckResult(true, "")]);
     server = mutable Sklsp.Server(options, toolchain);
-    _ = server.handle(request(1, "initialize", params));
-    _ = server.handle(notify("initialized"));
+    _ = exchange(server, request(1, "initialize", params));
+    _ = exchange(server, notify("initialized"));
     toolchain.resolved[0].i1
   };
   T.expectEq(
@@ -326,6 +360,71 @@ fun targetDirOptions(): void {
     ),
     "/from/client",
   )
+}
+
+private fun document(method: String, path: String, text: String): String {
+  textField = if (method == "textDocument/didChange") "" else {
+    `, "text": ${JSON.String(text).encode()}`
+  };
+  changes = if (method == "textDocument/didChange") {
+    `, "contentChanges": [{"text": ${JSON.String(text).encode()}}]`
+  } else {
+    ""
+  };
+  notify(
+    method,
+    `{"textDocument": {"uri": "file://${path}"${textField}}${changes}}`,
+  )
+}
+
+// Open documents are checked with their text in the editor; a document
+// that does not parse is checked with its last valid text, and its syntax
+// errors replace skc's diagnostics for it.
+@test
+fun editedDocuments(): void {
+  skcErrorIn = (path: String) ->
+    Sklsp.CheckResult(
+      false,
+      `{"message": "Bad type", "traces": [{"file": "${path}", ` +
+        `"range": null, "message": "Bad type"}], "fix": null}`,
+    );
+  toolchain = fakeToolchain(
+    Array[
+      Sklsp.CheckResult(true, ""),
+      skcErrorIn("/root/src/a.sk"),
+      Sklsp.CheckResult(true, ""),
+    ],
+  );
+  server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
+  _ = exchange(server, request(1, "initialize", "{\"rootPath\": \"/root\"}"));
+  // Changes are only checked once handled.
+  (opened, _) = server.handle(
+    document("textDocument/didOpen", "/root/src/a.sk", "valid"),
+  );
+  T.expectEq(opened.size(), 0);
+  T.expectTrue(server.hasPendingCheck());
+  _ = server.check();
+  T.expectFalse(server.hasPendingCheck());
+
+  (broken, _) = exchange(
+    server,
+    document("textDocument/didChange", "/root/src/a.sk", "SYNTAX"),
+  );
+  T.expectEq(broken.size(), 1, broken.join("\n"));
+  T.expectTrue(broken[0].contains("Expected identifier"), broken[0]);
+  T.expectFalse(broken[0].contains("Bad type"), broken[0]);
+
+  _ = exchange(server, document("textDocument/didClose", "/root/src/a.sk", ""));
+  T.expectEq(
+    toolchain.checked.map(check -> check.i2).collect(Array),
+    Array[
+      Array[("/root/src/a.sk", "valid")],
+      Array[("/root/src/a.sk", "valid")],
+      Array<(String, String)>[],
+    ],
+  );
+  // The last valid text is not parsed again.
+  T.expectEq(toolchain.parsed.collect(Array), Array["valid", "SYNTAX"])
 }
 
 module end;

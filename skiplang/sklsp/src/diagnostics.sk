@@ -55,14 +55,18 @@ private fun skcErrorFromJSON(json: JSON.Object): SkcError {
   }
 }
 
-// The text of source files, read on demand to convert columns.
+// The text of source files, read on demand to convert columns: the text in
+// the editor for open documents, the file on disk otherwise.
 mutable class SourceLines(
+  private texts: Map<String, String> = Map[],
   private lines: mutable Map<String, ?Array<String>> = mutable Map[],
 ) {
   mutable fun line(path: String, line: Int): ?String {
     // FileSystem.readTextFile exits the process when it cannot read a file.
     this.lines.getOrAdd(path, () ->
-      if (FileSystem.exists(path) && !FileSystem.isDirectory(path)) {
+      if (this.texts.containsKey(path)) {
+        Some(this.texts[path].split("\n").collect(Array))
+      } else if (FileSystem.exists(path) && !FileSystem.isDirectory(path)) {
         Some(FileSystem.readTextFile(path).split("\n").collect(Array))
       } else {
         None()
@@ -102,8 +106,7 @@ class Diagnostics{
   ): Diagnostics {
     byPath = mutable Map<String, mutable Vector<JSON.Value>>[];
     unlocated = mutable Vector<String>[];
-    absolute = (path: String) ->
-      if (Path.isAbsolute(path)) path else Path.join(root, path);
+    absolute = (path: String) -> absolutePath(root, path);
     lspRange = (path: String, range: ?(SkcPosition, SkcPosition)) -> {
       (start, end) = range.default((SkcPosition(0, 0), SkcPosition(0, 0)));
       position = (point: SkcPosition) ->
@@ -165,6 +168,11 @@ class Diagnostics{
       unlocated => unlocated.collect(Array),
     }
   }
+}
+
+// skc reports paths relative to the directory of the package's check.
+fun absolutePath(root: String, path: String): String {
+  if (Path.isAbsolute(path)) path else Path.join(root, path)
 }
 
 module end;

@@ -1,10 +1,26 @@
-// The language server: it answers the lifecycle requests and publishes the
-// diagnostics of the package's check when the client is initialized and
-// whenever a document is saved.
+// The language server: it answers the lifecycle requests, tracks the
+// documents open in the editor, and publishes the diagnostics of the
+// package's check once the client is initialized and after documents are
+// opened, edited, saved or closed.
+//
+// An edited document is checked as follows: if its text parses, skc checks
+// that text, which becomes its last valid version. Otherwise, the document's
+// syntax errors are published, and skc checks its last valid version, so
+// that the other files keep up-to-date diagnostics.
 
 module Sklsp;
 
 class Options{targetDir: ?String = None()}
+
+const kDocumentNotifications: Array<String> = Array[
+  "textDocument/didOpen",
+  "textDocument/didChange",
+  "textDocument/didSave",
+  "textDocument/didClose",
+];
+
+// A document open in the editor: its text and its last text that parsed.
+class Document{text: String, valid: ?String = None()}
 
 mutable class Server(
   options: Options,
@@ -19,7 +35,15 @@ mutable class Server(
   private mutable shutdownRequested: Bool = false,
   // Paths with published diagnostics, to clear them once fixed.
   private mutable published: Set<String> = Set[],
+  private documents: mutable Map<String, Document> = mutable Map[],
+  private mutable pendingCheck: Bool = false,
 ) {
+  // Whether a check is due. Checks are deferred so that a burst of edits
+  // leads to a single check (see `check`).
+  readonly fun hasPendingCheck(): Bool {
+    this.pendingCheck
+  }
+
   // Handle the message `body`: the messages to send back and, when the
   // client asked the server to exit, the exit code.
   mutable fun handle(body: String): (Array<JSON.Value>, ?Int) {
@@ -69,15 +93,13 @@ mutable class Server(
   ): Array<JSON.Value> {
     (method, optId) match {
     | ("initialize", Some(id)) -> Array[response(id, this.initialize(params))]
-    | ("initialized", None()) -> this.publishDiagnostics()
-    | ("textDocument/didSave", None()) ->
-      savedUri = nested(params, Array["textDocument"]).flatMap(document ->
-        document.maybeGetString("uri")
-      );
-      if (savedUri.map(uri -> uri.endsWith("/Skargo.toml")).default(false)) {
-        this.!commands = None()
-      };
-      this.publishDiagnostics()
+    | ("initialized", None()) ->
+      this.!pendingCheck = true;
+      Array[]
+    | (_, None()) if (kDocumentNotifications.contains(method)) ->
+      this.updateDocument(method, params);
+      this.!pendingCheck = true;
+      Array[]
     | ("shutdown", Some(id)) ->
       this.!shutdownRequested = true;
       Array[response(id, JSON.Null())]
@@ -119,8 +141,9 @@ mutable class Server(
     JSON.Object[
       "capabilities" => JSON.Object[
         "textDocumentSync" => JSON.Object[
-          "openClose" => JSON.Bool(false),
-          "change" => JSON.IntNumber(0),
+          "openClose" => JSON.Bool(true),
+          // Full: each change carries the whole text.
+          "change" => JSON.IntNumber(1),
           "save" => JSON.Object["includeText" => JSON.Bool(false)],
         ],
       ],
@@ -131,9 +154,76 @@ mutable class Server(
     ]
   }
 
-  private mutable fun publishDiagnostics(): Array<JSON.Value> {
+  private mutable fun updateDocument(method: String, params: JSON.Value): void {
+    document = nested(params, Array["textDocument"]);
+    document
+      .flatMap(d -> d.maybeGetString("uri"))
+      .flatMap(uri -> uriToPath(uri)) match {
+    | None() -> void
+    | Some(path) ->
+      method match {
+      | "textDocument/didOpen" ->
+        document
+          .flatMap(d -> d.maybeGetString("text"))
+          .each(text -> this.documents![path] = Document{text})
+      | "textDocument/didChange" ->
+        changes = params match {
+        | JSON.Object(fields) ->
+          fields.maybeGet("contentChanges") match {
+          | Some(JSON.Array(changes)) -> changes.collect(Array)
+          | _ -> Array[]
+          }
+        | _ -> Array[]
+        };
+        // With full synchronization, the last change has the whole text.
+        if (!changes.isEmpty()) {
+          changes[changes.size() - 1]
+            .expectObject()
+            .maybeGetString("text")
+            .each(text ->
+              this.documents![path] = this.documents.maybeGet(path) match {
+              | Some(previous) -> previous with {text}
+              | None() -> Document{text}
+              }
+            )
+        }
+      | "textDocument/didClose" -> _ = this.documents.maybeRemove(path)
+      | "textDocument/didSave" ->
+        if (path.endsWith("/Skargo.toml")) {
+          this.!commands = None()
+        }
+      | _ -> void
+      }
+    }
+  }
+
+  // Run the pending check, if any: the diagnostics to publish.
+  mutable fun check(): Array<JSON.Value> {
+    if (!this.pendingCheck) return Array[];
+    this.!pendingCheck = false;
     root = this.root.fromSome();
     targetDir = this.targetDir.fromSome();
+    // Parse the edited documents: skc checks their last valid version.
+    syntax = mutable Map<String, Array<SkcError>>[];
+    overrides = mutable Vector<(String, String)>[];
+    updated = mutable Vector<(String, Document)>[];
+    for (path => document in this.documents) {
+      valid = if (document.valid == Some(document.text)) {
+        document.valid
+      } else {
+        this.toolchain.syntaxErrors(path, document.text, targetDir) match {
+        | errors if (errors.isEmpty()) -> Some(document.text)
+        | errors ->
+          syntax![path] = errors;
+          document.valid
+        }
+      };
+      valid.each(text -> overrides.push((path, text)));
+      updated.push((path, document with {valid}))
+    };
+    for ((path, document) in updated) {
+      this.documents![path] = document
+    };
     resolved = this.commands match {
     | Some(commands) -> Success(commands)
     | None() -> this.toolchain.resolve(root, targetDir)
@@ -143,21 +233,31 @@ mutable class Server(
     | Success(commands) ->
       this.!commands = Some(commands);
       results = commands.map(command ->
-        this.toolchain.check(
-          command,
-          Path.join(targetDir, "state", command.target + ".db"),
-        )
+        this.toolchain.check(command, targetDir, overrides.collect(Array))
       );
       CheckResult(
         results.all(checked -> checked.success),
         results.map(checked -> checked.output).join("\n"),
       )
     };
-    errors = parseSkcErrors(result.output);
+    // For a document that does not parse, skc reported the errors of its
+    // last valid version: publish its syntax errors instead.
+    errors = parseSkcErrors(result.output)
+      .filter(error ->
+        error.traces.isEmpty() ||
+          !syntax.containsKey(absolutePath(root, error.traces[0].path))
+      )
+      .concat(
+        syntax.values().flatMap(errors -> errors.values()).collect(Array),
+      );
     diagnostics = Diagnostics::create(
       errors,
       root,
-      mutable SourceLines(),
+      mutable SourceLines(
+        this.documents.items()
+          .map(item -> (item.i0, item.i1.text))
+          .collect(Map),
+      ),
       this.relatedInformation,
     );
     messages = mutable Vector<JSON.Value>[];

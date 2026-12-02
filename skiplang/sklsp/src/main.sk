@@ -18,6 +18,12 @@ fun main(): void {
         .about("skargo executable used to check the workspace"),
     )
     .arg(
+      Cli.Arg::string("skfmt")
+        .value_name("PATH")
+        .default("skfmt")
+        .about("skfmt executable used to parse edited documents"),
+    )
+    .arg(
       Cli.Arg::string("target-dir")
         .value_name("PATH")
         .about(
@@ -41,7 +47,7 @@ fun main(): void {
   skargo = args.getString("skargo");
   server = mutable Server(
     Options{targetDir => args.maybeGetString("target-dir")},
-    mutable SystemToolchain(skargo),
+    mutable SystemToolchain(skargo, args.getString("skfmt")),
   );
   reader = mutable IO.BufferedReader(IO.stdin());
   writer = IO.stdout();
@@ -52,7 +58,12 @@ fun main(): void {
     | Some(body) ->
       (messages, exitCode) = server.handle(body);
       messages.each(message -> writeMessage(writer, message));
-      exitCode.each(code -> skipExit(code))
+      exitCode.each(code -> skipExit(code));
+      // Check once the messages already received are handled, so that a
+      // burst of edits leads to a single check.
+      if (server.hasPendingCheck() && !reader.has_buffered_data()) {
+        server.check().each(message -> writeMessage(writer, message))
+      }
     }
   }
 }
