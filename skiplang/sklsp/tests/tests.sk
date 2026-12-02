@@ -111,19 +111,79 @@ private fun notify(method: String, params: String = "{}"): String {
   `{"jsonrpc": "2.0", "method": "${method}", "params": ${params}}`
 }
 
+// A toolchain that records its calls and replays canned results.
+mutable class FakeToolchain(
+  resolutions: mutable Vector<Result<Array<Sklsp.SkcCommand>, String>>,
+  outputs: mutable Vector<Sklsp.CheckResult>,
+  resolved: mutable Vector<(String, String)> = mutable Vector[],
+  checked: mutable Vector<(String, String)> = mutable Vector[],
+) extends Sklsp.Toolchain {
+  mutable fun resolve(
+    root: String,
+    targetDir: String,
+  ): Result<Array<Sklsp.SkcCommand>, String> {
+    result = this.resolutions[
+      min(this.resolved.size(), this.resolutions.size() - 1),
+    ];
+    this.resolved.push((root, targetDir));
+    result
+  }
+
+  mutable fun check(
+    command: Sklsp.SkcCommand,
+    stateFile: String,
+  ): Sklsp.CheckResult {
+    result = this.outputs[min(this.checked.size(), this.outputs.size() - 1)];
+    this.checked.push((command.target, stateFile));
+    result
+  }
+}
+
+private fun skcCommand(target: String): Sklsp.SkcCommand {
+  Sklsp.SkcCommand{
+    target,
+    cwd => "/root",
+    env => Map[],
+    args => Array["skc", "src/a.sk", "--check"],
+  }
+}
+
+private fun fakeToolchain(
+  outputs: Array<Sklsp.CheckResult>,
+  resolutions: Array<Result<Array<Sklsp.SkcCommand>, String>> = Array[
+    Success(Array[skcCommand("lib")]),
+  ],
+): mutable FakeToolchain {
+  mutable FakeToolchain(
+    Vector::mcreateFromItems(resolutions),
+    Vector::mcreateFromItems(outputs),
+  )
+}
+
+@test
+fun skcCommands(): void {
+  commands = Sklsp.parseSkcCommands(
+    "noise\n" +
+      "{\"target\": \"lib\", \"cwd\": \"/root\", " +
+      "\"env\": {\"SKARGO_PKG_NAME\": \"demo\"}, " +
+      "\"args\": [\"skc\", \"src/a.sk\", \"--check\"]}\n",
+  );
+  T.expectEq(commands.size(), 1);
+  T.expectEq(commands[0].target, "lib");
+  T.expectEq(commands[0].env, Map["SKARGO_PKG_NAME" => "demo"]);
+  T.expectEq(commands[0].args, Array["skc", "src/a.sk", "--check"])
+}
+
 @test
 fun serverLifecycle(): void {
-  outputs = mutable Vector[
-    Sklsp.CheckResult(false, kSkcOutput),
-    Sklsp.CheckResult(true, "    Finished: dev target(s) in 1s\n"),
-    Sklsp.CheckResult(false, "error: could not find `Skargo.toml`\n"),
-  ];
-  checks = mutable Vector<(String, String)>[];
-  server = mutable Sklsp.Server(Sklsp.Options{}, (root, targetDir) -> {
-    result = outputs[checks.size()];
-    checks.push((root, targetDir));
-    result
-  });
+  toolchain = fakeToolchain(
+    Array[
+      Sklsp.CheckResult(false, kSkcOutput),
+      Sklsp.CheckResult(true, ""),
+      Sklsp.CheckResult(false, "Native command failed without JSON\n"),
+    ],
+  );
+  server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
   handle = (body: String) -> {
     (messages, exitCode) = server.handle(body);
     (messages.map(message -> message.encode()), exitCode)
@@ -146,10 +206,17 @@ fun serverLifecycle(): void {
     initialized[0],
   );
 
-  // Checks the workspace once initialized: one file with diagnostics and an
-  // error without position.
+  // Once initialized, resolves the skc commands and checks: one file with
+  // diagnostics and an error without position.
   (published, _) = handle(notify("initialized"));
-  T.expectEq(checks.collect(Array), Array[("/root", "/root/target/sklsp")]);
+  T.expectEq(
+    toolchain.resolved.collect(Array),
+    Array[("/root", "/root/target/sklsp")],
+  );
+  T.expectEq(
+    toolchain.checked.collect(Array),
+    Array[("lib", "/root/target/sklsp/state/lib.db")],
+  );
   T.expectEq(published.size(), 2);
   T.expectTrue(
     published[0].contains("\"uri\": \"file:///root/src/a.sk\""),
@@ -157,8 +224,14 @@ fun serverLifecycle(): void {
   );
   T.expectTrue(published[1].contains("window/showMessage"), published[1]);
 
-  // A clean check clears the diagnostics published before.
-  (cleared, _) = handle(notify("textDocument/didSave"));
+  // A clean check clears the diagnostics published before, without
+  // resolving the commands again.
+  (cleared, _) = handle(
+    notify(
+      "textDocument/didSave",
+      "{\"textDocument\": {\"uri\": \"file:///root/src/a.sk\"}}",
+    ),
+  );
   T.expectEq(
     cleared,
     Array[
@@ -166,11 +239,12 @@ fun serverLifecycle(): void {
         "\"params\": {\"uri\": \"file:///root/src/a.sk\", \"diagnostics\": []}}",
     ],
   );
+  T.expectEq(toolchain.resolved.size(), 1);
 
   // A failed check without skc errors reports its output.
   (failed, _) = handle(notify("textDocument/didSave"));
   T.expectEq(failed.size(), 1);
-  T.expectTrue(failed[0].contains("could not find"), failed[0]);
+  T.expectTrue(failed[0].contains("Native command failed"), failed[0]);
 
   (unknown, _) = handle(request(3, "textDocument/hover"));
   T.expectTrue(unknown[0].contains("-32601"), unknown[0]);
@@ -187,44 +261,71 @@ fun serverLifecycle(): void {
   T.expectEq(handle(notify("exit")).i1, Some(0))
 }
 
+// Saving Skargo.toml resolves the commands again; a failed resolution is
+// reported and retried on the next check.
+@test
+fun manifestChanges(): void {
+  toolchain = fakeToolchain(
+    Array[Sklsp.CheckResult(true, "")],
+    Array[
+      Success(Array[skcCommand("lib")]),
+      Failure("error: failed to parse manifest"),
+      Success(Array[skcCommand("lib"), skcCommand("tests")]),
+    ],
+  );
+  server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
+  _ = server.handle(request(1, "initialize", "{\"rootPath\": \"/root\"}"));
+  _ = server.handle(notify("initialized"));
+  (failed, _) = server.handle(
+    notify(
+      "textDocument/didSave",
+      "{\"textDocument\": {\"uri\": \"file:///root/Skargo.toml\"}}",
+    ),
+  );
+  T.expectEq(failed.size(), 1);
+  T.expectTrue(failed[0].encode().contains("failed to parse manifest"));
+  _ = server.handle(notify("textDocument/didSave"));
+  T.expectEq(toolchain.resolved.size(), 3);
+  T.expectEq(
+    toolchain.checked.map(check -> check.i0).collect(Array),
+    Array["lib", "lib", "tests"],
+  )
+}
+
 @test
 fun exitWithoutShutdown(): void {
-  server = mutable Sklsp.Server(Sklsp.Options{}, (_, _) ->
-    Sklsp.CheckResult(true, "")
+  server = mutable Sklsp.Server(
+    Sklsp.Options{},
+    fakeToolchain(Array[Sklsp.CheckResult(true, "")]),
   );
   T.expectEq(server.handle(notify("exit")).i1, Some(1))
 }
 
 @test
 fun targetDirOptions(): void {
-  checks = mutable Vector<String>[];
-  server = mutable Sklsp.Server(
-    Sklsp.Options{targetDir => Some("/from/cli")},
-    (_, targetDir) -> {
-      checks.push(targetDir);
-      Sklsp.CheckResult(true, "")
-    },
+  targetDir = (options: Sklsp.Options, params: String) -> {
+    toolchain = fakeToolchain(Array[Sklsp.CheckResult(true, "")]);
+    server = mutable Sklsp.Server(options, toolchain);
+    _ = server.handle(request(1, "initialize", params));
+    _ = server.handle(notify("initialized"));
+    toolchain.resolved[0].i1
+  };
+  T.expectEq(
+    targetDir(
+      Sklsp.Options{targetDir => Some("/from/cli")},
+      "{\"rootPath\": \"/root\"}",
+    ),
+    "/from/cli",
   );
-  _ = server.handle(request(1, "initialize", "{\"rootPath\": \"/root\"}"));
-  _ = server.handle(notify("initialized"));
   // initializationOptions take precedence over the command line.
-  other = mutable Sklsp.Server(
-    Sklsp.Options{targetDir => Some("/from/cli")},
-    (_, targetDir) -> {
-      checks.push(targetDir);
-      Sklsp.CheckResult(true, "")
-    },
-  );
-  _ = other.handle(
-    request(
-      1,
-      "initialize",
+  T.expectEq(
+    targetDir(
+      Sklsp.Options{targetDir => Some("/from/cli")},
       "{\"rootPath\": \"/root\", " +
         "\"initializationOptions\": {\"targetDir\": \"/from/client\"}}",
     ),
-  );
-  _ = other.handle(notify("initialized"));
-  T.expectEq(checks.collect(Array), Array["/from/cli", "/from/client"])
+    "/from/client",
+  )
 }
 
 module end;

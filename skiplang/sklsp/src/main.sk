@@ -41,7 +41,7 @@ fun main(): void {
   skargo = args.getString("skargo");
   server = mutable Server(
     Options{targetDir => args.maybeGetString("target-dir")},
-    (root, targetDir) -> runSkargoCheck(skargo, root, targetDir),
+    mutable SystemToolchain(skargo),
   );
   reader = mutable IO.BufferedReader(IO.stdin());
   writer = IO.stdout();

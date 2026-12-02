@@ -1,0 +1,121 @@
+// How the server checks a package: skargo resolves and builds the
+// dependencies once and gives the skc command of each checked target, then
+// skc checks the sources directly with the server's own incremental state.
+
+module Sklsp;
+
+// skc's exit status when its --data file was written by another executable.
+const kSkcErrorMappingVersion: Int = 43;
+
+// A `skc --check` command, as `skargo check --print-skc-command` prints it.
+class SkcCommand{
+  target: String,
+  cwd: String,
+  env: Map<String, String>,
+  args: Array<String>,
+}
+
+// The skc commands among the lines of `output`.
+fun parseSkcCommands(output: String): Array<SkcCommand> {
+  output
+    .split("\n")
+    .map(line -> line.trim())
+    .filter(line -> line.startsWith("{"))
+    .map(line ->
+      try {
+        json = JSON.decode(line).expectObject();
+        Some(
+          SkcCommand{
+            target => json.getString("target"),
+            cwd => json.getString("cwd"),
+            env => json
+              .getObject("env")
+              .value.items()
+              .map(item -> (item.i0, item.i1.expectString()))
+              .collect(Map),
+            args => json
+              .getArray("args")
+              .value.map(arg -> arg.expectString())
+              .collect(Array),
+          },
+        )
+      } catch {
+      | _ -> None()
+      }
+    )
+    .filterNone()
+    .collect(Array)
+}
+
+class CheckResult(success: Bool, output: String)
+
+mutable base class Toolchain {
+  // The skc commands that check the package at `root`, once its
+  // dependencies are built in `targetDir`, or the reason why there are none.
+  mutable fun resolve(
+    root: String,
+    targetDir: String,
+  ): Result<Array<SkcCommand>, String>;
+
+  // Run `command` with its incremental state in `stateFile`.
+  mutable fun check(command: SkcCommand, stateFile: String): CheckResult;
+}
+
+mutable class SystemToolchain(skargo: String) extends Toolchain {
+  mutable fun resolve(
+    root: String,
+    targetDir: String,
+  ): Result<Array<SkcCommand>, String> {
+    System.popen{
+      args => Array[
+        this.skargo,
+        "check",
+        "--quiet",
+        "--print-skc-command",
+        "--target-dir",
+        targetDir,
+      ],
+      cwd => Some(root),
+    } match {
+    | Success(p) if (!p.success()) -> Failure(p.stderr + p.stdout)
+    | Success(p) ->
+      commands = parseSkcCommands(p.stdout);
+      if (commands.isEmpty()) {
+        Failure(`${this.skargo} found nothing to check:\n${p.stderr}`)
+      } else {
+        Success(commands)
+      }
+    | Failure(err) -> Failure(`Could not run ${this.skargo}: ${err}`)
+    }
+  }
+
+  mutable fun check(command: SkcCommand, stateFile: String): CheckResult {
+    _ = System.subprocess(Array["mkdir", "-p", Path.dirname(stateFile)]);
+    run = (init: Bool) ->
+      System.popen{
+        args => command.args.concat(
+          Array[
+            "--error-format=json",
+            if (init) "--init" else "--data",
+            stateFile,
+          ],
+        ),
+        env => command.env,
+        cwd => Some(command.cwd),
+      };
+    result = run(!FileSystem.exists(stateFile)) match {
+    // The state was written by another skc: start over.
+    | Success(p) if (p.exitcode() == kSkcErrorMappingVersion) ->
+      _ = System.subprocess(Array["rm", "-f", stateFile]);
+      run(true)
+    | other -> other
+    };
+    result match {
+    | Success(p) -> CheckResult(p.success(), p.stdout + "\n" + p.stderr)
+    | Failure(err) ->
+      CheckResult(false, `Could not run ${command.args[0]}: ${err}`)
+    }
+  }
+}
+
+module end;

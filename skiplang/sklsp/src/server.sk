@@ -1,41 +1,19 @@
 // The language server: it answers the lifecycle requests and publishes the
-// diagnostics of `skargo check` when the client is initialized and whenever a
-// document is saved.
+// diagnostics of the package's check when the client is initialized and
+// whenever a document is saved.
 
 module Sklsp;
 
 class Options{targetDir: ?String = None()}
 
-class CheckResult(success: Bool, output: String)
-
-// Check the package at `root`, keeping the incremental state in `targetDir`,
-// apart from the build's.
-fun runSkargoCheck(
-  skargo: String,
-  root: String,
-  targetDir: String,
-): CheckResult {
-  System.popen{
-    args => Array[
-      skargo,
-      "check",
-      "--target-dir",
-      targetDir,
-      "--skcopt=--error-format=json",
-    ],
-    cwd => Some(root),
-  } match {
-  | Success(p) -> CheckResult(p.success(), p.stdout + "\n" + p.stderr)
-  | Failure(err) ->
-    CheckResult(false, `Could not run ${skargo}: ${err.getMessage()}`)
-  }
-}
-
 mutable class Server(
   options: Options,
-  // (root, targetDir) -> result; injected so that tests need no toolchain.
-  check: (String, String) -> CheckResult,
+  // Injected so that tests need no toolchain.
+  toolchain: mutable Toolchain,
   private mutable root: ?String = None(),
+  // The skc commands of the package, resolved by the first check and again
+  // after `Skargo.toml` is saved.
+  private mutable commands: ?Array<SkcCommand> = None(),
   private mutable targetDir: ?String = None(),
   private mutable relatedInformation: Bool = false,
   private mutable shutdownRequested: Bool = false,
@@ -92,7 +70,14 @@ mutable class Server(
     (method, optId) match {
     | ("initialize", Some(id)) -> Array[response(id, this.initialize(params))]
     | ("initialized", None()) -> this.publishDiagnostics()
-    | ("textDocument/didSave", None()) -> this.publishDiagnostics()
+    | ("textDocument/didSave", None()) ->
+      savedUri = nested(params, Array["textDocument"]).flatMap(document ->
+        document.maybeGetString("uri")
+      );
+      if (savedUri.map(uri -> uri.endsWith("/Skargo.toml")).default(false)) {
+        this.!commands = None()
+      };
+      this.publishDiagnostics()
     | ("shutdown", Some(id)) ->
       this.!shutdownRequested = true;
       Array[response(id, JSON.Null())]
@@ -148,8 +133,26 @@ mutable class Server(
 
   private mutable fun publishDiagnostics(): Array<JSON.Value> {
     root = this.root.fromSome();
-    check = this.check;
-    result = check(root, this.targetDir.fromSome());
+    targetDir = this.targetDir.fromSome();
+    resolved = this.commands match {
+    | Some(commands) -> Success(commands)
+    | None() -> this.toolchain.resolve(root, targetDir)
+    };
+    result = resolved match {
+    | Failure(output) -> CheckResult(false, output)
+    | Success(commands) ->
+      this.!commands = Some(commands);
+      results = commands.map(command ->
+        this.toolchain.check(
+          command,
+          Path.join(targetDir, "state", command.target + ".db"),
+        )
+      );
+      CheckResult(
+        results.all(checked -> checked.success),
+        results.map(checked -> checked.output).join("\n"),
+      )
+    };
     errors = parseSkcErrors(result.output);
     diagnostics = Diagnostics::create(
       errors,
