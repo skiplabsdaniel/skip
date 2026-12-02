@@ -1888,6 +1888,7 @@ fun compile(
       config.dependencies,
       config.lib_name,
       make_input_source_path,
+      config.source_overrides,
     )
   });
 

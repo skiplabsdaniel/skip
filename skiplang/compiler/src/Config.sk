@@ -57,6 +57,9 @@ class Config{
   debug: Bool,
   optConfig: Optimize.Config,
   input_files: Array<String>,
+  // --source-override: the file to read instead of an input, by the input's
+  // absolute path.
+  source_overrides: Map<String, String> = Map[],
   direct_dependencies: Array<String>,
   dependencies: Map<String, (String, Sklib.Metadata)>,
   exportedFunctions: UnorderedSet<String>,
@@ -156,6 +159,24 @@ class Config{
       }
     };
     input_files = input_files_vec.collect(Array);
+    source_overrides = mutable Map<String, String>[];
+    for (override in results.getArray("source-override", Some(Array[]))) {
+      (path, file) = override.splitFirst("=");
+      if (path.isEmpty() || file.isEmpty()) {
+        print_error(
+          `Invalid --source-override: ${override} (expected PATH=FILE)\n`,
+        );
+        skipExit(1)
+      };
+      key = Path.resolve(path);
+      if (!input_files.any(input -> Path.resolve(input) == key)) {
+        print_error(
+          `--source-override of a file that is not an input: ${path}\n`,
+        );
+        skipExit(1)
+      };
+      source_overrides![key] = file
+    };
     static_libraries = static_libs_vec.collect(Array);
 
     output = results.maybeGetString("output").default("a.out");
@@ -307,6 +328,7 @@ class Config{
       debug => debug_info,
       optConfig,
       input_files,
+      source_overrides => source_overrides.chill(),
       direct_dependencies,
       dependencies,
       exportedFunctions,
@@ -414,6 +436,7 @@ class Config{
   // archives also retain their hash so a native-only edit still relinks.
   fun backendConfig(): this {
     this with {
+      source_overrides => Map[],
       dependencies => this.dependencies.map((_, dep) ->
         (
           dep.i0,

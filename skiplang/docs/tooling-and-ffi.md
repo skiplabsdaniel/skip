@@ -122,6 +122,7 @@ module end;
 | Opt & debug | `-O`/`--opt-level <N>` (default `3`), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
 | Incremental | `--[no-]incremental-backend` (default `true` with `--init`/`--data`), `--split-support-module`, `--partition-classes`, `--collection-emission` | Fine-grained backend caching flags. |
 | Diagnostics | `--error-format <human\|json>` (default `human`) | `json` writes one object per error and per line on stderr: `{"message", "traces": [{"file", "range", "message"}], "fix"}`. `file` is the source path (absolute, or relative to the working directory with `--canonize-paths`); `range` is `{"start", "end"}` with 0-based `line`/`column` (columns count Unicode scalar values) or `null`; `fix` is `null` or `{"range", "newText", "title", "speculative"}`. A failure without source positions is a single object with empty `traces`. Exit code stays `2`. |
+| Edited sources | `--source-override <PATH>=<FILE>` (repeatable) | Reads the input `PATH` from `FILE` instead, e.g. a document being edited; diagnostics still name `PATH`, and incremental change detection uses `FILE`'s mtime. `PATH` must be an input (exit `1` otherwise). |
 
 ### `skfmt`
 

@@ -71,6 +71,15 @@ fun main(): void {
     .arg(Cli.Arg::bool("canonize-paths").negatable())
     .arg(Cli.Arg::bool("check").about("Run the front end only."))
     .arg(
+      Cli.Arg::string("source-override")
+        .repeatable()
+        .value_name("PATH=FILE")
+        .about(
+          "Read the input PATH from FILE instead, e.g. a document being " +
+            "edited; diagnostics still name PATH.",
+        ),
+    )
+    .arg(
       Cli.Arg::string("error-format")
         .value_name("FORMAT")
         .default("human")

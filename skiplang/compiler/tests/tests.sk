@@ -281,6 +281,66 @@ private fun skfmtJsonErrors(): void {
   T.expectTrue(invalid.stderr.contains("Invalid --error-format: xml"))
 }
 
+// --source-override checks an input with the contents of another file, e.g.
+// a document being edited, while diagnostics still name the input.
+private fun sourceOverride(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  edited = dir + "/edited.sk";
+  data = dir + "/data";
+  FileSystem.writeTextFile(source, "fun bad(): Int { \"on disk\" }\n");
+  check = (args: Array<String>) ->
+    System.subprocess(
+      kSkcDispatch.concat(Array["skc", "--check", source]).concat(args),
+    ).fromSuccess();
+  try {
+    FileSystem.writeTextFile(edited, "fun bad(): Int { 1 }\n");
+    clean = check(Array["--source-override", `${source}=${edited}`]);
+    T.expectTrue(clean.success(), clean.stderr);
+
+    // Incremental checks follow the override, then the file again.
+    FileSystem.writeTextFile(edited, "\nfun bad(): Int { \"edited\" }\n");
+    overridden = check(
+      Array[
+        "--init",
+        data,
+        "--error-format=json",
+        "--source-override",
+        `${source}=${edited}`,
+      ],
+    );
+    T.expectEq(overridden.exitcode(), 2, overridden.stderr);
+    trace = JSON.decode(overridden.stderr.trim().split("\n")[0])
+      .expectObject()
+      .getArray("traces")
+      .value[0]
+      .expectObject();
+    T.expectEq(trace.getString("file"), source);
+    T.expectEq(
+      trace.getObject("range").getObject("start").getInt("line"),
+      1,
+      overridden.stderr,
+    );
+    onDisk = check(Array["--data", data]);
+    T.expectEq(onDisk.exitcode(), 2, onDisk.stderr);
+    T.expectTrue(onDisk.stderr.contains("1 | fun bad"), onDisk.stderr);
+
+    notInput = check(Array["--source-override", `${dir}/other.sk=${edited}`]);
+    T.expectEq(notInput.exitcode(), 1, notInput.stderr);
+    T.expectTrue(
+      notInput.stderr.contains("not an input"),
+      notInput.stderr,
+    )
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir])
+}
+
 // A check types the dependencies in a step of its own, committed even when
 // the package then fails: a package that never checked cleanly does not
 // re-type its dependencies on every invocation.
@@ -4796,6 +4856,7 @@ untracked fun main(): void {
         func => () ~> incrementalFrontendErrors(),
       },
       T.Test{name => "json_error_format", func => () ~> jsonErrorFormat()},
+      T.Test{name => "source_override", func => () ~> sourceOverride()},
       T.Test{
         name => "check_keeps_dependencies_on_errors",
         func => () ~> checkKeepsDependenciesOnErrors(),

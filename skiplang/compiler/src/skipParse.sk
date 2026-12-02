@@ -171,9 +171,13 @@ fun writeFiles(
   dependencies: Map<String, (String, Sklib.Metadata)>,
   lib_name_opt: ?String,
   make_input_source_path: (String, String) ~> String,
+  // The file to read instead of an input, by the input's absolute path.
+  source_overrides: Map<String, String> = Map[],
 ): void {
   // TODO: If `lib_name_opt` is `Some(_)`, ensure there is a
   // `Skargo.toml` in the cwd.
+  source_file = (fn: String) ~>
+    source_overrides.maybeGet(Path.resolve(fn)).default(fn);
 
   // Adding current (possibly anonymous) package to `fileDir`.
   {
@@ -182,7 +186,13 @@ fun writeFiles(
       getcwd(),
       file_names
         .map(fn ->
-          (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+          (
+            fn,
+            recordedMtime(
+              FileSystem.getLastModificationTime(source_file(fn)),
+              now,
+            ),
+          )
         )
         .collect(Array),
     );
@@ -191,7 +201,7 @@ fun writeFiles(
       lib_name_opt,
       pkg,
       src ~> {
-        FileSystem.readTextFile(src)
+        FileSystem.readTextFile(source_file(src))
       },
       make_input_source_path,
     );
