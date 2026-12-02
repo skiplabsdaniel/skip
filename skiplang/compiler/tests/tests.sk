@@ -232,6 +232,27 @@ private macro fun addExpTestFunctions(
   coveredModules
 }
 
+// skfmt reports syntax errors in stdin with an excerpt of stdin, even when
+// --assume-filename names a file that does not exist.
+private fun skfmtStdinErrors(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  p = System.popen{
+    args => Array[
+      "sh",
+      "-c",
+      "printf 'fun f(: Int { 0 }\\n' | " +
+        "env SKARGO_BIN=skfmt skfmt --assume-filename absent.sk",
+    ],
+    cwd => Some(dir),
+  }.fromSuccess();
+  _ = System.subprocess(Array["rm", "-rf", dir]);
+  T.expectEq(p.exitcode(), 1, p.stderr);
+  T.expectTrue(p.stderr.startsWith("File \"absent.sk\", line 1"), p.stderr);
+  T.expectTrue(p.stderr.contains("1 | fun f(: Int { 0 }"), p.stderr)
+}
+
 // A check types the dependencies in a step of its own, committed even when
 // the package then fails: a package that never checked cleanly does not
 // re-type its dependencies on every invocation.
@@ -4773,6 +4794,7 @@ untracked fun main(): void {
         name => "wasm32_object_alloc_sizes",
         func => () ~> wasm32ObjectAllocSizes(),
       },
+      T.Test{name => "skfmt_stdin_errors", func => () ~> skfmtStdinErrors()},
       T.Test{
         name => "skfmt_nested_or_patterns",
         func => () ~> formatNestedOrPatternsTest(),

@@ -70,10 +70,12 @@ untracked fun main(): void {
       );
       FileSystem.readTextFile(file)
     };
-    prettyPrint(contents, assumeFilename.default(file)) match {
+    filename = assumeFilename.default(file);
+    prettyPrint(contents, filename) match {
     | Failure(error) ->
       get_file = (f) -> {
-        if (f.path == file) {
+        // Errors name the file as reported, e.g. --assume-filename for stdin.
+        if (f.path == filename) {
           contents
         } else {
           FileSystem.readTextFile(f.path)
