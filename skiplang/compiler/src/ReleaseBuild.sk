@@ -302,13 +302,17 @@ fun step(state: State): ?State {
   }
 }
 
-fun run(config: Config.Config, debugStore: Bool): void {
+fun run(
+  config: Config.Config,
+  debugStore: Bool,
+  errorFormat: SkipError.ErrorFormat,
+): void {
   try {
     initial: State = Start(config, debugStore);
     SKStore.withRegionPipeline(initial, step)
   } catch {
   | exn ->
-    print_error(exn.getMessage());
+    SkipError.reportCompileFailure(exn, errorFormat);
     skipExit(2)
   }
 }

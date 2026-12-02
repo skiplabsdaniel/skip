@@ -106,6 +106,91 @@ class ResolvedError{traces: Array<ResolvedTrace>, fix: ?ResolvedFix} {
   fun toText(): String {
     this.traces.map(trace -> trace.toText()).join("\n")
   }
+
+  fun toJSON(): JSON.Value {
+    JSON.Object[
+      "message" => JSON.String(
+        if (this.traces.isEmpty()) "" else this.traces[0].message,
+      ),
+      "traces" => JSON.Array::createFromItems(
+        this.traces.map(trace ->
+          JSON.Object[
+            "file" => JSON.String(trace.path),
+            "range" => rangeToJSON(trace.range),
+            "message" => JSON.String(trace.message),
+          ]
+        ),
+      ),
+      "fix" => this.fix match {
+      | None() -> JSON.Null()
+      | Some(fix) ->
+        JSON.Object[
+          "range" => rangeToJSON(fix.range),
+          "newText" => JSON.String(fix.newText),
+          "title" => JSON.String(fix.title),
+          "speculative" => JSON.Bool(fix.speculative),
+        ]
+      },
+    ]
+  }
+}
+
+// Positions are 0-based; columns count Unicode scalar values. A trace with
+// no source position has a null range.
+private fun rangeToJSON(range: TextRange): JSON.Value {
+  if (range.isNone()) return JSON.Null();
+  position = (p: Position) ->
+    JSON.Object[
+      "line" => JSON.IntNumber(p.line()),
+      "column" => JSON.IntNumber(p.column()),
+    ];
+  JSON.Object["start" => position(range.start), "end" => position(range.end)]
+}
+
+// How a failed compile reports its diagnostics on stderr.
+base class ErrorFormat {
+  children =
+  // The human-readable text with source excerpts.
+  | HumanErrorFormat()
+  // One JSON object per line and per error, for tools such as editors:
+  // {"message", "traces": [{"file", "range", "message"}], "fix"}.
+  | JSONErrorFormat()
+
+  static fun fromString(name: String): ?ErrorFormat {
+    name match {
+    | "human" -> Some(HumanErrorFormat())
+    | "json" -> Some(JSONErrorFormat())
+    | _ -> None()
+    }
+  }
+}
+
+// Render a failed compile in `format`. In the JSON format, a failure without
+// resolved diagnostics (e.g. a failed native command) becomes a single error
+// with no traces.
+fun renderCompileFailure(exn: Exception, format: ErrorFormat): String {
+  format match {
+  | HumanErrorFormat() -> exn.getMessage()
+  | JSONErrorFormat() ->
+    errors = exn match {
+    | CompileFailureException{errors} if (!errors.isEmpty()) ->
+      errors.map(error -> error.toJSON())
+    | _ ->
+      Array[
+        JSON.Object[
+          "message" => JSON.String(exn.getMessage().trim()),
+          "traces" => JSON.Array[],
+          "fix" => JSON.Null(),
+        ],
+      ]
+    };
+    errors.map(error -> error.encode()).join("\n")
+  }
+}
+
+// Report a failed compile on stderr in `format`.
+fun reportCompileFailure(exn: Exception, format: ErrorFormat): void {
+  print_error(renderCompileFailure(exn, format))
 }
 
 fun resolveErrors(

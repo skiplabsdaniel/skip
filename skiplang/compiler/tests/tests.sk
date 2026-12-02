@@ -232,6 +232,86 @@ private macro fun addExpTestFunctions(
   coveredModules
 }
 
+// `--error-format=json` reports one JSON object per error and per line, with
+// 0-based positions, so that tools such as editors can consume diagnostics.
+private fun jsonErrorFormat(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  FileSystem.writeTextFile(
+    source,
+    "fun bad(): Int { \"text\" }\n" +
+      "fun main(): void { _ = true + 1; void }\n",
+  );
+  check = (format: String) ->
+    System.subprocess(
+      kSkcDispatch.concat(
+        Array["skc", "--check", "--error-format", format, source],
+      ),
+    ).fromSuccess();
+  try {
+    failed = check("json");
+    T.expectEq(failed.exitcode(), 2, failed.stderr);
+    errors = failed.stderr
+      .trim()
+      .split("\n")
+      .map(line -> JSON.decode(line).expectObject())
+      .collect(Array);
+    T.expectEq(errors.size(), 2, failed.stderr);
+    errorWith = (text: String) ->
+      errors
+        .find(error -> error.getString("message").contains(text))
+        .fromSome(`No error with "${text}" in:\n${failed.stderr}`);
+
+    returned = errorWith("incompatible with the return type 'Int'");
+    traces = returned.getArray("traces").value;
+    T.expectEq(traces.size(), 3, failed.stderr);
+    trace = traces[0].expectObject();
+    T.expectEq(trace.getString("file"), source);
+    T.expectEq(
+      trace.getObject("range").encode(),
+      "{\"start\": {\"line\": 0, \"column\": 17}, " +
+        "\"end\": {\"line\": 0, \"column\": 23}}",
+    );
+    T.expectEq(
+      trace.getString("message"),
+      returned.getString("message"),
+      failed.stderr,
+    );
+    T.expectTrue(returned.get("fix") is JSON.Null _, failed.stderr);
+
+    field = errorWith("The field + is undefined");
+    T.expectEq(
+      field
+        .getArray("traces")
+        .value[0].expectObject()
+        .getObject("range")
+        .getObject("start")
+        .getInt("line"),
+      1,
+      failed.stderr,
+    );
+
+    // The default human format is unchanged.
+    human = check("human");
+    T.expectEq(human.exitcode(), 2, human.stderr);
+    T.expectTrue(human.stderr.startsWith("File \""), human.stderr);
+
+    invalid = check("xml");
+    T.expectEq(invalid.exitcode(), 1, invalid.stderr);
+    T.expectTrue(
+      invalid.stderr.contains("Invalid --error-format: xml"),
+      invalid.stderr,
+    )
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir])
+}
+
 private fun incrementalFrontendErrors(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
@@ -4605,6 +4685,7 @@ untracked fun main(): void {
         name => "frontend_errors",
         func => () ~> incrementalFrontendErrors(),
       },
+      T.Test{name => "json_error_format", func => () ~> jsonErrorFormat()},
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),

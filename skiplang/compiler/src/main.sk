@@ -71,6 +71,15 @@ fun main(): void {
     .arg(Cli.Arg::bool("canonize-paths").negatable())
     .arg(Cli.Arg::bool("check").about("Run the front end only."))
     .arg(
+      Cli.Arg::string("error-format")
+        .value_name("FORMAT")
+        .default("human")
+        .about(
+          "Format of the compile errors on stderr: human (default) or json " +
+            "(one JSON object per error and per line).",
+        ),
+    )
+    .arg(
       Cli.Arg::bool("allow-module-private-access").about(
         "Allow accessing module-private declarations from other modules.",
       ),
@@ -211,6 +220,19 @@ fun main(): void {
     skipExit(0);
   };
 
+  errorFormat = SkipError.ErrorFormat::fromString(
+    results.getString("error-format"),
+  ) match {
+  | Some(format) -> format
+  | None() ->
+    print_error(
+      `Invalid --error-format: ${results.getString(
+        "error-format",
+      )} (expected human or json)\n`,
+    );
+    skipExit(1)
+  };
+
   isInit = results.maybeGetString("init").isSome();
   oneShot = results.getBool("one-shot") && !results.getBool("check");
   if (
@@ -256,6 +278,7 @@ fun main(): void {
     ReleaseBuild.run(
       config with {incrementalSpecialization => false},
       debugSKStore,
+      errorFormat,
     );
     return void
   };
@@ -264,7 +287,7 @@ fun main(): void {
     _ = SKStore.gContextInit(SKStore.Context::create{});
   };
   if (batchManifest.isNone()) {
-    runCompilerPipeline(config, debugSKStore)
+    runCompilerPipeline(config, debugSKStore, errorFormat)
   } else {
     SKStore.runWithGc(
       SKStore.Context::create{},
@@ -277,12 +300,13 @@ fun main(): void {
             context.!newDirs = SortedSet[];
             try {
               batchManifest match {
-              | Some(manifest) -> compile_batch(config, context, manifest)
+              | Some(manifest) ->
+                compile_batch(config, context, manifest, errorFormat)
               | None() -> compile(config, context, config.input_files)
               }
             } catch {
             | exn ->
-              print_error(exn.getMessage());
+              SkipError.reportCompileFailure(exn, errorFormat);
               skipExit(2)
             }
           }),

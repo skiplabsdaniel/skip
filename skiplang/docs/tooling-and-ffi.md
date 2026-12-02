@@ -121,6 +121,7 @@ module end;
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |
 | Opt & debug | `-O`/`--opt-level <N>` (default `3`), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
 | Incremental | `--[no-]incremental-backend` (default `true` with `--init`/`--data`), `--split-support-module`, `--partition-classes`, `--collection-emission` | Fine-grained backend caching flags. |
+| Diagnostics | `--error-format <human\|json>` (default `human`) | `json` writes one object per error and per line on stderr: `{"message", "traces": [{"file", "range", "message"}], "fix"}`. `file` is the source path (absolute, or relative to the working directory with `--canonize-paths`); `range` is `{"start", "end"}` with 0-based `line`/`column` (columns count Unicode scalar values) or `null`; `fix` is `null` or `{"range", "newText", "title", "speculative"}`. A failure without source positions is a single object with empty `traces`. Exit code stays `2`. |
 
 ### `skfmt`
 
