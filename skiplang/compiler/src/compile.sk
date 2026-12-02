@@ -315,12 +315,10 @@ fun throwIfFrontendErrors(context: mutable SKStore.Context): void {
     get_file = file -> {
       FileCache.fileDir.unsafeGetArray(context, file)[0].value
     };
-    throw SkipError.CompileFailureException{
-      message => SkipError.errorsToString(
-        ef.value.map(x -> x.errors).flatten().collect(Vector),
-        get_file,
-      ),
-    }
+    throw SkipError.CompileFailureException::fromErrors(
+      ef.value.map(x -> x.errors).flatten().collect(Vector),
+      get_file,
+    )
   | _ -> void
   }
 }

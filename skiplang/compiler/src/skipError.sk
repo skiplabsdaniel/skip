@@ -80,44 +80,98 @@ private fun staleSnapshotNote(
   }
 }
 
-fun errorsToString(
+// A diagnostic trace whose position is resolved against its file's contents.
+// It holds plain values only, so it can outlive the context that produced it.
+class ResolvedTrace{
+  path: String,
+  range: TextRange,
+  message: String,
+  // The source excerpt (and stale-snapshot note) rendered under the message.
+  excerpt: String,
+} {
+  fun toText(): String {
+    render_pos(this.path, this.range) + this.message + "\n" + this.excerpt
+  }
+}
+
+// A fix whose range is resolved against the file of its primary trace.
+class ResolvedFix{
+  range: TextRange,
+  newText: String,
+  speculative: Bool,
+  title: String,
+}
+
+class ResolvedError{traces: Array<ResolvedTrace>, fix: ?ResolvedFix} {
+  fun toText(): String {
+    this.traces.map(trace -> trace.toText()).join("\n")
+  }
+}
+
+fun resolveErrors(
   errors: Vector<Error>,
   get_file: (FileCache.InputSource) -> String,
-): String {
+): Array<ResolvedError> {
   symbols = mutable Map<
     FileCache.InputSource,
     Map<SourcePositions.Symbol, Position>,
   >[];
-  strErrors = mutable Vector[];
-  for (error in errors) {
-    strTraces = mutable Vector[];
-    for (trace in error.traces) {
-      file = trace.i0.file;
-      contents = get_file(file);
-      positions = if (
-        trace.i0.range.start.symbol.isEmpty() &&
-        trace.i0.range.end.symbol.isEmpty()
-      ) {
-        Map<SourcePositions.Symbol, Position>[]
-      } else {
-        symbols.getOrAdd(file, () ->
-          SourcePositions.Index::create(
-            SkipParser.parseSource(contents, true).i0.tree,
-          ).symbols
-        )
-      };
-      range = trace.i0.range.resolve(positions);
-      strTraces.push(
-        render_pos(file, range) +
-          trace.i1 +
-          "\n" +
-          get_context_of_pos(range, contents) +
-          staleSnapshotNote(file, contents),
-      );
+  resolve = (
+    file: FileCache.InputSource,
+    range: SourcePositions.Range,
+    contents: String,
+  ) -> {
+    positions = if (
+      range.start.symbol.isEmpty() &&
+      range.end.symbol.isEmpty()
+    ) {
+      Map<SourcePositions.Symbol, Position>[]
+    } else {
+      symbols.getOrAdd(file, () ->
+        SourcePositions.Index::create(
+          SkipParser.parseSource(contents, true).i0.tree,
+        ).symbols
+      )
     };
-    strErrors.push(strTraces.join("\n"));
+    range.resolve(positions)
   };
-  strErrors.join("")
+  errors
+    .map(error -> {
+      traces = error.traces.map(trace -> {
+        (pos, message) = trace;
+        contents = get_file(pos.file);
+        range = resolve(pos.file, pos.range, contents);
+        ResolvedTrace{
+          path => pos.file.path,
+          range,
+          message,
+          excerpt => get_context_of_pos(range, contents) +
+            staleSnapshotNote(pos.file, contents),
+        }
+      });
+      fix = error.fix.map(fix -> {
+        file = error.range().file;
+        ResolvedFix{
+          range => resolve(file, fix.oldRange, get_file(file)),
+          newText => fix.newText,
+          speculative => fix.speculative,
+          title => fix.title,
+        }
+      });
+      ResolvedError{traces => traces.collect(Array), fix}
+    })
+    .collect(Array)
+}
+
+fun renderErrorsText(errors: Array<ResolvedError>): String {
+  errors.map(error -> error.toText()).join("")
+}
+
+fun errorsToString(
+  errors: Vector<Error>,
+  get_file: (FileCache.InputSource) -> String,
+): String {
+  renderErrorsText(resolveErrors(errors, get_file))
 }
 
 fun printErrors(
@@ -150,7 +204,20 @@ class ErrorsFile(value: List<SkipErrorException>) extends SKStore.File
 // A rendered compilation failure. The command-line handler reports it and
 // exits before synchronization commits the failed update. In batch mode the
 // unit handler records it and continues with the remaining isolated units.
-class CompileFailureException{message: String} extends Exception {
+// `errors` keeps the resolved diagnostics behind `message`, if any, so the
+// handler can report them in another format.
+class CompileFailureException{
+  message: String,
+  errors: Array<ResolvedError> = Array[],
+} extends Exception {
+  static fun fromErrors(
+    errors: Vector<Error>,
+    get_file: (FileCache.InputSource) -> String,
+  ): this {
+    resolved = resolveErrors(errors, get_file);
+    static{message => renderErrorsText(resolved), errors => resolved}
+  }
+
   fun getMessage(): String {
     this.message
   }
@@ -171,12 +238,10 @@ fun throwRenderedErrors<T>(
   get_file = file -> {
     FileCache.fileDir.unsafeGetArray(context, file)[0].value
   };
-  throw CompileFailureException{
-    message => errorsToString(
-      errors.map(x -> x.errors).flatten().collect(Vector),
-      get_file,
-    ),
-  }
+  throw CompileFailureException::fromErrors(
+    errors.map(x -> x.errors).flatten().collect(Vector),
+    get_file,
+  )
 }
 
 fun keepErrors(
@@ -289,14 +354,11 @@ fun renderTextRange(range: TextRange): String {
   )}`;
 }
 
-private fun render_pos(
-  source: FileCache.InputSource,
-  range: TextRange,
-): String {
+private fun render_pos(source_path: String, range: TextRange): String {
   // TODO: Better heuristic to use relative path when relevant.
   cwd = getcwd();
-  path = source.path;
-  if (source.path.startsWith(cwd)) {
+  path = source_path;
+  if (source_path.startsWith(cwd)) {
     !path = path.stripPrefix(cwd + "/");
   };
   file = `File "${path}"`;

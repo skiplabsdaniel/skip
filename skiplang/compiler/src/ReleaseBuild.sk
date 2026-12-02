@@ -53,12 +53,10 @@ fun throwErrors(context: mutable SKStore.Context): void {
   | Some(file) ->
     errors = SkipError.ErrorsFile::type(file).value;
     if (!errors.isEmpty()) {
-      throw SkipError.CompileFailureException{
-        message => SkipError.errorsToString(
-          errors.reversed().map(x -> x.errors).flatten().collect(Vector),
-          source -> FileCache.fileDir.unsafeGetArray(context, source)[0].value,
-        ),
-      }
+      throw SkipError.CompileFailureException::fromErrors(
+        errors.reversed().map(x -> x.errors).flatten().collect(Vector),
+        source -> FileCache.fileDir.unsafeGetArray(context, source)[0].value,
+      )
     }
   | None() -> void
   }
