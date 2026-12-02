@@ -130,7 +130,7 @@ skfmt -i path/to/file.sk                 # format in place
 skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 ```
 
-`-i`/`--inplace` cannot be combined with `-`; `--assume-filename` is only valid with `-`.
+`-i`/`--inplace` cannot be combined with `-`; `--assume-filename` is only valid with `-`. `--error-format <human|json>` reports syntax errors like `skc --error-format`.
 
 ### `sklsp` (language server, `skiplang/sklsp/`)
 

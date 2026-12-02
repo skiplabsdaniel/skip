@@ -45,6 +45,15 @@ untracked fun main(): void {
         .value_name("FILENAME")
         .about("File name used to report errors on stdin"),
     )
+    .arg(
+      Cli.Arg::string("error-format")
+        .value_name("FORMAT")
+        .default("human")
+        .about(
+          "Format of the syntax errors on stderr: human (default) or json " +
+            "(one JSON object per line, as with skc).",
+        ),
+    )
     .help()
     .runtimeArgs()
     .parseArgs();
@@ -52,6 +61,18 @@ untracked fun main(): void {
   inplace = args.getBool("inplace");
   filenames = args.getArray("files");
   assumeFilename = args.maybeGetString("assume-filename");
+  errorFormat = SkipError.ErrorFormat::fromString(
+    args.getString("error-format"),
+  ) match {
+  | Some(format) -> format
+  | None() ->
+    print_error(
+      `Invalid --error-format: ${args.getString(
+        "error-format",
+      )} (expected human or json)`,
+    );
+    skipExit(1)
+  };
   for (file in filenames) {
     contents = if (file == "-") {
       invariant(!inplace, "Cannot use both - and -i");
@@ -81,7 +102,18 @@ untracked fun main(): void {
           FileSystem.readTextFile(f.path)
         }
       };
-      print_error_ln(SkipError.errorsToString(Vector[error], get_file));
+      errorFormat match {
+      | SkipError.HumanErrorFormat() ->
+        print_error_ln(SkipError.errorsToString(Vector[error], get_file))
+      | SkipError.JSONErrorFormat() ->
+        SkipError.reportCompileFailure(
+          SkipError.CompileFailureException::fromErrors(
+            Vector[error],
+            get_file,
+          ),
+          errorFormat,
+        )
+      };
       skipExit(1)
     | Success(formattedContents) ->
       if (inplace) {

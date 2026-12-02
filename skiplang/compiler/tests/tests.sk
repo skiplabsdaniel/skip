@@ -253,6 +253,34 @@ private fun skfmtStdinErrors(): void {
   T.expectTrue(p.stderr.contains("1 | fun f(: Int { 0 }"), p.stderr)
 }
 
+// `skfmt --error-format=json` reports syntax errors as skc does.
+private fun skfmtJsonErrors(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  FileSystem.writeTextFile(source, "fun ok(): Int { 1 }\nfun f(: Int { 0 }\n");
+  run = (format: String) ->
+    System.subprocess(
+      Array["env", "SKARGO_BIN=skfmt", "skfmt", "--error-format", format, source],
+    ).fromSuccess();
+  failed = run("json");
+  T.expectEq(failed.exitcode(), 1, failed.stderr);
+  error = JSON.decode(failed.stderr.trim()).expectObject();
+  T.expectEq(error.getString("message"), "Expected ')'. Found ':'.");
+  trace = error.getArray("traces").value[0].expectObject();
+  T.expectEq(trace.getString("file"), source);
+  T.expectEq(
+    trace.getObject("range").encode(),
+    "{\"start\": {\"line\": 1, \"column\": 6}, " +
+      "\"end\": {\"line\": 1, \"column\": 7}}",
+  );
+  invalid = run("xml");
+  _ = System.subprocess(Array["rm", "-rf", dir]);
+  T.expectEq(invalid.exitcode(), 1, invalid.stderr);
+  T.expectTrue(invalid.stderr.contains("Invalid --error-format: xml"))
+}
+
 // A check types the dependencies in a step of its own, committed even when
 // the package then fails: a package that never checked cleanly does not
 // re-type its dependencies on every invocation.
@@ -4795,6 +4823,7 @@ untracked fun main(): void {
         func => () ~> wasm32ObjectAllocSizes(),
       },
       T.Test{name => "skfmt_stdin_errors", func => () ~> skfmtStdinErrors()},
+      T.Test{name => "skfmt_json_errors", func => () ~> skfmtJsonErrors()},
       T.Test{
         name => "skfmt_nested_or_patterns",
         func => () ~> formatNestedOrPatternsTest(),
