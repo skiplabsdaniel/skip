@@ -232,6 +232,67 @@ private macro fun addExpTestFunctions(
   coveredModules
 }
 
+// A check types the dependencies in a step of its own, committed even when
+// the package then fails: a package that never checked cleanly does not
+// re-type its dependencies on every invocation.
+private fun checkKeepsDependenciesOnErrors(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  data = dir + "/data";
+  kTyping = "Typing the dependencies of the check on their own";
+  writeSource = (contents: String, timestamp: String) -> {
+    FileSystem.writeTextFile(source, contents);
+    // FileCache uses second-resolution mtimes to discover edits.
+    touched = System.subprocess(
+      Array["touch", "-t", timestamp, source],
+    ).fromSuccess();
+    T.expectTrue(touched.success(), touched.stderr)
+  };
+  check = (init: Bool) ->
+    System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--check",
+          "--verbose",
+          if (init) "--init" else "--data",
+          data,
+          source,
+        ],
+      ),
+    ).fromSuccess();
+  try {
+    writeSource("fun bad(): Int { \"text\" }\n", "200001010000.01");
+    first = check(true);
+    T.expectEq(first.exitcode(), 2, first.stderr);
+    T.expectTrue(first.stderr.contains(kTyping), first.stderr);
+    T.expectTrue(first.stderr.contains("return type 'Int'"), first.stderr);
+
+    // The dependencies typed by the failed check were kept.
+    second = check(false);
+    T.expectEq(second.exitcode(), 2, second.stderr);
+    T.expectFalse(second.stderr.contains(kTyping), second.stderr);
+    T.expectTrue(second.stderr.contains("return type 'Int'"), second.stderr);
+
+    writeSource("fun bad(): Int { 1 }\n", "200001010000.02");
+    fixed = check(false);
+    T.expectTrue(fixed.success(), fixed.stderr);
+    T.expectFalse(fixed.stderr.contains(kTyping), fixed.stderr);
+
+    writeSource("fun bad(): Int { \"again\" }\n", "200001010000.03");
+    again = check(false);
+    T.expectEq(again.exitcode(), 2, again.stderr);
+    T.expectTrue(again.stderr.contains("return type 'Int'"), again.stderr)
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir])
+}
+
 // `--error-format=json` reports one JSON object per error and per line, with
 // 0-based positions, so that tools such as editors can consume diagnostics.
 private fun jsonErrorFormat(): void {
@@ -4686,6 +4747,10 @@ untracked fun main(): void {
         func => () ~> incrementalFrontendErrors(),
       },
       T.Test{name => "json_error_format", func => () ~> jsonErrorFormat()},
+      T.Test{
+        name => "check_keeps_dependencies_on_errors",
+        func => () ~> checkKeepsDependenciesOnErrors(),
+      },
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),

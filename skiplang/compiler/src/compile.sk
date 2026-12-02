@@ -280,6 +280,8 @@ const closureBodyPolicyKey: String = "COMPILER_CLOSURE_BODY_POLICY";
 const lambdaAnchorPolicyKey: String = "COMPILER_LAMBDA_ANCHOR_POLICY";
 const allowModulePrivateAccessPolicyKey: String = "COMPILER_ALLOW_MODULE_PRIVATE_ACCESS_POLICY";
 const specializationWorkKey: String = "COMPILER_SPECIALIZATION_WORK";
+// Digest of the dependencies whose typing a check committed on its own.
+const checkDependenciesKey: String = "COMPILER_CHECK_DEPENDENCIES";
 
 // Scheduling observation only; never an input to a semantic compiler result.
 // Keep the mapper definition independent of the invocation's batching option.
@@ -1964,7 +1966,7 @@ const sequentialBackendMemoryBoundaries: SortedSet<String> = SortedSet[
 fun compilerPipeline(
   config: Config.Config,
 ): Array<mutable SKStore.Context ~> Bool> {
-  Array[
+  steps = Array<mutable SKStore.Context ~> Bool>[
     context ~> {
       context.removeGlobal(specializationWorkKey);
       context.setGlobal(specializationProgressKey, SKStore.IntFile(0));
@@ -2098,7 +2100,59 @@ fun compilerPipeline(
       throwIfFrontendErrors(context);
       complete
     },
-  ]
+  ];
+  if (config.check) {
+    Array[checkDependenciesStep(config)].concat(steps)
+  } else {
+    steps
+  }
+}
+
+// The number of leading pipeline steps that only prepare the compile:
+// the step that writes the package's sources follows them.
+fun pipelinePreludeSteps(config: Config.Config): Int {
+  if (config.check) 1 else 0
+}
+
+// In check mode, type the dependencies alone and commit them before the
+// package whenever they changed. The writes of a failed step are discarded,
+// so a package whose check keeps failing, e.g. while it is being edited,
+// would otherwise re-type all its dependencies on every invocation. The
+// package is emptied for this step, so that its own errors cannot fail it,
+// and is typed again by the next step. The check configuration is written
+// first so that the backend does nothing.
+fun checkDependenciesStep(
+  config: Config.Config,
+): mutable SKStore.Context ~> Bool {
+  context ~> {
+    digest = hash(
+      config.dependencies
+        .items()
+        .map(item -> (item.i0, item.i1.i1.hash.hash()))
+        .collect(Array)
+        .sorted(),
+    );
+    context.getPersistent(checkDependenciesKey) match {
+    | Some(SKStore.IntFile(previous)) if (previous == digest) -> void
+    | _ ->
+      if (config.verbose) {
+        print_error("Typing the dependencies of the check on their own")
+      };
+      (backendDir, _) = getOrInitializeBackend(
+        context,
+        config.trackedClosureBodies,
+        config.allowModulePrivateAccess,
+      );
+      backendDir.writeArray(
+        context,
+        SKStore.IID(0),
+        Array[ConfigFile(config.backendConfig())],
+      );
+      warm_stdlib(config, context);
+      context.setPersistent(checkDependenciesKey, SKStore.IntFile(digest))
+    };
+    true
+  }
 }
 
 // Compiler policy only; SKStore owns checkpoint advancement, synchronization,
@@ -2115,7 +2169,7 @@ fun runCompilerPipeline(
     (context, phase) ~> {
       profileCompilerMemory(context, "before-" + phase);
       context.!debugMode = debugSKStore;
-      if (phase == 0) {
+      if (phase <= pipelinePreludeSteps(config)) {
         // Keep full archive source inputs out of the reactive backend row.
         // Writing them there and normalizing afterward still leaves it dirty.
         context.!newDirs = SortedSet[]

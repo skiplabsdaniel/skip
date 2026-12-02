@@ -116,7 +116,7 @@ module end;
 | Category | Flags | Notes |
 | --- | --- | --- |
 | Emission | `--emit <link\|sklib\|cdylib\|llvm-ir>`, `-o <PATH>`, `--sklib-name <N>`, `--[no-]link` | `--no-link` prints `---LINK_ARGS_BEGIN---`..`---LINK_ARGS_END---` on native. |
-| Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. |
+| Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. A failed compile persists nothing, except that `--check` types changed dependencies in a step of its own, committed before the package's sources: a check that keeps failing does not re-type its dependencies. |
 | Target & libs | `--target <TRIPLE>`, `--sysroot <DIR>`, `-l <name[=path]>`, `-L <DIR>`, `--[no-]std`, `--link-args "<ARGS>"` | `wasm32*` => 4-byte pointers, 8-byte stack align. |
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |
 | Opt & debug | `-O`/`--opt-level <N>` (default `3`), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
