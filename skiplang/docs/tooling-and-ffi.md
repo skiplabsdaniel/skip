@@ -132,6 +132,14 @@ skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 
 `-i`/`--inplace` cannot be combined with `-`; `--assume-filename` is only valid with `-`.
 
+### `sklsp` (language server, `skiplang/sklsp/`)
+
+LSP over stdin/stdout. It publishes the diagnostics of `skargo check --skcopt=--error-format=json`, run in the workspace root, once the client is initialized and on every `textDocument/didSave` (no unsaved buffers yet).
+
+- **Flags**: `--skargo <PATH>` (default `skargo`), `--target-dir <PATH>` (default `<root>/target/sklsp`, kept apart from the build's incremental `state.db`), `-V`/`--version`. The client's `initializationOptions.targetDir` overrides `--target-dir`.
+- **Root**: `rootUri` (only `file:` URIs), else `rootPath`, else the server's working directory.
+- **Positions**: skc columns (Unicode scalar values) are converted to UTF-16 code units from the file on disk. Errors without source position, or a failed check without skc errors, are shown with `window/showMessage`.
+
 ---
 
 ## 5. C/C++ FFI & Memory Model

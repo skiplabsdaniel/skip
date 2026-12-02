@@ -1,0 +1,60 @@
+// sklsp: a language server for Skip over stdin/stdout.
+
+module Sklsp;
+
+fun main(): void {
+  args = Cli.Command("sklsp")
+    .about("Language server for Skip (LSP over stdin/stdout)")
+    .arg(
+      Cli.Arg::bool("version")
+        .short("V")
+        .long("version")
+        .about("Print version info and exit"),
+    )
+    .arg(
+      Cli.Arg::string("skargo")
+        .value_name("PATH")
+        .default("skargo")
+        .about("skargo executable used to check the workspace"),
+    )
+    .arg(
+      Cli.Arg::string("target-dir")
+        .value_name("PATH")
+        .about(
+          "Directory for the artifacts and incremental state of the checks " +
+            "(default: <root>/target/sklsp)",
+        ),
+    )
+    .parseArgs();
+  args.error match {
+  | Some(exn) ->
+    print_error_ln(exn.getMessage().trim());
+    print_error(Cli.usage(args.cmd, false));
+    skipExit(1)
+  | None() -> void
+  };
+  if (args.getBool("version")) {
+    print_string(`sklsp ${#env ("SKARGO_PKG_VERSION")}`);
+    skipExit(0)
+  };
+
+  skargo = args.getString("skargo");
+  server = mutable Server(
+    Options{targetDir => args.maybeGetString("target-dir")},
+    (root, targetDir) -> runSkargoCheck(skargo, root, targetDir),
+  );
+  reader = mutable IO.BufferedReader(IO.stdin());
+  writer = IO.stdout();
+  loop {
+    readMessage(reader) match {
+    // The client closed the input without `exit`.
+    | None() -> skipExit(1)
+    | Some(body) ->
+      (messages, exitCode) = server.handle(body);
+      messages.each(message -> writeMessage(writer, message));
+      exitCode.each(code -> skipExit(code))
+    }
+  }
+}
+
+module end;

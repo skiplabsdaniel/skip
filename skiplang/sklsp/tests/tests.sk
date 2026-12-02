@@ -1,0 +1,230 @@
+module alias T = SKTest;
+
+module SklspTests;
+
+private fun reader(
+  text: String,
+): mutable IO.BufferedReader<mutable Bytes.Cursor> {
+  mutable IO.BufferedReader(Bytes.Cursor::create(text.bytes()))
+}
+
+@test
+fun readMessages(): void {
+  // Content-Length counts bytes, not characters.
+  first = "{\"text\":\"é\"}";
+  input = Sklsp.encodeMessage(first) + "content-length: 2\r\nX: y\r\n\r\n{}";
+  T.expectEq(
+    Sklsp.encodeMessage(first).startsWith("Content-Length: 13\r\n"),
+    true,
+  );
+  messages = reader(input);
+  T.expectEq(Sklsp.readMessage(messages), Some(first));
+  T.expectEq(Sklsp.readMessage(messages), Some("{}"));
+  T.expectEq(Sklsp.readMessage(messages), None());
+  T.expectThrow(() -> _ = Sklsp.readMessage(reader("X: y\r\n\r\n{}")));
+  T.expectThrow(() ->
+    _ = Sklsp.readMessage(reader("Content-Length: 9\r\n\r\n{}"))
+  );
+  T.expectThrow(() -> _ = Sklsp.readMessage(reader("Content-Length: 2\r\n")))
+}
+
+@test
+fun fileUris(): void {
+  T.expectEq(Sklsp.pathToUri("/a b/é.sk"), "file:///a%20b/%C3%A9.sk");
+  T.expectEq(Sklsp.uriToPath("file:///a%20b/%C3%A9.sk"), Some("/a b/é.sk"));
+  T.expectEq(Sklsp.uriToPath("file://localhost/x/y.sk"), Some("/x/y.sk"));
+  T.expectEq(Sklsp.uriToPath("file:///c%3A/x"), Some("/c:/x"));
+  T.expectEq(Sklsp.uriToPath("untitled:Untitled-1"), None())
+}
+
+@test
+fun utf16Columns(): void {
+  // U+1F600 takes two UTF-16 code units.
+  line = Some("a\U0001F600b");
+  T.expectEq(Sklsp.utf16Column(line, 0), 0);
+  T.expectEq(Sklsp.utf16Column(line, 2), 3);
+  T.expectEq(Sklsp.utf16Column(line, 3), 4);
+  // Past the end of the line, and without the line, columns are unchanged.
+  T.expectEq(Sklsp.utf16Column(line, 5), 6);
+  T.expectEq(Sklsp.utf16Column(None(), 5), 5)
+}
+
+const kSkcOutput: String = "    Checking: pkg v0.1.0 [lib] (/root)\n" +
+  "{\"message\": \"Bad type\", \"traces\": [" +
+  "{\"file\": \"src/a.sk\", \"range\": {\"start\": {\"line\": 1, \"column\": 2}, " +
+  "\"end\": {\"line\": 1, \"column\": 5}}, \"message\": \"Bad type\"}, " +
+  "{\"file\": \"/abs/b.sk\", \"range\": null, \"message\": \"The type: Int\"}" +
+  "], \"fix\": null}\n" +
+  "{not json\n" +
+  "{\"message\": \"Native command failed\", \"traces\": [], \"fix\": null}\n";
+
+@test
+fun skcErrors(): void {
+  errors = Sklsp.parseSkcErrors(kSkcOutput);
+  T.expectEq(errors.size(), 2);
+  T.expectEq(errors[0].traces.size(), 2);
+  T.expectEq(errors[0].traces[0].path, "src/a.sk");
+  T.expectTrue(errors[0].traces[1].range.isNone());
+  T.expectEq(errors[1].message, "Native command failed")
+}
+
+@test
+fun diagnostics(): void {
+  errors = Sklsp.parseSkcErrors(kSkcOutput);
+  related = Sklsp.Diagnostics::create(
+    errors,
+    "/root",
+    mutable Sklsp.SourceLines(),
+    true,
+  );
+  T.expectEq(related.byPath.keys().collect(Array), Array["/root/src/a.sk"]);
+  T.expectEq(
+    related.byPath["/root/src/a.sk"][0].encode(),
+    "{\"range\": {\"start\": {\"line\": 1, \"character\": 2}, " +
+      "\"end\": {\"line\": 1, \"character\": 5}}, \"severity\": 1, " +
+      "\"source\": \"skc\", \"message\": \"Bad type\", " +
+      "\"relatedInformation\": [{\"location\": {\"uri\": \"file:///abs/b.sk\", " +
+      "\"range\": {\"start\": {\"line\": 0, \"character\": 0}, " +
+      "\"end\": {\"line\": 0, \"character\": 0}}}, " +
+      "\"message\": \"The type: Int\"}]}",
+  );
+  T.expectEq(related.unlocated, Array["Native command failed"]);
+
+  // Without client support for related information, the message has all the
+  // traces.
+  joined = Sklsp.Diagnostics::create(
+    errors,
+    "/root",
+    mutable Sklsp.SourceLines(),
+    false,
+  );
+  diagnostic = joined.byPath["/root/src/a.sk"][0].expectObject();
+  T.expectEq(diagnostic.getString("message"), "Bad type\nThe type: Int");
+  T.expectTrue(diagnostic.maybeGet("relatedInformation").isNone())
+}
+
+private fun request(id: Int, method: String, params: String = "{}"): String {
+  `{"jsonrpc": "2.0", "id": ${id}, "method": "${method}", "params": ${params}}`
+}
+
+private fun notify(method: String, params: String = "{}"): String {
+  `{"jsonrpc": "2.0", "method": "${method}", "params": ${params}}`
+}
+
+@test
+fun serverLifecycle(): void {
+  outputs = mutable Vector[
+    Sklsp.CheckResult(false, kSkcOutput),
+    Sklsp.CheckResult(true, "    Finished: dev target(s) in 1s\n"),
+    Sklsp.CheckResult(false, "error: could not find `Skargo.toml`\n"),
+  ];
+  checks = mutable Vector<(String, String)>[];
+  server = mutable Sklsp.Server(Sklsp.Options{}, (root, targetDir) -> {
+    result = outputs[checks.size()];
+    checks.push((root, targetDir));
+    result
+  });
+  handle = (body: String) -> {
+    (messages, exitCode) = server.handle(body);
+    (messages.map(message -> message.encode()), exitCode)
+  };
+
+  // Requests fail before `initialize`.
+  (early, _) = handle(request(1, "textDocument/hover"));
+  T.expectTrue(early[0].contains("-32002"), early[0]);
+
+  (initialized, _) = handle(
+    request(
+      2,
+      "initialize",
+      "{\"rootUri\": \"file:///root\", \"capabilities\": {\"textDocument\": " +
+        "{\"publishDiagnostics\": {\"relatedInformation\": true}}}}",
+    ),
+  );
+  T.expectTrue(
+    initialized[0].contains("\"save\": {\"includeText\": false}"),
+    initialized[0],
+  );
+
+  // Checks the workspace once initialized: one file with diagnostics and an
+  // error without position.
+  (published, _) = handle(notify("initialized"));
+  T.expectEq(checks.collect(Array), Array[("/root", "/root/target/sklsp")]);
+  T.expectEq(published.size(), 2);
+  T.expectTrue(
+    published[0].contains("\"uri\": \"file:///root/src/a.sk\""),
+    published[0],
+  );
+  T.expectTrue(published[1].contains("window/showMessage"), published[1]);
+
+  // A clean check clears the diagnostics published before.
+  (cleared, _) = handle(notify("textDocument/didSave"));
+  T.expectEq(
+    cleared,
+    Array[
+      "{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/publishDiagnostics\", " +
+        "\"params\": {\"uri\": \"file:///root/src/a.sk\", \"diagnostics\": []}}",
+    ],
+  );
+
+  // A failed check without skc errors reports its output.
+  (failed, _) = handle(notify("textDocument/didSave"));
+  T.expectEq(failed.size(), 1);
+  T.expectTrue(failed[0].contains("could not find"), failed[0]);
+
+  (unknown, _) = handle(request(3, "textDocument/hover"));
+  T.expectTrue(unknown[0].contains("-32601"), unknown[0]);
+  (ignored, _) = handle(notify("$/cancelRequest"));
+  T.expectEq(ignored.size(), 0);
+  (parseError, _) = handle("{");
+  T.expectTrue(parseError[0].contains("-32700"), parseError[0]);
+
+  (shutdown, _) = handle(request(4, "shutdown"));
+  T.expectEq(
+    shutdown,
+    Array["{\"jsonrpc\": \"2.0\", \"id\": 4, \"result\": null}"],
+  );
+  T.expectEq(handle(notify("exit")).i1, Some(0))
+}
+
+@test
+fun exitWithoutShutdown(): void {
+  server = mutable Sklsp.Server(Sklsp.Options{}, (_, _) ->
+    Sklsp.CheckResult(true, "")
+  );
+  T.expectEq(server.handle(notify("exit")).i1, Some(1))
+}
+
+@test
+fun targetDirOptions(): void {
+  checks = mutable Vector<String>[];
+  server = mutable Sklsp.Server(
+    Sklsp.Options{targetDir => Some("/from/cli")},
+    (_, targetDir) -> {
+      checks.push(targetDir);
+      Sklsp.CheckResult(true, "")
+    },
+  );
+  _ = server.handle(request(1, "initialize", "{\"rootPath\": \"/root\"}"));
+  _ = server.handle(notify("initialized"));
+  // initializationOptions take precedence over the command line.
+  other = mutable Sklsp.Server(
+    Sklsp.Options{targetDir => Some("/from/cli")},
+    (_, targetDir) -> {
+      checks.push(targetDir);
+      Sklsp.CheckResult(true, "")
+    },
+  );
+  _ = other.handle(
+    request(
+      1,
+      "initialize",
+      "{\"rootPath\": \"/root\", " +
+        "\"initializationOptions\": {\"targetDir\": \"/from/client\"}}",
+    ),
+  );
+  _ = other.handle(notify("initialized"));
+  T.expectEq(checks.collect(Array), Array["/from/cli", "/from/client"])
+}
+
+module end;

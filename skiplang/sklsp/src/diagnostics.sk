@@ -1,0 +1,170 @@
+// Conversion of the errors of `skc --error-format=json` into LSP diagnostics.
+
+module Sklsp;
+
+// A 0-based position as skc reports it: columns count Unicode scalar values.
+value class SkcPosition(line: Int, column: Int)
+
+class SkcTrace{
+  path: String,
+  range: ?(SkcPosition, SkcPosition),
+  message: String,
+}
+
+class SkcError{message: String, traces: Array<SkcTrace>}
+
+// The skc errors among the lines of `output`. Other lines, such as the
+// progress that skargo prints, are skipped.
+fun parseSkcErrors(output: String): Array<SkcError> {
+  output
+    .split("\n")
+    .map(line -> line.trim())
+    .filter(line -> line.startsWith("{"))
+    .map(line ->
+      try {
+        Some(skcErrorFromJSON(JSON.decode(line).expectObject()))
+      } catch {
+      | _ -> None()
+      }
+    )
+    .filterNone()
+    .collect(Array)
+}
+
+private fun skcErrorFromJSON(json: JSON.Object): SkcError {
+  traces = json.getArray("traces").value.map(value -> {
+    trace = value.expectObject();
+    range = trace.get("range") match {
+    | JSON.Null() -> None()
+    | bounds ->
+      position = (key: String) -> {
+        point = bounds.expectObject().getObject(key);
+        SkcPosition(point.getInt("line"), point.getInt("column"))
+      };
+      Some((position("start"), position("end")))
+    };
+    SkcTrace{
+      path => trace.getString("file"),
+      range,
+      message => trace.getString("message"),
+    }
+  });
+  SkcError{
+    message => json.getString("message"),
+    traces => traces.collect(Array),
+  }
+}
+
+// The text of source files, read on demand to convert columns.
+mutable class SourceLines(
+  private lines: mutable Map<String, ?Array<String>> = mutable Map[],
+) {
+  mutable fun line(path: String, line: Int): ?String {
+    // FileSystem.readTextFile exits the process when it cannot read a file.
+    this.lines.getOrAdd(path, () ->
+      if (FileSystem.exists(path) && !FileSystem.isDirectory(path)) {
+        Some(FileSystem.readTextFile(path).split("\n").collect(Array))
+      } else {
+        None()
+      }
+    ).flatMap(lines -> lines.maybeGet(line))
+  }
+}
+
+// The UTF-16 offset of the Unicode scalar `column` of `line`: the protocol
+// counts positions in UTF-16 code units by default.
+fun utf16Column(line: ?String, column: Int): Int {
+  line match {
+  | None() -> column
+  | Some(text) ->
+    units = 0;
+    count = 0;
+    for (char in text) {
+      if (count >= column) break void;
+      !units = units + (if (char.code() >= 0x10000) 2 else 1);
+      !count = count + 1
+    };
+    units + max(0, column - count)
+  }
+}
+
+// The diagnostics of `errors` grouped by the absolute path of their file, and
+// the messages of the errors without a source position.
+class Diagnostics{
+  byPath: Map<String, Array<JSON.Value>>,
+  unlocated: Array<String>,
+} {
+  static fun create(
+    errors: Array<SkcError>,
+    root: String,
+    sources: mutable SourceLines,
+    relatedInformation: Bool,
+  ): Diagnostics {
+    byPath = mutable Map<String, mutable Vector<JSON.Value>>[];
+    unlocated = mutable Vector<String>[];
+    absolute = (path: String) ->
+      if (Path.isAbsolute(path)) path else Path.join(root, path);
+    lspRange = (path: String, range: ?(SkcPosition, SkcPosition)) -> {
+      (start, end) = range.default((SkcPosition(0, 0), SkcPosition(0, 0)));
+      position = (point: SkcPosition) ->
+        JSON.Object[
+          "line" => JSON.IntNumber(point.line),
+          "character" => JSON.IntNumber(
+            utf16Column(sources.line(path, point.line), point.column),
+          ),
+        ];
+      JSON.Object["start" => position(start), "end" => position(end)]
+    };
+    for (error in errors) {
+      if (error.traces.isEmpty()) {
+        unlocated.push(error.message);
+        continue
+      };
+      primary = error.traces[0];
+      path = absolute(primary.path);
+      related = error.traces.slice(1);
+      message = if (relatedInformation) {
+        primary.message
+      } else {
+        error.traces.map(trace -> trace.message).join("\n")
+      };
+      fields = mutable Vector<(String, JSON.Value)>[
+        ("range", lspRange(path, primary.range)),
+        ("severity", JSON.IntNumber(1)),
+        ("source", JSON.String("skc")),
+        ("message", JSON.String(message)),
+      ];
+      if (relatedInformation && !related.isEmpty()) {
+        fields.push(
+          (
+            "relatedInformation",
+            JSON.Array::createFromItems(
+              related.map(trace -> {
+                tracePath = absolute(trace.path);
+                JSON.Object[
+                  "location" => JSON.Object[
+                    "uri" => JSON.String(pathToUri(tracePath)),
+                    "range" => lspRange(tracePath, trace.range),
+                  ],
+                  "message" => JSON.String(trace.message),
+                ]
+              }),
+            ),
+          ),
+        )
+      };
+      byPath
+        .getOrAdd(path, () -> mutable Vector[])
+        .push(JSON.Object::createFromItems(fields.collect(Array)));
+    };
+    Diagnostics{
+      byPath => byPath
+        .items()
+        .map(item -> (item.i0, item.i1.collect(Array)))
+        .collect(Map),
+      unlocated => unlocated.collect(Array),
+    }
+  }
+}
+
+module end;

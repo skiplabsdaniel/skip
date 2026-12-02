@@ -1,0 +1,87 @@
+// The LSP base protocol: JSON-RPC 2.0 messages, each framed by a header part
+// of `Name: value\r\n` lines, an empty line, and a body of `Content-Length`
+// bytes. The framing does not depend on the transport, so stdio, sockets and
+// pipes can share it.
+
+module Sklsp;
+
+class ProtocolError(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+// Read the body of the next message, or None() at the end of the input.
+fun readMessage<R: mutable IO.BufRead>(reader: R): ?String {
+  contentLength: ?Int = None();
+  headerStarted = false;
+  loop {
+    line = reader.read_line() match {
+    | Success(line) -> line
+    | Failure(err) -> throw err
+    };
+    if (line.isEmpty()) {
+      if (headerStarted) throw ProtocolError("Unexpected end of header");
+      return None()
+    };
+    !headerStarted = true;
+    field = line.stripSuffix("\n").stripSuffix("\r");
+    if (field.isEmpty()) break void;
+    (name, value) = field.splitFirst(":");
+    if (name.trim().lowercase() == "content-length") {
+      !contentLength = value.trim().toIntOption()
+    }
+  };
+  length = contentLength match {
+  | Some(length) if (length >= 0) -> length
+  | _ -> throw ProtocolError("Missing or invalid Content-Length header")
+  };
+  body = Array::mfill(length, UInt8::truncate(0));
+  reader.read_exact(body.mbytes()) match {
+  | Success _ -> Some(String::fromUtf8(body))
+  | Failure _ -> throw ProtocolError("Unexpected end of message body")
+  }
+}
+
+// Frame `body` as a message.
+fun encodeMessage(body: String): String {
+  `Content-Length: ${String.byteSize(body)}\r\n\r\n${body}`
+}
+
+fun writeMessage<W: mutable IO.Write>(writer: W, message: JSON.Value): void {
+  writer.write_all(encodeMessage(message.encode()).bytes()) match {
+  | Success _ -> void
+  | Failure(err) -> throw err
+  }
+}
+
+// JSON-RPC error codes.
+const kParseError: Int = -32700;
+const kInvalidRequest: Int = -32600;
+const kMethodNotFound: Int = -32601;
+const kServerNotInitialized: Int = -32002;
+
+fun response(id: JSON.Value, result: JSON.Value): JSON.Value {
+  JSON.Object["jsonrpc" => JSON.String("2.0"), "id" => id, "result" => result]
+}
+
+fun errorResponse(id: JSON.Value, code: Int, message: String): JSON.Value {
+  JSON.Object[
+    "jsonrpc" => JSON.String("2.0"),
+    "id" => id,
+    "error" => JSON.Object[
+      "code" => JSON.IntNumber(code),
+      "message" => JSON.String(message),
+    ],
+  ]
+}
+
+fun notification(method: String, params: JSON.Value): JSON.Value {
+  JSON.Object[
+    "jsonrpc" => JSON.String("2.0"),
+    "method" => JSON.String(method),
+    "params" => params,
+  ]
+}
+
+module end;

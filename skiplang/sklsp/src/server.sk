@@ -1,0 +1,222 @@
+// The language server: it answers the lifecycle requests and publishes the
+// diagnostics of `skargo check` when the client is initialized and whenever a
+// document is saved.
+
+module Sklsp;
+
+class Options{targetDir: ?String = None()}
+
+class CheckResult(success: Bool, output: String)
+
+// Check the package at `root`, keeping the incremental state in `targetDir`,
+// apart from the build's.
+fun runSkargoCheck(
+  skargo: String,
+  root: String,
+  targetDir: String,
+): CheckResult {
+  System.popen{
+    args => Array[
+      skargo,
+      "check",
+      "--target-dir",
+      targetDir,
+      "--skcopt=--error-format=json",
+    ],
+    cwd => Some(root),
+  } match {
+  | Success(p) -> CheckResult(p.success(), p.stdout + "\n" + p.stderr)
+  | Failure(err) ->
+    CheckResult(false, `Could not run ${skargo}: ${err.getMessage()}`)
+  }
+}
+
+mutable class Server(
+  options: Options,
+  // (root, targetDir) -> result; injected so that tests need no toolchain.
+  check: (String, String) -> CheckResult,
+  private mutable root: ?String = None(),
+  private mutable targetDir: ?String = None(),
+  private mutable relatedInformation: Bool = false,
+  private mutable shutdownRequested: Bool = false,
+  // Paths with published diagnostics, to clear them once fixed.
+  private mutable published: Set<String> = Set[],
+) {
+  // Handle the message `body`: the messages to send back and, when the
+  // client asked the server to exit, the exit code.
+  mutable fun handle(body: String): (Array<JSON.Value>, ?Int) {
+    message = try {
+      Some(JSON.decode(body).expectObject())
+    } catch {
+    | _ -> None()
+    };
+    message match {
+    | None() ->
+      (Array[errorResponse(JSON.Null(), kParseError, "Parse error")], None())
+    | Some(json) ->
+      id = json.maybeGet("id");
+      params = json.maybeGet("params").default(JSON.Null());
+      json.maybeGetString("method") match {
+      // A response to a request of the server: none is sent yet.
+      | None() -> (Array[], None())
+      | Some("exit") -> (Array[], Some(if (this.shutdownRequested) 0 else 1))
+      | Some(method) ->
+        if (this.root.isNone() && method != "initialize") {
+          // Before `initialize`, requests fail and notifications are dropped.
+          (
+            id
+              .map(requestId ->
+                Array[
+                  errorResponse(
+                    requestId,
+                    kServerNotInitialized,
+                    "Server not initialized",
+                  ),
+                ]
+              )
+              .default(Array[]),
+            None(),
+          )
+        } else {
+          (this.dispatch(method, id, params), None())
+        }
+      }
+    }
+  }
+
+  private mutable fun dispatch(
+    method: String,
+    optId: ?JSON.Value,
+    params: JSON.Value,
+  ): Array<JSON.Value> {
+    (method, optId) match {
+    | ("initialize", Some(id)) -> Array[response(id, this.initialize(params))]
+    | ("initialized", None()) -> this.publishDiagnostics()
+    | ("textDocument/didSave", None()) -> this.publishDiagnostics()
+    | ("shutdown", Some(id)) ->
+      this.!shutdownRequested = true;
+      Array[response(id, JSON.Null())]
+    | (_, Some(id)) ->
+      Array[errorResponse(id, kMethodNotFound, `Unknown method ${method}`)]
+    | (_, None()) -> Array[]
+    }
+  }
+
+  private mutable fun initialize(params: JSON.Value): JSON.Value {
+    fields = params match {
+    | JSON.Object(fields) -> fields
+    | _ -> Map[]
+    };
+    stringField = (object: Map<String, JSON.Value>, key: String) ->
+      object.maybeGet(key) match {
+      | Some(JSON.String(value)) -> Some(value)
+      | _ -> None()
+      };
+    root = stringField(fields, "rootUri")
+      .flatMap(uri -> uriToPath(uri))
+      .default(stringField(fields, "rootPath").default(getcwd()));
+    this.!root = Some(root);
+    this.!targetDir = Some(
+      (fields.maybeGet("initializationOptions") match {
+      | Some(JSON.Object(options)) -> stringField(options, "targetDir")
+      | _ -> None()
+      }).default(
+        this.options.targetDir.default(Path.join(root, "target/sklsp")),
+      ),
+    );
+    this.!relatedInformation = nested(
+      params,
+      Array["capabilities", "textDocument", "publishDiagnostics"],
+    ).flatMap(capability -> capability.maybeGet("relatedInformation")) match {
+    | Some(JSON.Bool(supported)) -> supported
+    | _ -> false
+    };
+    JSON.Object[
+      "capabilities" => JSON.Object[
+        "textDocumentSync" => JSON.Object[
+          "openClose" => JSON.Bool(false),
+          "change" => JSON.IntNumber(0),
+          "save" => JSON.Object["includeText" => JSON.Bool(false)],
+        ],
+      ],
+      "serverInfo" => JSON.Object[
+        "name" => JSON.String("sklsp"),
+        "version" => JSON.String(#env ("SKARGO_PKG_VERSION")),
+      ],
+    ]
+  }
+
+  private mutable fun publishDiagnostics(): Array<JSON.Value> {
+    root = this.root.fromSome();
+    check = this.check;
+    result = check(root, this.targetDir.fromSome());
+    errors = parseSkcErrors(result.output);
+    diagnostics = Diagnostics::create(
+      errors,
+      root,
+      mutable SourceLines(),
+      this.relatedInformation,
+    );
+    messages = mutable Vector<JSON.Value>[];
+    for (path => items in diagnostics.byPath) {
+      messages.push(publish(path, items))
+    };
+    for (path in this.published) {
+      if (!diagnostics.byPath.containsKey(path)) {
+        messages.push(publish(path, Array[]))
+      }
+    };
+    this.!published = diagnostics.byPath.keys().collect(Set);
+    unlocated = if (!result.success && errors.isEmpty()) {
+      Array[lastLines(result.output, 20)]
+    } else {
+      diagnostics.unlocated
+    };
+    for (text in unlocated) {
+      messages.push(
+        notification(
+          "window/showMessage",
+          JSON.Object[
+            "type" => JSON.IntNumber(1),
+            "message" => JSON.String(text),
+          ],
+        ),
+      )
+    };
+    messages.collect(Array)
+  }
+}
+
+private fun publish(path: String, diagnostics: Array<JSON.Value>): JSON.Value {
+  notification(
+    "textDocument/publishDiagnostics",
+    JSON.Object[
+      "uri" => JSON.String(pathToUri(path)),
+      "diagnostics" => JSON.Array::createFromItems(diagnostics),
+    ],
+  )
+}
+
+// The value at `keys` in nested objects.
+private fun nested(value: JSON.Value, keys: Array<String>): ?JSON.Object {
+  keys.reduce(
+    (current: ?JSON.Value, key: String) ->
+      current.flatMap(object ->
+        object match {
+        | JSON.Object(fields) -> fields.maybeGet(key)
+        | _ -> None()
+        }
+      ),
+    Some(value),
+  ) match {
+  | Some(object @ JSON.Object _) -> Some(object)
+  | _ -> None()
+  }
+}
+
+private fun lastLines(text: String, count: Int): String {
+  lines = text.trim().split("\n").collect(Array);
+  lines.slice(max(0, lines.size() - count)).join("\n")
+}
+
+module end;
