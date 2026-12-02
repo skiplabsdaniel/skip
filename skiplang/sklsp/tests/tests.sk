@@ -157,7 +157,20 @@ mutable class FakeToolchain(
     (String, String, Array<(String, String)>),
   > = mutable Vector[],
   parsed: mutable Vector<String> = mutable Vector[],
+  // Answers by query kind, and the queries asked.
+  answers: mutable Map<String, JSON.Value> = mutable Map[],
+  queries: mutable Vector<String> = mutable Vector[],
 ) extends Sklsp.Toolchain {
+  mutable fun query(
+    _command: Sklsp.SkcCommand,
+    _targetDir: String,
+    _overrides: Array<(String, String)>,
+    query: String,
+  ): ?JSON.Value {
+    this.queries.push(query);
+    this.answers.maybeGet(query.splitFirst(":").i0)
+  }
+
   mutable fun resolve(
     root: String,
     targetDir: String,
@@ -314,7 +327,7 @@ fun serverLifecycle(): void {
   T.expectEq(failed.size(), 1);
   T.expectTrue(failed[0].contains("Native command failed"), failed[0]);
 
-  (unknown, _) = handle(request(3, "textDocument/hover"));
+  (unknown, _) = handle(request(3, "textDocument/unknown"));
   T.expectTrue(unknown[0].contains("-32601"), unknown[0]);
   (ignored, _) = handle(notify("$/cancelRequest"));
   T.expectEq(ignored.size(), 0);
@@ -501,6 +514,178 @@ fun serverPathMappings(): void {
     published[0].contains("\"uri\": \"file:///c%3A/proj/src/a.sk\""),
     published[0],
   )
+}
+
+private fun skcLocation(
+  file: String,
+  line: Int,
+  start: Int,
+  end: Int,
+  declaration: Bool = false,
+): String {
+  `{"file": "${file}", "range": {"start": {"line": ${line}, ` +
+    `"column": ${start}}, "end": {"line": ${line}, "column": ${end}}}, ` +
+    `"declaration": ${declaration}}`
+}
+
+private fun position(path: String, line: Int, character: Int): String {
+  `{"textDocument": {"uri": "file://${path}"}, ` +
+    `"position": {"line": ${line}, "character": ${character}}`
+}
+
+// Navigation requests are answered by skc queries, with UTF-16 columns
+// converted from and to the document's text.
+@test
+fun navigation(): void {
+  toolchain = fakeToolchain(Array[Sklsp.CheckResult(true, "")]);
+  references =
+    `[${skcLocation("/root/src/a.sk", 0, 6, 9, true)}, ` +
+    `${skcLocation("/root/src/a.sk", 1, 2, 5)}, ` +
+    `${skcLocation("/root/src/b.sk", 3, 0, 3)}]`;
+  toolchain.answers!["hover"] = JSON.decode(
+    `{"type": "Int", "range": {"start": {"line": 1, "column": 2}, ` +
+      `"end": {"line": 1, "column": 5}}}`,
+  );
+  toolchain.answers!["definition"] = JSON.decode(
+    `[${skcLocation("/root/src/a.sk", 0, 6, 9, true)}]`,
+  );
+  toolchain.answers!["references"] = JSON.decode(references);
+  server = mutable Sklsp.Server(Sklsp.Options{}, toolchain);
+  (initialized, _) = exchange(
+    server,
+    request(1, "initialize", "{\"rootPath\": \"/root\"}"),
+  );
+  T.expectTrue(
+    initialized[0].contains("\"renameProvider\": {\"prepareProvider\": true}"),
+    initialized[0],
+  );
+  // U+1F600 takes two UTF-16 code units: character 4 is column 3.
+  _ = exchange(
+    server,
+    document(
+      "textDocument/didOpen",
+      "/root/src/a.sk",
+      "fun foo(): Int { 1 }\n\U0001F600 foo()\n",
+    ),
+  );
+
+  (hover, _) = exchange(
+    server,
+    request(2, "textDocument/hover", position("/root/src/a.sk", 1, 4) + "}"),
+  );
+  T.expectEq(toolchain.queries[0], "hover:/root/src/a.sk:1:3");
+  T.expectTrue(hover[0].contains("```skip\\nInt\\n```"), hover[0]);
+  T.expectTrue(
+    hover[0].contains("\"start\": {\"line\": 1, \"character\": 3}"),
+    hover[0],
+  );
+
+  (definition, _) = exchange(
+    server,
+    request(
+      3,
+      "textDocument/definition",
+      position("/root/src/a.sk", 1, 4) + "}",
+    ),
+  );
+  T.expectTrue(
+    definition[0].contains("\"uri\": \"file:///root/src/a.sk\""),
+    definition[0],
+  );
+
+  (withDeclaration, _) = exchange(
+    server,
+    request(
+      4,
+      "textDocument/references",
+      position("/root/src/a.sk", 1, 4) +
+        ", \"context\": {\"includeDeclaration\": true}}",
+    ),
+  );
+  T.expectEq(withDeclaration[0].split("\"uri\"").collect(Array).size(), 4);
+  (withoutDeclaration, _) = exchange(
+    server,
+    request(
+      5,
+      "textDocument/references",
+      position("/root/src/a.sk", 1, 4) +
+        ", \"context\": {\"includeDeclaration\": false}}",
+    ),
+  );
+  T.expectEq(withoutDeclaration[0].split("\"uri\"").collect(Array).size(), 3);
+
+  (prepared, _) = exchange(
+    server,
+    request(
+      6,
+      "textDocument/prepareRename",
+      position("/root/src/a.sk", 1, 4) + "}",
+    ),
+  );
+  T.expectTrue(
+    prepared[0].contains(
+      "\"result\": {\"start\": {\"line\": 1, \"character\": 3}",
+    ),
+    prepared[0],
+  );
+  (renamed, _) = exchange(
+    server,
+    request(
+      7,
+      "textDocument/rename",
+      position("/root/src/a.sk", 1, 4) + ", \"newName\": \"bar\"}",
+    ),
+  );
+  T.expectTrue(
+    renamed[0].contains("\"file:///root/src/b.sk\": [{\"range\""),
+    renamed[0],
+  );
+  T.expectEq(renamed[0].split("\"newText\": \"bar\"").collect(Array).size(), 4);
+  (invalid, _) = exchange(
+    server,
+    request(
+      8,
+      "textDocument/rename",
+      position("/root/src/a.sk", 1, 4) + ", \"newName\": \"1x\"}",
+    ),
+  );
+  T.expectTrue(invalid[0].contains("-32803"), invalid[0]);
+
+  // Names declared outside the workspace cannot be renamed, even when the
+  // declaration is not among the references.
+  toolchain.answers!["references"] = JSON.decode(
+    `[${skcLocation("/root/src/a.sk", 1, 2, 5)}]`,
+  );
+  (undeclared, _) = exchange(
+    server,
+    request(
+      11,
+      "textDocument/prepareRename",
+      position("/root/src/a.sk", 1, 4) + "}",
+    ),
+  );
+  T.expectTrue(undeclared[0].contains("\"result\": null"), undeclared[0]);
+  toolchain.answers!["references"] = JSON.decode(
+    `[${skcLocation("/opt/std.sk", 0, 0, 3, true)}, ` +
+      `${skcLocation("/root/src/a.sk", 1, 2, 5)}]`,
+  );
+  (outside, _) = exchange(
+    server,
+    request(
+      9,
+      "textDocument/prepareRename",
+      position("/root/src/a.sk", 1, 4) + "}",
+    ),
+  );
+  T.expectTrue(outside[0].contains("\"result\": null"), outside[0]);
+
+  // Without an answer from skc, e.g. on a naming error.
+  _ = toolchain.answers.maybeRemove("hover");
+  (none, _) = exchange(
+    server,
+    request(10, "textDocument/hover", position("/root/src/a.sk", 1, 4) + "}"),
+  );
+  T.expectTrue(none[0].contains("\"result\": null"), none[0])
 }
 
 module end;

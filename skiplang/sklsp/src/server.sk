@@ -15,6 +15,14 @@ class Options{
   pathMappings: Array<PathMapping> = Array[],
 }
 
+const kNavigationRequests: Array<String> = Array[
+  "textDocument/hover",
+  "textDocument/definition",
+  "textDocument/references",
+  "textDocument/prepareRename",
+  "textDocument/rename",
+];
+
 const kDocumentNotifications: Array<String> = Array[
   "textDocument/didOpen",
   "textDocument/didChange",
@@ -40,6 +48,9 @@ mutable class Server(
   // Paths with published diagnostics, to clear them once fixed.
   private mutable published: Set<String> = Set[],
   private documents: mutable Map<String, Document> = mutable Map[],
+  // The texts skc checked instead of the files: the documents' last valid
+  // texts.
+  private mutable overrides: Array<(String, String)> = Array[],
   private mutable pendingCheck: Bool = false,
 ) {
   // Whether a check is due. Checks are deferred so that a burst of edits
@@ -104,6 +115,9 @@ mutable class Server(
       this.updateDocument(method, params);
       this.!pendingCheck = true;
       Array[]
+    | (_, Some(id)) if (kNavigationRequests.contains(method)) ->
+      // Answer from the current documents.
+      this.check().concat(Array[this.navigate(id, method, params)])
     | ("shutdown", Some(id)) ->
       this.!shutdownRequested = true;
       Array[response(id, JSON.Null())]
@@ -179,6 +193,10 @@ mutable class Server(
           "change" => JSON.IntNumber(1),
           "save" => JSON.Object["includeText" => JSON.Bool(false)],
         ],
+        "hoverProvider" => JSON.Bool(true),
+        "definitionProvider" => JSON.Bool(true),
+        "referencesProvider" => JSON.Bool(true),
+        "renameProvider" => JSON.Object["prepareProvider" => JSON.Bool(true)],
       ],
       "serverInfo" => JSON.Object[
         "name" => JSON.String("sklsp"),
@@ -257,6 +275,7 @@ mutable class Server(
     for ((path, document) in updated) {
       this.documents![path] = document
     };
+    this.!overrides = overrides.collect(Array);
     resolved = this.commands match {
     | Some(commands) -> Success(commands)
     | None() -> this.toolchain.resolve(root, targetDir)
@@ -286,11 +305,7 @@ mutable class Server(
     diagnostics = Diagnostics::create(
       errors,
       root,
-      mutable SourceLines(
-        this.documents.items()
-          .map(item -> (item.i0, item.i1.text))
-          .collect(Map),
-      ),
+      this.sources(),
       this.relatedInformation,
       this.paths,
     );
@@ -322,6 +337,254 @@ mutable class Server(
     };
     messages.collect(Array)
   }
+
+  // The text of the documents, else of the files, to convert columns.
+  private readonly fun sources(): mutable SourceLines {
+    mutable SourceLines(
+      this.documents.items().map(item -> (item.i0, item.i1.text)).collect(Map),
+    )
+  }
+
+  // Answer a navigation request: the response to send.
+  private mutable fun navigate(
+    id: JSON.Value,
+    method: String,
+    params: JSON.Value,
+  ): JSON.Value {
+    position = nested(params, Array["position"]);
+    (
+      nested(params, Array["textDocument"])
+        .flatMap(document -> document.maybeGetString("uri"))
+        .flatMap(uri -> this.paths.toServer(uri)),
+      position.flatMap(p -> p.maybeGetInt("line")),
+      position.flatMap(p -> p.maybeGetInt("character")),
+    ) match {
+    | (Some(path), Some(line), Some(character)) ->
+      sources = this.sources();
+      column = scalarColumn(sources.line(path, line), character);
+      kind = method match {
+      | "textDocument/hover" -> "hover"
+      | "textDocument/definition" -> "definition"
+      | _ -> "references"
+      };
+      answer = this.query(kind, path, line, column);
+      method match {
+      | "textDocument/hover" ->
+        response(
+          id,
+          answer match {
+          | Some(hover @ JSON.Object _) ->
+            JSON.Object[
+              "contents" => JSON.Object[
+                "kind" => JSON.String("markdown"),
+                "value" => JSON.String(
+                  "```skip\n" + hover.getString("type") + "\n```",
+                ),
+              ],
+              "range" => lspRange(sources, path, hover.get("range")),
+            ]
+          | _ -> JSON.Null()
+          },
+        )
+      | "textDocument/definition" ->
+        response(
+          id,
+          JSON.Array::createFromItems(
+            locations(answer).map(location ->
+              this.lspLocation(sources, location)
+            ),
+          ),
+        )
+      | "textDocument/references" ->
+        includeDeclaration = nested(params, Array["context"])
+          .flatMap(c -> c.maybeGetBool("includeDeclaration"))
+          .default(true);
+        response(
+          id,
+          JSON.Array::createFromItems(
+            locations(answer)
+              .filter(location ->
+                includeDeclaration ||
+                  !location.maybeGetBool("declaration").default(false)
+              )
+              .map(location -> this.lspLocation(sources, location)),
+          ),
+        )
+      | _ -> this.rename(id, method, params, path, line, column, answer)
+      }
+    | _ -> errorResponse(id, kInvalidParams, "Missing document or position")
+    }
+  }
+
+  // Answer prepareRename and rename from the references of the name.
+  private mutable fun rename(
+    id: JSON.Value,
+    method: String,
+    params: JSON.Value,
+    path: String,
+    line: Int,
+    column: Int,
+    answer: ?JSON.Value,
+  ): JSON.Value {
+    sources = this.sources();
+    references = locations(answer);
+    root = this.root.fromSome();
+    inRoot = (location: JSON.Object) -> {
+      file = location.getString("file");
+      file == root || file.startsWith(root + "/")
+    };
+    // The references are searched in the package: its declaration must be
+    // one of them, e.g. not a class of std.
+    inWorkspace =
+      references.all(inRoot) &&
+      references.any(location ->
+        location.maybeGetBool("declaration").default(false)
+      );
+    // The occurrence at the position.
+    here = references.find(location -> {
+      range = location.getObject("range");
+      start = range.getObject("start");
+      end = range.getObject("end");
+      location.getString("file") == path &&
+        (start.getInt("line"), start.getInt("column")) <= (line, column) &&
+        (line, column) <= (end.getInt("line"), end.getInt("column"))
+    });
+    method match {
+    | "textDocument/prepareRename" ->
+      response(
+        id,
+        (here, inWorkspace) match {
+        | (Some(location), true) ->
+          lspRange(sources, path, location.get("range"))
+        | _ -> JSON.Null()
+        },
+      )
+    | _ ->
+      newName = params match {
+      | JSON.Object(fields) ->
+        fields.maybeGet("newName") match {
+        | Some(JSON.String(name)) -> name
+        | _ -> ""
+        }
+      | _ -> ""
+      };
+      if (!isIdentifier(newName)) {
+        errorResponse(id, kRequestFailed, `Invalid name: ${newName}`)
+      } else if (here.isNone() || !inWorkspace) {
+        errorResponse(
+          id,
+          kRequestFailed,
+          "Only names declared and used in the workspace can be renamed",
+        )
+      } else {
+        edits = mutable Map<String, mutable Vector<JSON.Value>>[];
+        for (location in references) {
+          file = location.getString("file");
+          edits
+            .getOrAdd(this.paths.toClient(file), () -> mutable Vector[])
+            .push(
+              JSON.Object[
+                "range" => lspRange(sources, file, location.get("range")),
+                "newText" => JSON.String(newName),
+              ],
+            )
+        };
+        response(
+          id,
+          JSON.Object[
+            "changes" => JSON.Object::createFromItems(
+              edits
+                .items()
+                .map(item ->
+                  (item.i0, JSON.Array::createFromItems(item.i1.collect(Array)))
+                )
+                .collect(Array),
+            ),
+          ],
+        )
+      }
+    }
+  }
+
+  // Ask skc, with the command that checks `path`, else the first one.
+  private mutable fun query(
+    kind: String,
+    path: String,
+    line: Int,
+    column: Int,
+  ): ?JSON.Value {
+    root = this.root.fromSome();
+    targetDir = this.targetDir.fromSome();
+    resolved = this.commands match {
+    | Some(commands) -> Success(commands)
+    | None() -> this.toolchain.resolve(root, targetDir)
+    };
+    resolved match {
+    | Failure _ -> None()
+    | Success(commands) ->
+      this.!commands = Some(commands);
+      command = commands
+        .find(c -> c.inputs().contains(path))
+        .default(commands[0]);
+      this.toolchain.query(
+        command,
+        targetDir,
+        this.overrides,
+        `${kind}:${path}:${line}:${column}`,
+      )
+    }
+  }
+
+  private readonly fun lspLocation(
+    sources: mutable SourceLines,
+    location: JSON.Object,
+  ): JSON.Value {
+    file = location.getString("file");
+    JSON.Object[
+      "uri" => JSON.String(this.paths.toClient(file)),
+      "range" => lspRange(sources, file, location.get("range")),
+    ]
+  }
+}
+
+private fun locations(answer: ?JSON.Value): Array<JSON.Object> {
+  answer match {
+  | Some(JSON.Array(items)) ->
+    items.map(item -> item.expectObject()).collect(Array)
+  | _ -> Array[]
+  }
+}
+
+// An skc range (Unicode scalar columns) as an LSP range (UTF-16 units).
+private fun lspRange(
+  sources: mutable SourceLines,
+  path: String,
+  range: JSON.Value,
+): JSON.Value {
+  position = (key: String) -> {
+    point = range.expectObject().getObject(key);
+    line = point.getInt("line");
+    JSON.Object[
+      "line" => JSON.IntNumber(line),
+      "character" => JSON.IntNumber(
+        utf16Column(sources.line(path, line), point.getInt("column")),
+      ),
+    ]
+  };
+  JSON.Object["start" => position("start"), "end" => position("end")]
+}
+
+// A Skip identifier: ASCII letters, digits and `_`, not starting with a digit.
+private fun isIdentifier(name: String): Bool {
+  chars = name.chars();
+  !chars.isEmpty() &&
+    !Chars.isDigit(chars[0]) &&
+    chars.all(c ->
+      c == '_' ||
+        Chars.isDigit(c) ||
+        (c.code() >= 65 && c.code() <= 90) ||
+        (c.code() >= 97 && c.code() <= 122)
+    )
 }
 
 private fun publish(uri: String, diagnostics: Array<JSON.Value>): JSON.Value {

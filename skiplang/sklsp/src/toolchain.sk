@@ -13,6 +13,13 @@ class SkcCommand{
   cwd: String,
   env: Map<String, String>,
   args: Array<String>,
+} {
+  // The absolute paths of the sources the command checks.
+  fun inputs(): Set<String> {
+    this.args.filter(arg -> arg.endsWith(".sk"))
+      .map(arg -> Path.resolve(this.cwd, arg))
+      .collect(Set)
+  }
 }
 
 // The skc commands among the lines of `output`.
@@ -72,6 +79,15 @@ mutable base class Toolchain {
     targetDir: String,
     overrides: Array<(String, String)>,
   ): CheckResult;
+
+  // Answer `query`, `KIND:FILE:LINE:COLUMN`, as `check` checks: skc's JSON
+  // answer, or None() when skc gave none, e.g. on a naming error.
+  mutable fun query(
+    command: SkcCommand,
+    targetDir: String,
+    overrides: Array<(String, String)>,
+    query: String,
+  ): ?JSON.Value;
 }
 
 mutable class SystemToolchain(skargo: String, skfmt: String) extends Toolchain {
@@ -127,13 +143,48 @@ mutable class SystemToolchain(skargo: String, skfmt: String) extends Toolchain {
     targetDir: String,
     overrides: Array<(String, String)>,
   ): CheckResult {
+    this.runSkc(command, targetDir, overrides, Array[]) match {
+    | Success(p) -> CheckResult(p.success(), p.stdout + "\n" + p.stderr)
+    | Failure(err) ->
+      CheckResult(false, `Could not run ${command.args[0]}: ${err}`)
+    }
+  }
+
+  mutable fun query(
+    command: SkcCommand,
+    targetDir: String,
+    overrides: Array<(String, String)>,
+    query: String,
+  ): ?JSON.Value {
+    this.runSkc(command, targetDir, overrides, Array["--query", query]) match {
+    | Success(p) ->
+      p.stdout
+        .split("\n")
+        .map(line -> line.trim())
+        .find(line ->
+          line.startsWith("{") || line.startsWith("[") || line == "null"
+        )
+        .flatMap(line ->
+          try {
+            Some(JSON.decode(line))
+          } catch {
+          | _ -> None()
+          }
+        )
+    | Failure _ -> None()
+    }
+  }
+
+  private mutable fun runSkc(
+    command: SkcCommand,
+    targetDir: String,
+    overrides: Array<(String, String)>,
+    extra: Array<String>,
+  ): Result<System.CompletedProcess, IO.Error> {
     stateFile = Path.join(targetDir, "state", command.target + ".db");
     mkdirs(Path.dirname(stateFile));
     // Only the inputs of the command can be overridden.
-    inputs = command.args
-      .filter(arg -> arg.endsWith(".sk"))
-      .map(arg -> Path.resolve(command.cwd, arg))
-      .collect(Set);
+    inputs = command.inputs();
     overrideArgs = overrides
       .filter(override -> inputs.contains(override.i0))
       .map(override -> {
@@ -150,6 +201,7 @@ mutable class SystemToolchain(skargo: String, skfmt: String) extends Toolchain {
       System.popen{
         args => command.args
           .concat(overrideArgs)
+          .concat(extra)
           .concat(
             Array[
               "--error-format=json",
@@ -160,17 +212,12 @@ mutable class SystemToolchain(skargo: String, skfmt: String) extends Toolchain {
         env => command.env,
         cwd => Some(command.cwd),
       };
-    result = run(!FileSystem.exists(stateFile)) match {
+    run(!FileSystem.exists(stateFile)) match {
     // The state was written by another skc: start over.
     | Success(p) if (p.exitcode() == kSkcErrorMappingVersion) ->
       _ = System.subprocess(Array["rm", "-f", stateFile]);
       run(true)
     | other -> other
-    };
-    result match {
-    | Success(p) -> CheckResult(p.success(), p.stdout + "\n" + p.stderr)
-    | Failure(err) ->
-      CheckResult(false, `Could not run ${command.args[0]}: ${err}`)
     }
   }
 }

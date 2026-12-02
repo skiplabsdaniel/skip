@@ -59,6 +59,8 @@ fun writeMessage<W: mutable IO.Write>(writer: W, message: JSON.Value): void {
 const kParseError: Int = -32700;
 const kInvalidRequest: Int = -32600;
 const kMethodNotFound: Int = -32601;
+const kInvalidParams: Int = -32602;
+const kRequestFailed: Int = -32803;
 const kServerNotInitialized: Int = -32002;
 
 fun response(id: JSON.Value, result: JSON.Value): JSON.Value {

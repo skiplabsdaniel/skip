@@ -92,6 +92,22 @@ fun utf16Column(line: ?String, column: Int): Int {
   }
 }
 
+// The Unicode scalar column of the UTF-16 offset `units` in `line`.
+fun scalarColumn(line: ?String, units: Int): Int {
+  line match {
+  | None() -> units
+  | Some(text) ->
+    seen = 0;
+    count = 0;
+    for (char in text) {
+      if (seen >= units) break void;
+      !seen = seen + (if (char.code() >= 0x10000) 2 else 1);
+      !count = count + 1
+    };
+    count + max(0, units - seen)
+  }
+}
+
 // The diagnostics of `errors` grouped by the absolute path of their file, and
 // the messages of the errors without a source position.
 class Diagnostics{
