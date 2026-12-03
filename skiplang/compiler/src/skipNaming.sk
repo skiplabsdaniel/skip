@@ -1104,7 +1104,6 @@ fun check_type_alias(
   context: mutable SKStore.Context,
   ta: A.Type_alias_def,
 ): void {
-  A.checkAnnotationNames(ta.annotations, ta.name.i0);
   env = make_env();
   acc = mutable ClassAcc{};
   env1 = ta.tparams.foldl(type_alias_parameter, env);
@@ -1581,7 +1580,6 @@ fun class_def(
   inst = cd;
   sk_this = cd;
   (_class_position, class_name) = name;
-  A.checkAnnotationNames(cd.annotations, cd.name.i0);
   context_name = "<class>" + class_name + ":";
   this1 = Some(sk_this);
   inst1 = cd.kind match {

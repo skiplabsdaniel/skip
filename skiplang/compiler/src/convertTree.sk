@@ -2362,10 +2362,38 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     }
   }
 
+  // Converts the annotations of a definition, reporting at each annotation
+  // the problems annotationErrors finds and the repetition of an annotation
+  // that is not repeatable. Only the first occurrence of such an annotation
+  // is kept.
   fun convertAnnotations(modifiers: ParseTree): Annotations {
-    Annotations::create(
-      modifiers.getList().map(this.convertAnnotation).filterNone(),
-    )
+    annotations = mutable Vector<Annotation>[];
+    seen = mutable Set<String>[];
+    for (tree in modifiers.getList()) {
+      this.convertAnnotation(tree) match {
+      | None() -> void
+      | Some(annotation) ->
+        range = this.convertRange(tree.range);
+        for (error in annotationErrors(annotation)) {
+          SkipError.error(range, error)
+        };
+        name = annotation.name;
+        repeatable = compilerAnnotationSpec(name) match {
+        | Some(spec) -> spec.repeatable
+        | None() -> true
+        };
+        if (!repeatable && seen.contains(name)) {
+          SkipError.error(
+            range,
+            `Annotation ${name} is specified more than once`,
+          )
+        } else {
+          seen.insert(name);
+          annotations.push(annotation)
+        }
+      }
+    };
+    Annotations::create(annotations.toArray())
   }
 
   fun convertTypeConstraint(constraint: ParseTree): ?SkipAst.Type_ {

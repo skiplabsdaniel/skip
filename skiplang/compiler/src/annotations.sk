@@ -146,6 +146,149 @@ value class Annotations(
   }
 }
 
+// The kind of literal an annotation argument must be.
+base class AnnotationArgKind uses Equality {
+  children =
+  | StringKind()
+  | IntKind()
+  | BoolKind()
+
+  fun accepts(arg: AnnotationArg): Bool
+  | StringKind() -> arg is StringArg _
+  | IntKind() -> arg is IntArg _
+  | BoolKind() -> arg is BoolArg _
+
+  fun description(): String
+  | StringKind() -> "a string"
+  | IntKind() -> "an integer"
+  | BoolKind() -> "a boolean"
+}
+
+// The arguments the compiler expects on one of its own annotations.
+class AnnotationSpec{
+  // The kinds of the arguments, in order.
+  params: Array<AnnotationArgKind> = Array[],
+  // How many of the leading arguments are required; the others are optional.
+  required: Int = 0,
+  // When not empty, the values a string argument may take.
+  stringValues: Array<String> = Array[],
+  // Whether one definition may carry the annotation several times.
+  repeatable: Bool = false,
+}
+
+// The annotations the compiler itself reads, and their arguments. Other names
+// stay open to libraries, which enumerate them with #forEachFunction (e.g.
+// sktest's @test), except names that look like a typo of one of these (e.g.
+// @debbug for @debug, see #1345).
+const compilerAnnotations: Array<(String, AnnotationSpec)> = {
+  flag = AnnotationSpec{};
+  symbol = AnnotationSpec{params => Array[StringKind()]};
+  Array[
+    (
+      "@alloc",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        stringValues => Array["none", "bounded", "unbounded"],
+      },
+    ),
+    ("@allow_tracked_call", flag),
+    ("@always_inline", flag),
+    ("@cpp_extern", symbol),
+    ("@cpp_export", symbol),
+    ("@cpp_runtime", symbol),
+    ("@cpp_virtual", flag),
+    ("@debug", flag),
+    ("@disasm", flag),
+    ("@export", symbol),
+    ("@gc", flag),
+    ("@intrinsic", flag),
+    ("@may_alloc", flag),
+    ("@no_alloc", flag),
+    ("@no_gc", flag),
+    ("@no_inline", flag),
+    ("@no_return", flag),
+    ("@no_throw", flag),
+    (
+      "@synonym",
+      AnnotationSpec{
+        params => Array[StringKind()],
+        required => 1,
+        repeatable => true,
+      },
+    ),
+    ("@wasm_export", symbol),
+  ]
+};
+
+fun compilerAnnotationSpec(name: String): ?AnnotationSpec {
+  compilerAnnotations.find(entry -> entry.i0 == name).map(entry -> entry.i1)
+}
+
+fun annotationArgumentCount(count: Int): String {
+  if (count == 1) "1 argument" else `${count} arguments`
+}
+
+// The problems of one annotation: an unknown name that looks like a typo of
+// a compiler annotation, or arguments that do not match its spec.
+fun annotationErrors(annotation: Annotation): Array<String> {
+  name = annotation.name;
+  args = annotation.args;
+  compilerAnnotationSpec(name) match {
+  | None() ->
+    known = compilerAnnotations.map(entry -> (entry.i0, entry.i0)).collect(Map);
+    typos = SkipDidYouMean.findTypos(known, name);
+    if (typos.isEmpty()) {
+      Array[]
+    } else {
+      Array[`Unknown annotation ${name}${SkipDidYouMean.formatTypos(typos)}`]
+    }
+  | Some(spec) ->
+    max = spec.params.size();
+    if (args.size() < spec.required || args.size() > max) {
+      expected = if (max == 0) {
+        "no arguments"
+      } else if (spec.required == max) {
+        annotationArgumentCount(max)
+      } else if (spec.required == 0) {
+        `at most ${annotationArgumentCount(max)}`
+      } else {
+        `${spec.required} to ${annotationArgumentCount(max)}`
+      };
+      Array[`Annotation ${name} takes ${expected}, not ${args.size()}`]
+    } else {
+      args
+        .mapWithIndex((i, arg) -> {
+          kind = spec.params[i];
+          if (!kind.accepts(arg)) {
+            Some(
+              `Argument ${i +
+                1} of ${name} must be ${kind.description()}, not ${arg}`,
+            )
+          } else {
+            arg match {
+            | StringArg(
+              value,
+            ) if (
+              !spec.stringValues.isEmpty() &&
+              !spec.stringValues.contains(value)
+            ) ->
+              values = spec.stringValues.map(v -> `"${v}"`);
+              Some(
+                `Argument ${i +
+                  1} of ${name} must be ${SkipDidYouMean.orSequence(
+                  values,
+                )}, not ${arg}`,
+              )
+            | _ -> None()
+            }
+          }
+        })
+        .filterNone()
+    }
+  }
+}
+
 // Look through the annotations for the given named annotation.  If
 // allowParameters is true then allow the name to be in the form name(param).
 // If the annotation is missing then returns None().  If the annotation is
