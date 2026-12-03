@@ -1,4 +1,4 @@
-@annot(42)
+@annot(4.2)
 fun main(): void {
   void
 }

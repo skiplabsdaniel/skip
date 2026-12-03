@@ -911,12 +911,8 @@ mutable class SkipParser{
     this.peekKind(TokenKind.AT())
   }
 
-  // TODO grammar should support funcall exprs with literal args
-  // for annotations, and the AST should store them as such. This
-  // will require beefing up downstream handling quite a bit. For now,
-  // we continue to store annos as simple strings and allow a single
-  // string argument in the grammar, and print a normalized version
-  // of the expr to a string.
+  // An annotation is `@name`, optionally followed by positional literal
+  // arguments: strings, integers (possibly negated) and booleans.
   mutable fun parseAnnotation(): ParseTree {
     start = this.mark();
     at = this.eatTree(TokenKind.AT());
@@ -941,11 +937,11 @@ mutable class SkipParser{
   }
 
   mutable fun checkAnnotationArgument(argument: ParseTree): void {
-    if (!argument.matchTreeKind(TokenKind.STRING_LITERAL())) {
+    if (!isAnnotationLiteral(argument)) {
       this.addErrorAtTree(
         argument,
         errorInvalidAnnotationArgument,
-        "Annotation arguments must be string literals",
+        "Annotation arguments must be string, integer, or boolean literals",
       );
     }
   }
@@ -5797,6 +5793,20 @@ const errorNamedArgumentInIsAs: Int = 181;
 const errorIsAsWithCurly: Int = 182;
 const errorForEachValueExpected: Int = 183;
 const errorInvalidAnnotationArgument: Int = 184;
+
+// Whether `tree` is a literal accepted as an annotation argument.
+fun isAnnotationLiteral(tree: ParseTree): Bool {
+  tree match {
+  | ParseTree.UnaryExpressionTree{operator, operand} ->
+    operator.matchTreeKind(TokenKind.MINUS()) &&
+      operand.matchTreeKind(TokenKind.INTEGER_LITERAL())
+  | _ ->
+    tree.matchTreeKind(TokenKind.STRING_LITERAL()) ||
+      tree.matchTreeKind(TokenKind.INTEGER_LITERAL()) ||
+      tree.matchTreeKind(TokenKind.TRUE()) ||
+      tree.matchTreeKind(TokenKind.FALSE())
+  }
+}
 const errorEmptyTupleType: Int = 185;
 const errorVariableLoopPrefix: Int = 186;
 const errorCForLoop: Int = 187;

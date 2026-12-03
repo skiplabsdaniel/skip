@@ -274,8 +274,14 @@ Unlike `async`, generators work.
 
 ## Annotations
 
-An annotation is `@name`, optionally with a single string argument,
-`@name("param")`. They are stored as raw strings and matched exactly.
+An annotation is `@name`, optionally with positional literal arguments:
+strings, integers (possibly negative) and booleans, such as
+`@name("param", 42, -1, true)`. Any other argument is a syntax error. The
+compiler keeps each annotation as its name and its typed arguments, so no
+reader parses strings back.
+
+`#forEachFunction (@name(...), ...)` matches functions whose annotation has the
+same name and the same arguments.
 
 ### Open annotation names and typo checking
 

@@ -2338,21 +2338,27 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       args = arguments match {
       | ParseTree.EmptyTree _ -> Array[]
       | ParseTree.PositionalArgumentsTree{arguments => args} ->
-        argList = args.getList();
-        invariant(
-          argList.size() == 1,
-          "Expected single argument to annotation",
-        );
-        arg = argList.first();
-        invariant(
-          arg.matchTreeKind(TokenKind.STRING_LITERAL()),
-          "Expected string literal argument to annotation",
-        );
-        Array[(StringArg(arg.getToken().stringLiteralValue()) : AnnotationArg)]
+        args.getList().map(this.convertAnnotationArg)
       | _ -> invariant_violation("Unexpected annotation arguments tree")
       };
       Some(Annotation("@" + name.getToken().value, args))
     | _ -> None()
+    }
+  }
+
+  // The parser only accepts the literals handled here.
+  fun convertAnnotationArg(tree: ParseTree): AnnotationArg {
+    tree match {
+    | ParseTree.UnaryExpressionTree{operand} ->
+      token = operand.getToken();
+      IntArg(if (token.isIntMinToken()) Int::min else -token.intLiteralValue())
+    | _ ->
+      this.convertLiteral(tree.getToken()) match {
+      | SkipAst.StringLiteral(value) -> StringArg(value)
+      | SkipAst.IntLiteral(value) -> IntArg(value)
+      | SkipAst.BoolLiteral(value) -> BoolArg(value)
+      | _ -> invariant_violation("Unexpected annotation argument")
+      }
     }
   }
 

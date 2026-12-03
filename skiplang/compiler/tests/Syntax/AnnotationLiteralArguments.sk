@@ -1,0 +1,23 @@
+module Syntax_AnnotationLiteralArguments;
+@tagged("name", 42, -7, true)
+fun first(): String {
+  "first"
+}
+
+@tagged("name", 42, -7, false)
+fun other(): String {
+  "other"
+}
+
+@tagged("name", 42, -7, true)
+fun second(): String {
+  "second"
+}
+
+@exptest
+fun main(): void {
+  #forEachFunction(@tagged("name", 42, -7, true), #function, #functionName) {
+    print_string(#functionName + ": " + #function())
+  }
+}
+module end;
