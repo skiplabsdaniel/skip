@@ -2253,7 +2253,7 @@ fun debugWriteFunction(
   out.print("; %s" / name);
 
   if (!f.annotations.isEmpty()) {
-    ann = f.annotations.collect(Array).sorted();
+    ann = f.annotations.values().map(a -> a.toString()).collect(Array);
     out.print(": annotations: [" + ann.join(", ") + "]")
   };
 

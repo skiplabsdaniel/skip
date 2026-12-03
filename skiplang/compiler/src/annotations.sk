@@ -5,38 +5,169 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// A literal argument of an annotation, e.g. "bounded" in @alloc("bounded").
+base class AnnotationArg uses Orderable, Hashable, Show {
+  children =
+  | StringArg(value: String)
+  | IntArg(value: Int)
+  | BoolArg(value: Bool)
+
+  // Orders arguments by kind, then by value.
+  fun compare(other: AnnotationArg): Order
+  | StringArg(x) ->
+    other match {
+    | StringArg(y) -> compare(x, y)
+    | _ -> LT()
+    }
+  | IntArg(x) ->
+    other match {
+    | StringArg _ -> GT()
+    | IntArg(y) -> compare(x, y)
+    | BoolArg _ -> LT()
+    }
+  | BoolArg(x) ->
+    other match {
+    | BoolArg(y) -> compare(x, y)
+    | _ -> GT()
+    }
+
+  fun ==(other: AnnotationArg): Bool {
+    this.compare(other) == EQ()
+  }
+
+  // The argument as it is written in source.
+  fun toString(): String
+  | StringArg(value) -> "\"" + Token.escapeStringLiteralValue(value) + "\""
+  | IntArg(value) -> value.toString()
+  | BoolArg(value) -> value.toString()
+}
+
+// One annotation of a definition: its name, including the leading "@", and
+// its literal arguments.
+class Annotation(
+  name: String,
+  args: Array<AnnotationArg> = Array[],
+) uses Orderable, Hashable, Show {
+  fun compare(other: Annotation): Order {
+    compare(this.name, other.name) match {
+    | EQ() -> this.args.compare(other.args)
+    | c -> c
+    }
+  }
+
+  fun ==(other: Annotation): Bool {
+    this.compare(other) == EQ()
+  }
+
+  fun toString(): String {
+    if (this.args.isEmpty()) {
+      this.name
+    } else {
+      this.name + "(" + this.args.map(arg -> arg.toString()).join(", ") + ")"
+    }
+  }
+
+  // The single string argument of @name("value"), if it has exactly that.
+  fun stringArg(): ?String {
+    if (this.args.size() != 1) return None();
+    this.args[0] match {
+    | StringArg(value) -> Some(value)
+    | _ -> None()
+    }
+  }
+}
+
+// The annotations of a definition, in name order.
+value class Annotations(
+  private items: SortedSet<Annotation> = SortedSet[],
+) uses Orderable, Hashable, Show {
+  static fun create(items: Array<Annotation>): Annotations {
+    Annotations(SortedSet::createFromItems(items))
+  }
+
+  // The annotations @name, without arguments.
+  static fun flags(names: Array<String>): Annotations {
+    static::create(names.map(name -> Annotation(name)))
+  }
+
+  fun compare(other: Annotations): Order {
+    this.items.compare(other.items)
+  }
+
+  fun ==(other: Annotations): Bool {
+    this.items == other.items
+  }
+
+  fun hash(): Int {
+    this.items.hash()
+  }
+
+  fun toString(): String {
+    this.items.values().map(a -> a.toString()).collect(Array).join(" ")
+  }
+
+  fun isEmpty(): Bool {
+    this.items.isEmpty()
+  }
+
+  fun size(): Int {
+    this.items.size()
+  }
+
+  fun values(): mutable Iterator<Annotation> {
+    this.items.values()
+  }
+
+  fun iterator(): mutable Iterator<Annotation> {
+    this.items.values()
+  }
+
+  fun add(annotation: Annotation): Annotations {
+    Annotations(this.items.add(annotation))
+  }
+
+  fun union(other: Annotations): Annotations {
+    Annotations(this.items.union(other.items))
+  }
+
+  // Whether the definition has @name, with or without arguments.
+  fun contains(name: String): Bool {
+    this.values().any(a -> a.name == name)
+  }
+
+  // Every occurrence of @name.
+  fun getAll(name: String): Array<Annotation> {
+    this.values().filter(a -> a.name == name).collect(Array)
+  }
+
+  // The occurrence of @name, if any.
+  fun maybeGet(name: String): ?Annotation {
+    this.values().find(a -> a.name == name)
+  }
+}
+
 // Look through the annotations for the given named annotation.  If
 // allowParameters is true then allow the name to be in the form name(param).
 // If the annotation is missing then returns None().  If the annotation is
 // present then return the parameter.  If a parameter is not allowed it will be
 // "".
-fun annotationsContainHelper(annotations: SSet, name: String, pos: Pos){
+fun annotationsContainHelper(annotations: Annotations, name: String, pos: Pos){
   allowParameters: Bool = false,
   requireParameters: Bool = false,
 }: ?String {
-  param = if (annotations.contains(name)) {
-    Some("")
-  } else if (allowParameters) {
-    open = name + "(\"";
-    annotations.reduce(
-      (param, annotation) -> {
-        if (annotation.startsWith(open)) {
-          if (!annotation.endsWith("\")")) {
-            pos.die(`Annotation ${name} missing closing parenthesis`);
-          };
-          if (param.isSome()) {
-            pos.die(`Annotation ${name} specified multiple times`);
-          };
-
-          Some(annotation.stripPrefix(open).stripSuffix("\")"))
-        } else {
-          param
-        }
-      },
-      (None() : ?String),
-    )
-  } else {
-    None()
+  occurrences = annotations.getAll(name);
+  if (occurrences.size() > 1) {
+    pos.die(`Annotation ${name} specified multiple times`)
+  };
+  param = occurrences.maybeGet(0) match {
+  | None() -> None()
+  | Some(annotation) if (annotation.args.isEmpty()) -> Some("")
+  | Some(annotation) if (allowParameters) ->
+    annotation.stringArg() match {
+    | None() -> pos.die(`Annotation ${name} expects a single string argument`)
+    | param -> param
+    }
+  | Some _ -> None()
   };
 
   if (requireParameters && param.test(s -> s.isEmpty())) {
@@ -47,24 +178,24 @@ fun annotationsContainHelper(annotations: SSet, name: String, pos: Pos){
 }
 
 fun getAnnotationParams(
-  annotations: SSet,
+  annotations: Annotations,
   name: String,
   pos: Pos,
 ): Vector<String> {
   results = mutable Vector[];
-  open = name + "(\"";
-  for (annotation in annotations) {
-    if (annotation.startsWith(open)) {
-      if (!annotation.endsWith("\")")) {
-        pos.die(`Annotation ${name} missing closing parenthesis`);
-      };
-      results.push(annotation.stripPrefix(open).stripSuffix("\")"))
+  for (annotation in annotations.getAll(name)) {
+    annotation.stringArg() match {
+    | Some(param) -> results.push(param)
+    | None() ->
+      if (!annotation.args.isEmpty()) {
+        pos.die(`Annotation ${name} expects a single string argument`)
+      }
     }
   };
   results.chill()
 }
 
-fun annotationsContainParam(annotations: SSet, name: String, pos: Pos){
+fun annotationsContainParam(annotations: Annotations, name: String, pos: Pos){
   requireParameters: Bool = false,
 }: ?String {
   annotationsContainHelper(annotations, name, pos){
@@ -73,6 +204,6 @@ fun annotationsContainParam(annotations: SSet, name: String, pos: Pos){
   }
 }
 
-fun annotationsContain(annotations: SSet, name: String, pos: Pos): Bool {
+fun annotationsContain(annotations: Annotations, name: String, pos: Pos): Bool {
   annotationsContainHelper(annotations, name, pos).isSome()
 }

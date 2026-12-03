@@ -240,7 +240,7 @@ class SClass{
   supertypes: SortedSet<SClassID>,
   subtypes: SortedSet<SClassID>,
   methods: UnorderedMap<MethodKey, SFunctionID>,
-  annotations: SSet,
+  annotations: Annotations,
   fields: Array<SField>,
   // Once computed, the fields assigned bit offsets and sorted by those offsets.
   layout: ?Array<LayoutSlot> = None(),
@@ -382,7 +382,7 @@ class SClass{
 
 mutable base class FunInfoCommon{
   isNative: Bool = false,
-  annotations: SSet = SSet[],
+  annotations: Annotations = Annotations(),
   gfunction: GFunctionName,
 }
 

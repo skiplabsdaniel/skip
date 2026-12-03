@@ -206,7 +206,7 @@ private fun createInitializeConstFun(
   sid: SFunctionID,
   constName: String,
   initFlagName: String,
-  initAnnotations: SSet,
+  initAnnotations: Annotations,
   env: GlobalEnv,
   config: Config.Config,
   classReader: ?mutable ClassInputs.Reader,
@@ -441,7 +441,7 @@ fun createInitializers(
   // Const init functions will never be called after startup so don't inline
   // them. @debug suppresses CSE (not dead code: alwaysLive keeps every call
   // alive), so two initializeConst calls for the same const don't merge.
-  initAnnotations = SSet[].add("@no_inline").add("@debug");
+  initAnnotations = Annotations::flags(Array["@no_inline", "@debug"]);
 
   initAllName = ".initializeAllConsts";
   fid = stableIDs.maybeGet(initAllName) match {

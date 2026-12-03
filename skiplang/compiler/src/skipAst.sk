@@ -50,7 +50,7 @@ base class Definition {
 }
 
 class Const_def{
-  annotations: SSet,
+  annotations: Annotations,
   native_: ?FileRange,
   overridable_: ?FileRange,
   deferred_: ?FileRange,
@@ -66,7 +66,7 @@ class Type_def<Tbody>{
   tparams: Array<Type_parameter>,
   body: Tbody,
   source: ?Name,
-  annotations: SSet,
+  annotations: Annotations,
 }
 
 base class Cla_tyd {
@@ -97,7 +97,7 @@ class Class_def{
   types: UMap<Cla_type_def>,
   methods: UMap<Method_def>,
   private_: ?FileRange,
-  annotations: SSet,
+  annotations: Annotations,
   fields: Array<Class_field>,
 } {
   // A class is chilled only if it never has mutable instances
@@ -159,14 +159,14 @@ class Child{
   chi_extension: ?FileRange,
   chi_name: Name,
   chi_params: ?Class_params,
-  chi_annotations: SSet,
+  chi_annotations: Annotations,
 }
 
 // The annotations the compiler itself defines and reads. User-defined
 // annotations (enumerated with #forEachFunction, e.g. sktest's @test) stay
 // allowed; we only reject an unrecognized name that looks like a typo of a
 // compiler-known one (e.g. @debbug for @debug) — see #1345.
-fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
+fun checkAnnotationNames(annotations: Annotations, pos: FileRange): void {
   known = Array[
     "@alloc",
     "@allow_tracked_call",
@@ -190,11 +190,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@wasm_export",
   ].map(name -> (name, name)).collect(Map);
   for (annotation in annotations) {
-    base = if (annotation.contains("(")) {
-      annotation.splitLast("(").i0
-    } else {
-      annotation
-    };
+    base = annotation.name;
     if (!known.containsKey(base)) {
       typos = SkipDidYouMean.findTypos(known, base);
       if (!typos.isEmpty()) {
@@ -208,7 +204,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
 }
 
 base class Callable_def{
-  annotations: SSet,
+  annotations: Annotations,
   async_: ?FileRange,
   name: Name,
   native_: ?FileRange,
@@ -339,11 +335,11 @@ base class Callable_def{
     if (this.hasBody() && !this.isNativeKind()) {
       for (annotation in this.annotations) {
         if (
-          annotation == "@no_alloc" ||
-          annotation == "@may_alloc" ||
-          annotation.startsWith(`@alloc("`) ||
-          annotation == "@no_throw" ||
-          annotation == "@no_return"
+          annotation.name == "@no_alloc" ||
+          annotation.name == "@may_alloc" ||
+          annotation.name == "@alloc" ||
+          annotation.name == "@no_throw" ||
+          annotation.name == "@no_return"
         ) {
           SkipError.error(
             this.name.i0,
@@ -455,7 +451,7 @@ type Type_parameter = (Variance, String, Name, ?Array<Type_>);
 type When_type_clause = (Type_, Array<Type_>);
 
 class Parameter{
-  annotations: SSet,
+  annotations: Annotations,
   visibility: (FileRange, Visibility),
   deferred_: ?FileRange,
   mutable_: ?FileRange,

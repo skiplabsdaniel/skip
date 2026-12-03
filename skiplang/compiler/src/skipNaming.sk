@@ -1938,7 +1938,7 @@ fun make_met_tfun_purity(kind: N.FieldKind): N.Purity_modifier {
 // callers.
 fun make_tfun_tracking(
   untracked_: ?FileRange,
-  annotations: SSet,
+  annotations: Annotations,
   pos: FileRange,
 ): N.Tracking_modifier {
   untracked_ match {
@@ -2386,7 +2386,7 @@ fun populateFuns(
         values.getUnique() match {
         | Some(GlobalEnv.ExpandedDefFile(GlobalEnv.EFun(f))) ->
           for (annotation in f.annotations) {
-            writer.set(SKStore.SID(annotation), NameFile(f.name))
+            writer.set(SKStore.SID(annotation.toString()), NameFile(f.name))
           }
         | _ -> void
         }

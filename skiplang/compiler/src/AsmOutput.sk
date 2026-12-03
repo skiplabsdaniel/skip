@@ -4563,7 +4563,7 @@ fun cppExternalName(
 
 fun cppIsExported(
   funName: String,
-  annotations: SSet,
+  annotations: Annotations,
   pos: Pos,
   exportedAsFunctions: UnorderedMap<String, String>,
   isWasm: Bool,

@@ -553,7 +553,10 @@ private fun optimizationPasses(
 // instructions — so it reports AllocNothing() here and naming rejects a
 // declaration on it. An external native must declare its contract (naming
 // enforces it); anything undeclared falls to the safe AllocUnbounded().
-fun allocAmountFromAnnotations(annotations: SSet, pos: FileRange): AllocAmount {
+fun allocAmountFromAnnotations(
+  annotations: Annotations,
+  pos: FileRange,
+): AllocAmount {
   allocParams = getAnnotationParams(annotations, "@alloc", pos);
   if (annotationsContainParam(annotations, "@intrinsic", pos).isSome()) {
     AllocNothing()
@@ -578,7 +581,7 @@ fun allocAmountFromAnnotations(annotations: SSet, pos: FileRange): AllocAmount {
 // declares none; an @intrinsic never runs as a callable, so
 // allocAmountFromAnnotations reports AllocNothing for it).
 fun nativeFunOptDone(
-  annotations: SSet,
+  annotations: Annotations,
   returnTypeCanInstantiate: Bool,
   pos: FileRange,
 ): OptDone {

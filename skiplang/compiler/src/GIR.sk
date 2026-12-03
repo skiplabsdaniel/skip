@@ -222,7 +222,7 @@ class GClass{
   extends_: Array<GTapply> = Array[],
   methods: UnorderedMap<String, GMethodDef> = GClass::emptyMethods,
   methodSources: UnorderedMap<String, LazyGClass> = UnorderedMap[],
-  annotations: SSet = SSet[],
+  annotations: Annotations = Annotations(),
   fields: Array<GField> = Array[],
   canInstantiate: Bool = true,
 } extends HasFileRange uses Orderable {

@@ -999,7 +999,7 @@ private fun closureCallInfo(
     gfunction => GFunctionName(className.id + "::call"),
     pos,
     tparams,
-    annotations => SSet["@always_inline"],
+    annotations => Annotations::flags(Array["@always_inline"]),
     funType => callFunType,
     className => Some(className),
     isGenerator => yields,
@@ -1313,7 +1313,7 @@ class Converter private (
           gfunction => GFunctionName(className.id + "::" + kInspectMethodName),
           pos,
           tparams,
-          annotations => SSet["@no_inline"],
+          annotations => Annotations::flags(Array["@no_inline"]),
           funType => makeGFunTypeWithFlags{
             paramTypes => Array[GTapply(receiver, Readonly(), tparams)],
             numOptional => 0,
@@ -1813,7 +1813,7 @@ class Converter private (
       name => I.Name(pos, factoryName),
       body,
       visibility => (pos, I.VPublic()),
-      annotations => SSet[],
+      annotations => Annotations(),
       overridable_ => None(),
       async_ => None(),
       kind => SkipNamedAst.FKStatic(pos),
@@ -1943,7 +1943,7 @@ class Converter private (
             ),
           )
         ),
-        annotations => SSet[],
+        annotations => Annotations(),
         async_ => None(),
         met_class => cd.name,
         from_ => constDef.from_.default(cd.name),
@@ -2637,7 +2637,7 @@ class Converter private (
     NormalLazyGFun{
       funInfo => funInfo with {
         isNative => false,
-        annotations => funInfo.annotations.add("@no_inline"),
+        annotations => funInfo.annotations.add(Annotation("@no_inline")),
       },
       params,
       body,
@@ -2745,7 +2745,7 @@ class Converter private (
 
     // Prepend a "this" or "static" argument.
     thisParameter = I.Parameter{
-      annotations => SSet[],
+      annotations => Annotations(),
       visibility => (pos, I.VPrivate()),
       name => thisBinding.name,
       type => thisBinding.ty,
@@ -2886,7 +2886,7 @@ class Converter private (
         tparams => Array[],
         className => None(),
         funType,
-        annotations => SSet[].add("@always_inline"),
+        annotations => Annotations::flags(Array["@always_inline"]),
       };
 
       ConstLazyGFun{

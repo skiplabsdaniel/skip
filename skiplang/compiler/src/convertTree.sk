@@ -886,7 +886,10 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   ): SkipAst.Expr_ {
     args = (params as ParseTree.PositionalArgumentsTree _).arguments.getList();
     SkipAst.ForEachFunctionMacro(
-      this.createName(args[0], this.convertAnnotation(args[0]).fromSome()),
+      this.createName(
+        args[0],
+        this.convertAnnotation(args[0]).fromSome().toString(),
+      ),
       this.convertName(args[1]),
       if (args.size() == 3) {
         Some(this.convertName(args[2]))
@@ -2325,16 +2328,15 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     )
   }
 
-  fun convertAnnotation(tree: ParseTree): ?String {
+  fun convertAnnotation(tree: ParseTree): ?Annotation {
     tree match {
     | ParseTree.AnnotationTree{name, arguments} ->
       invariant(
         name.matchTreeKind(TokenKind.NONTYPE_IDENTIFIER()),
         "Unexpected annotation name",
       );
-      nameString = "@" + name.getToken().value;
-      argString = arguments match {
-      | ParseTree.EmptyTree _ -> ""
+      args = arguments match {
+      | ParseTree.EmptyTree _ -> Array[]
       | ParseTree.PositionalArgumentsTree{arguments => args} ->
         argList = args.getList();
         invariant(
@@ -2346,17 +2348,16 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
           arg.matchTreeKind(TokenKind.STRING_LITERAL()),
           "Expected string literal argument to annotation",
         );
-        token = arg.getToken();
-        "(\"" + token.stringLiteralValue() + "\")"
+        Array[(StringArg(arg.getToken().stringLiteralValue()) : AnnotationArg)]
       | _ -> invariant_violation("Unexpected annotation arguments tree")
       };
-      Some(nameString + argString)
+      Some(Annotation("@" + name.getToken().value, args))
     | _ -> None()
     }
   }
 
-  fun convertAnnotations(modifiers: ParseTree): SSet {
-    SSet::createFromItems(
+  fun convertAnnotations(modifiers: ParseTree): Annotations {
+    Annotations::create(
       modifiers.getList().map(this.convertAnnotation).filterNone(),
     )
   }
@@ -2414,7 +2415,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     value: ParseTree,
   ): SkipAst.Class_field {
     typeDef: SkipAst.Type_def<SkipAst.Cla_tyd> = SkipAst.Type_def{
-      annotations => SSet[],
+      annotations => Annotations(),
       visibility => this.convertVisibility(modifiers),
       name => this.convertName(name),
       tparams => this.convertTypeParameters(typeParameters),
