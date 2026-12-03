@@ -893,7 +893,6 @@ fun getOrInitializeBackend(
           AsmOutput.cppIsExported(
             funDef.origName,
             funDef.annotations,
-            funDef.getPos(),
             conf.exportedAsFunctions,
             conf.isWasm(),
           )
@@ -916,12 +915,7 @@ fun getOrInitializeBackend(
         funDef ~>
           disasm &&
             (conf.disasmFunctions.contains(funDef.origName) ||
-              (conf.disasmAnnotated &&
-                annotationsContain(
-                  funDef.annotations,
-                  "@disasm",
-                  funDef.getPos(),
-                )))
+              (conf.disasmAnnotated && funDef.annotations.contains("@disasm")))
       );
 
       defsIR = O.prepareCreateIR(
@@ -1707,16 +1701,8 @@ fun getOrInitializeBackend(
           outerIst
             .getFuns(context, defsProj)
             .filter(f ->
-              annotationsContainParam(
-                f.annotations,
-                "@wasm_export",
-                f.getPos(),
-              ).isSome() ||
-                annotationsContainParam(
-                  f.annotations,
-                  "@export",
-                  f.getPos(),
-                ).isSome()
+              f.annotations.contains("@wasm_export") ||
+                f.annotations.contains("@export")
             )
             .map(exportName)
         } else {
@@ -2437,12 +2423,11 @@ fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
 }
 
 fun exportName(f: OuterIst.FunDef): String {
-  pos = f.getPos();
-  annotationsContainParam(f.annotations, "@wasm_export", pos) match {
+  f.annotations.stringArg("@wasm_export") match {
   | Some(s) if (!s.isEmpty()) -> return s
   | _ -> void
   };
-  annotationsContainParam(f.annotations, "@export", pos) match {
+  f.annotations.stringArg("@export") match {
   | Some(s) if (!s.isEmpty()) -> return s
   | _ -> void
   };

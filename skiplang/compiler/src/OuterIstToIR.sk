@@ -1424,11 +1424,7 @@ class Converter private (
       orig with {methods => newMethods.chill()}
     };
 
-    isCppExport = annotationsContainParam(
-      orig.annotations,
-      "@cpp_export",
-      gclass.pos,
-    ).isSome();
+    isCppExport = orig.annotations.contains("@cpp_export");
 
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
@@ -2497,11 +2493,7 @@ class Converter private (
         }
       };
 
-    isCppExport = annotationsContainParam(
-      in_.annotations,
-      "@cpp_export",
-      pos,
-    ).isSome();
+    isCppExport = in_.annotations.contains("@cpp_export");
 
     if (isCppExport) {
       // @cpp_export must be a final class with no base classes. Value classes
@@ -2665,16 +2657,16 @@ class Converter private (
 
     isNative = (
       (in_.native_.isSome() ||
-        annotationsContainParam(in_.annotations, "@cpp_extern", pos).isSome() ||
-        annotationsContainParam(in_.annotations, "@cpp_runtime", pos).isSome())
+        in_.annotations.contains("@cpp_extern") ||
+        in_.annotations.contains("@cpp_runtime"))
     );
 
     if (isNative) {
       ann = in_.annotations;
       pos.invariant(
-        annotationsContainParam(ann, "@cpp_extern", pos).isSome() ||
-          annotationsContainParam(ann, "@cpp_runtime", pos).isSome() ||
-          annotationsContainParam(ann, "@intrinsic", pos).isSome(),
+        ann.contains("@cpp_extern") ||
+          ann.contains("@cpp_runtime") ||
+          ann.contains("@intrinsic"),
         "Native functions must be declared with @cpp_extern, @cpp_runtime, " +
           "or @intrinsic",
       );
@@ -2783,25 +2775,15 @@ class Converter private (
     // are all the class tparams followed by all the method tparams.
     tparams = classTparams.concat(methodTparams);
 
-    isCppExtern = annotationsContainParam(
-      in_.annotations,
-      "@cpp_extern",
-      pos,
-    ).isSome();
-    isCppRuntime = annotationsContainParam(
-      in_.annotations,
-      "@cpp_runtime",
-      pos,
-    ).isSome();
+    isCppExtern = in_.annotations.contains("@cpp_extern");
+    isCppRuntime = in_.annotations.contains("@cpp_runtime");
 
     isNative = ((in_.native_.isSome() || isCppExtern || isCppRuntime));
 
     if (isNative) {
       ann = in_.annotations;
       pos.invariant(
-        isCppExtern ||
-          isCppRuntime ||
-          annotationsContainParam(ann, "@intrinsic", pos).isSome(),
+        isCppExtern || isCppRuntime || ann.contains("@intrinsic"),
         "Native methods must be declared with @cpp_extern, @cpp_runtime, " +
           "or @intrinsic",
       );
@@ -5296,8 +5278,8 @@ fun prepareCreateIR(
 
     if (
       (shouldRuntimeExport(funDef) &&
-        annotationsContainParam(annotations, "@cpp_extern", pos).isNone() &&
-        annotationsContainParam(annotations, "@cpp_runtime", pos).isNone())
+        !annotations.contains("@cpp_extern") &&
+        !annotations.contains("@cpp_runtime"))
     ) {
       if (isParametric) {
         pos.die(
@@ -5314,7 +5296,7 @@ fun prepareCreateIR(
     if (
       funDef.native_.isSome() &&
       !isParametric &&
-      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome()
+      annotations.contains("@cpp_runtime")
     ) {
       runtimeFunctions.push(FrontEndLazyGFun{frontEndName => name});
       !force = Some(FrontEndLazyGFun{frontEndName => name})

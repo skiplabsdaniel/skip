@@ -189,21 +189,9 @@ base class Callable_def{
    * body on such a definition is only a fallback that the native backend
    * replaces. */
   fun isLoweredNatively(): Bool {
-    annotationsContainParam(
-      this.annotations,
-      "@cpp_extern",
-      this.name.i0,
-    ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@cpp_runtime",
-        this.name.i0,
-      ).isSome() ||
-      annotationsContainParam(
-        this.annotations,
-        "@intrinsic",
-        this.name.i0,
-      ).isSome()
+    this.annotations.contains("@cpp_extern") ||
+      this.annotations.contains("@cpp_runtime") ||
+      this.annotations.contains("@intrinsic")
   }
 
   /* True when the contract annotations are read: declared `native`, or
@@ -233,14 +221,14 @@ base class Callable_def{
     annotations = this.annotations;
     pos = this.name.i0;
     what = this.what();
-    noAlloc = annotationsContain(annotations, "@no_alloc", pos);
-    mayAlloc = annotationsContain(annotations, "@may_alloc", pos);
-    allocParams = getAnnotationParams(annotations, "@alloc", pos);
+    noAlloc = annotations.contains("@no_alloc");
+    mayAlloc = annotations.contains("@may_alloc");
+    hasAlloc = annotations.contains("@alloc");
     decls =
       (if (noAlloc) 1 else 0) +
       (if (mayAlloc) 1 else 0) +
-      allocParams.size();
-    if (annotationsContainParam(annotations, "@intrinsic", pos).isSome()) {
+      (if (hasAlloc) 1 else 0);
+    if (annotations.contains("@intrinsic")) {
       if (decls != 0) {
         SkipError.error(
           pos,
@@ -248,15 +236,15 @@ base class Callable_def{
         )
       }
     } else if (
-      annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
-      annotationsContainParam(annotations, "@cpp_runtime", pos).isSome()
+      annotations.contains("@cpp_extern") ||
+      annotations.contains("@cpp_runtime")
     ) {
       if (noAlloc && mayAlloc) {
         SkipError.error(
           pos,
           `Native ${what} cannot declare both @no_alloc and @may_alloc`,
         )
-      } else if ((noAlloc || mayAlloc) && !allocParams.isEmpty()) {
+      } else if ((noAlloc || mayAlloc) && hasAlloc) {
         SkipError.error(
           pos,
           `Native ${what} cannot combine @no_alloc/@may_alloc with @alloc(...)`,

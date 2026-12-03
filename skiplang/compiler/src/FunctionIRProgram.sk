@@ -133,10 +133,9 @@ fun createFunctionIRProgram(
           isRuntimeExport => (AsmOutput.cppIsExported(
             f.name,
             f.annotations,
-            f.pos,
             settings.config.exportedAsFunctions,
             settings.config.isWasm(),
-          ) || AsmOutput.cppIsImported(f, f.pos)),
+          ) || AsmOutput.cppIsImported(f)),
         }
       };
       writer.set(BackendFunctionKey(f.id), FunctionFile(f))

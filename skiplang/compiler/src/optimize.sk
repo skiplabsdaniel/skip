@@ -454,7 +454,7 @@ private fun findUnfinishedDependencyCycleMember(
       isCoroutine = f.coroutineInfo is Some(UnfinishedCoroutine _);
 
       mustInline = (
-        annotationsContain(f.annotations, "@always_inline", f.pos) &&
+        f.annotations.contains("@always_inline") &&
         Inline.isLegalToInline(f)
       );
 
@@ -553,15 +553,12 @@ private fun optimizationPasses(
 // instructions — so it reports AllocNothing() here and naming rejects a
 // declaration on it. An external native must declare its contract (naming
 // enforces it); anything undeclared falls to the safe AllocUnbounded().
-fun allocAmountFromAnnotations(
-  annotations: Annotations,
-  pos: FileRange,
-): AllocAmount {
-  allocParams = getAnnotationParams(annotations, "@alloc", pos);
-  if (annotationsContainParam(annotations, "@intrinsic", pos).isSome()) {
+fun allocAmountFromAnnotations(annotations: Annotations): AllocAmount {
+  allocParams = annotations.stringArgs("@alloc");
+  if (annotations.contains("@intrinsic")) {
     AllocNothing()
   } else if (
-    annotationsContain(annotations, "@no_alloc", pos) ||
+    annotations.contains("@no_alloc") ||
     allocParams.any(param -> param == "none")
   ) {
     AllocNothing()
@@ -583,14 +580,12 @@ fun allocAmountFromAnnotations(
 fun nativeFunOptDone(
   annotations: Annotations,
   returnTypeCanInstantiate: Bool,
-  pos: FileRange,
 ): OptDone {
   OptDone{
     inlineComplexity => Int::max,
-    returns => returnTypeCanInstantiate &&
-      !annotationsContain(annotations, "@no_return", pos),
-    canThrow => !annotationsContain(annotations, "@no_throw", pos),
-    allocAmount => allocAmountFromAnnotations(annotations, pos),
+    returns => returnTypeCanInstantiate && !annotations.contains("@no_return"),
+    canThrow => !annotations.contains("@no_throw"),
+    allocAmount => allocAmountFromAnnotations(annotations),
   }
 }
 
@@ -624,7 +619,6 @@ fun optimizeAll(
             status => nativeFunOptDone(
               f.annotations,
               f.returnTypeCanInstantiate,
-              pos,
             ),
           },
         )
@@ -932,11 +926,7 @@ private fun makeWorkFile(
         (current.status match {
         | OptDone{inlineComplexity, returns} ->
           (inlineComplexity < Int::max && returns) ||
-            annotationsContain(
-              current.annotations,
-              "@always_inline",
-              current.pos,
-            )
+            current.annotations.contains("@always_inline")
         | _ -> false
         });
       if (!canInline) continue
@@ -1348,7 +1338,6 @@ private fun initializeRound(
               status => nativeFunOptDone(
                 f.annotations,
                 f.returnTypeCanInstantiate,
-                pos,
               ),
             }
           }

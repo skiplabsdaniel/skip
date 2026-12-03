@@ -383,11 +383,7 @@ fun check_const_private_abstract(con: N.Const_def): void {
 
 fun check_class_rules(cla: N.Class_def): void {
   if (
-    annotationsContainParam(
-      cla.annotations,
-      "@cpp_export",
-      cla.name.i0,
-    ).isSome() &&
+    cla.annotations.contains("@cpp_export") &&
     (!(cla.kind is A.KClass()) || !cla.extends_.isEmpty())
   ) {
     // `class`/`value class` are both A.KClass() here (the KValue split only
@@ -1888,11 +1884,7 @@ fun make_method_fields(
         }
       });
       purity = make_met_tfun_purity(met.kind);
-      tracking = make_tfun_tracking(
-        met.untracked_,
-        met.annotations,
-        met.name.i0,
-      );
+      tracking = make_tfun_tracking(met.untracked_, met.annotations);
       ml = N.Tfun_modifiers{purity, tracking};
       fty = (met.name.i0, N.Tfun(A.Vnone(), ml, Array[], params, met.return_));
       abstract = met.body match {
@@ -1937,12 +1929,11 @@ fun make_met_tfun_purity(kind: N.FieldKind): N.Purity_modifier {
 fun make_tfun_tracking(
   untracked_: ?FileRange,
   annotations: Annotations,
-  pos: FileRange,
 ): N.Tracking_modifier {
   untracked_ match {
   | None() -> N.Ftracked()
   | Some _ ->
-    if (annotationsContain(annotations, "@allow_tracked_call", pos)) {
+    if (annotations.contains("@allow_tracked_call")) {
       N.Ftracked()
     } else {
       N.Funtracked()
@@ -2025,7 +2016,7 @@ fun method_def(
   (_position, method_name) = met.name;
   if (
     met.untracked_.isNone() &&
-    annotationsContain(met.annotations, "@allow_tracked_call", met.name.i0)
+    met.annotations.contains("@allow_tracked_call")
   ) {
     SkipError.error(
       met.name.i0,
@@ -2473,7 +2464,7 @@ fun fun_def(
   };
   if (
     fd.untracked_.isNone() &&
-    annotationsContain(fd.annotations, "@allow_tracked_call", fd.name.i0)
+    fd.annotations.contains("@allow_tracked_call")
   ) {
     SkipError.error(
       fd.name.i0,
@@ -2482,13 +2473,13 @@ fun fun_def(
   };
   fd.checkNativeDecl();
   fd.checkAnnotations();
-  if (annotationsContain(fd.annotations, "@always_inline", fd.name.i0)) {
-    if (annotationsContain(fd.annotations, "@no_inline", fd.name.i0)) {
+  if (fd.annotations.contains("@always_inline")) {
+    if (fd.annotations.contains("@no_inline")) {
       SkipError.error(
         fd.name.i0,
         "@always_inline cannot be combined with @no_inline",
       )
-    } else if (annotationsContain(fd.annotations, "@gc", fd.name.i0)) {
+    } else if (fd.annotations.contains("@gc")) {
       SkipError.error(fd.name.i0, "@always_inline cannot be combined with @gc")
     } else if (fd.body.isNone()) {
       SkipError.error(

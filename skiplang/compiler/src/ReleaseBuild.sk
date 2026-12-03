@@ -179,13 +179,11 @@ fun step(state: State): ?State {
       next,
       funDef ~>
         config.disasmFunctions.contains(funDef.origName) ||
-          (config.disasmAnnotated &&
-            annotationsContain(funDef.annotations, "@disasm", funDef.getPos())),
+          (config.disasmAnnotated && funDef.annotations.contains("@disasm")),
       funDef ~>
         AsmOutput.cppIsExported(
           funDef.origName,
           funDef.annotations,
-          funDef.getPos(),
           config.exportedAsFunctions,
           config.isWasm(),
         ),
@@ -198,16 +196,8 @@ fun step(state: State): ?State {
       program
         .getFuns(next, funs)
         .filter(f ->
-          annotationsContainParam(
-            f.annotations,
-            "@wasm_export",
-            f.getPos(),
-          ).isSome() ||
-            annotationsContainParam(
-              f.annotations,
-              "@export",
-              f.getPos(),
-            ).isSome()
+          f.annotations.contains("@wasm_export") ||
+            f.annotations.contains("@export")
         )
         .map(exportName)
     } else {

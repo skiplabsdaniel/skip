@@ -362,7 +362,7 @@ private fun allDeepFrozen(
 // throw an exception).
 private fun funCanCSE(sid: SFunctionID, env: GlobalEnv, pos: Pos): Bool {
   f = env.getFunction(sid, pos);
-  f.funType.isTracked && !annotationsContain(f.annotations, "@debug", pos)
+  f.funType.isTracked && !f.annotations.contains("@debug")
 }
 
 // We allow CSE of two function calls where all arguments and return
@@ -1073,7 +1073,7 @@ private fun peepholeCallMethod(
     peep
   } else {
     mf = s.env.getFunction(sid, pos);
-    if (annotationsContainParam(mf.annotations, "@cpp_virtual", pos).isSome()) {
+    if (mf.annotations.contains("@cpp_virtual")) {
       // We're not allowed to devirtualize this.
       peep
     } else {

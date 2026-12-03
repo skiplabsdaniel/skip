@@ -644,7 +644,7 @@ mutable class .Inline{
         // never return.
         if (
           ((inlineComplexity < Int::max && returns) ||
-            annotationsContain(sfunc.annotations, "@always_inline", pos))
+            sfunc.annotations.contains("@always_inline"))
         ) {
           blacklist = mergeBlacklists(callerBlacklist, Array[f.id, sfunc.id]);
           this.inline(call, sfunc, args, smap, blacklist, call.getSuccessors());
@@ -658,11 +658,9 @@ mutable class .Inline{
 }
 
 fun isLegalToInline(f: Function): Bool {
-  pos = f.pos;
-
   f.hasImplementation() &&
-    !annotationsContain(f.annotations, "@no_inline", pos) &&
-    !annotationsContain(f.annotations, "@gc", pos)
+    !f.annotations.contains("@no_inline") &&
+    !f.annotations.contains("@gc")
 }
 
 // Super-rough guess for how many machine instructions an Instr might

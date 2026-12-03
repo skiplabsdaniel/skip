@@ -3160,11 +3160,7 @@ fun expr_(
           acc,
           fd.tparams,
         );
-        tracking = SkipNaming.make_tfun_tracking(
-          fd.untracked_,
-          fd.annotations,
-          fd.name.i0,
-        );
+        tracking = SkipNaming.make_tfun_tracking(fd.untracked_, fd.annotations);
         params_ty = TUtils.make_params_type(
           subst,
           acc.tparam_constraints,
@@ -5742,8 +5738,8 @@ fun find_fields_for_error(
   );
   cd.methods.reduce(
     (m, name, mdt) -> {
-      (pos, s) = name;
-      synonyms = getAnnotationParams(mdt.annotations, "@synonym", pos);
+      (_, s) = name;
+      synonyms = mdt.annotations.stringArgs("@synonym");
       synonyms.reduce(
         (acc, synonym) -> {
           acc.set(synonym, (s, mdt.kind))

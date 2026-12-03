@@ -4262,7 +4262,6 @@ fun llvmWriteFunctionDefinition(
     cppIsExported(
       f.name,
       f.annotations,
-      pos,
       common.config.exportedAsFunctions,
       common.config.isWasm(),
     );
@@ -4333,7 +4332,6 @@ fun llvmWriteFunctionDefinition(
     !cppIsExported(
       f.name,
       f.annotations,
-      pos,
       common.config.exportedAsFunctions,
       common.config.isWasm(),
     )
@@ -4341,7 +4339,7 @@ fun llvmWriteFunctionDefinition(
     asm.print(" unnamed_addr")
   };
 
-  if (annotationsContain(f.annotations, "@no_inline", pos)) {
+  if (f.annotations.contains("@no_inline")) {
     asm.print(" noinline")
   };
 
@@ -4446,7 +4444,7 @@ fun llvmWriteFunctionDeclaration(
       typeRef => None(),
     };
     common.externs.set(symbol, asmDefID);
-    if (annotationsContainParam(f.annotations, "@cpp_extern", f.pos).isSome()) {
+    if (f.annotations.contains("@cpp_extern")) {
       // Assume that any function that isn't explicitly declared as
       // @cpp_runtime is declared in the preamble.
       // OuterIstToIR checks that user-defined native functions have
@@ -4528,28 +4526,22 @@ fun cppExternalName(
   exportedAsFunctions: UnorderedMap<String, String>,
   isWasm: Bool,
 ): ?String {
-  pos = f.pos;
-
-  annotationsContainParam(
-    f.annotations,
-    if (isWasm) "@wasm_export" else "@cpp_export",
-    pos,
-  ) match {
+  f.annotations.stringArg(if (isWasm) "@wasm_export" else "@cpp_export") match {
   | r @ Some(s) if (!s.isEmpty()) -> return r
   | _ -> void
   };
 
-  annotationsContainParam(f.annotations, "@export", pos) match {
+  f.annotations.stringArg("@export") match {
   | r @ Some(s) if (!s.isEmpty()) -> return r
   | _ -> void
   };
 
-  annotationsContainParam(f.annotations, "@cpp_extern", pos) match {
+  f.annotations.stringArg("@cpp_extern") match {
   | r @ Some(s) if (!s.isEmpty()) -> return r
   | _ -> void
   };
 
-  annotationsContainParam(f.annotations, "@cpp_runtime", pos) match {
+  f.annotations.stringArg("@cpp_runtime") match {
   | r @ Some(s) if (!s.isEmpty()) -> return r
   | _ -> void
   };
@@ -4564,19 +4556,18 @@ fun cppExternalName(
 fun cppIsExported(
   funName: String,
   annotations: Annotations,
-  pos: Pos,
   exportedAsFunctions: UnorderedMap<String, String>,
   isWasm: Bool,
 ): Bool {
   annName = if (isWasm) "@wasm_export" else "@cpp_export";
-  annotationsContainParam(annotations, annName, pos).isSome() ||
-    annotationsContainParam(annotations, "@export", pos).isSome() ||
+  annotations.contains(annName) ||
+    annotations.contains("@export") ||
     exportedAsFunctions.containsKey(funName)
 }
 
-fun cppIsImported(funInfo: FunInfoCommon, pos: Pos): Bool {
-  annotationsContainParam(funInfo.annotations, "@cpp_runtime", pos).isSome() ||
-    annotationsContainParam(funInfo.annotations, "@cpp_extern", pos).isSome()
+fun cppIsImported(funInfo: FunInfoCommon): Bool {
+  funInfo.annotations.contains("@cpp_runtime") ||
+    funInfo.annotations.contains("@cpp_extern")
 }
 
 module end;

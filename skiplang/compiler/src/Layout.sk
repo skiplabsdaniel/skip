@@ -197,9 +197,7 @@ mutable private class FieldLayoutChooser(
     for (id in classes) {
       info = specializer.trackedSClassGet(id);
       sc = info.sclass;
-      if (
-        annotationsContainParam(sc.annotations, "@cpp_export", sc.pos).isSome()
-      ) {
+      if (sc.annotations.contains("@cpp_export")) {
         flc.!classAlreadyProcessed = flc.classAlreadyProcessed.set(sc.id);
         !info.sclass = sc with {
           layout => Some(layoutCppExportClass(specializer, sc.fields)),

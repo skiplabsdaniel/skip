@@ -56,8 +56,8 @@ mutable class .LowerLocalGC{
     classReader: ?mutable ClassInputs.Reader = None(),
   ): (Function, PassResult) {
     pos = f.pos;
-    hasNoGC = annotationsContain(f.annotations, "@no_gc", pos);
-    hasGC = !hasNoGC && annotationsContain(f.annotations, "@gc", pos);
+    hasNoGC = f.annotations.contains("@no_gc");
+    hasGC = !hasNoGC && f.annotations.contains("@gc");
 
     if (!static::shouldGC(f, hasNoGC, hasGC, config.autogc)) {
       // No LocalGC, so nothing to do.
