@@ -243,6 +243,39 @@ fun writeFiles(
   }
 }
 
+// Writes declarative --module Skip sources and per-module env vars directly
+// into SKStore without any intermediate `.sklib` files.
+fun writeDeclarativeModules(
+  context: mutable SKStore.Context,
+  modules: Array<BuildRunner.ModuleSkipInputs>,
+  make_input_source_path: (String, String) ~> String,
+): void {
+  now = Time.time();
+  baseEnv = Map::createFromIterator(Environ.vars());
+  for (mod in modules) {
+    pkg = InputPackageFiles(
+      "",
+      mod.skipFiles.map(fn ->
+        (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+      ),
+    );
+    updatePackageFiles(
+      context,
+      Some(mod.moduleName),
+      pkg,
+      src ~> FileSystem.readTextFile(src),
+      make_input_source_path,
+    );
+    mergedEnv = baseEnv.clone();
+    for (k => v in mod.envVars) mergedEnv.set(k, v);
+    updatePackageEnv(
+      context,
+      Some(mod.moduleName),
+      mergedEnv.items().collect(Array),
+    )
+  }
+}
+
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.
 const kAnonymousPackageName: String = "_anonymous";
 

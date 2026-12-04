@@ -191,7 +191,10 @@ fun graph(
   )
 }
 
-class StaticLibsFile(stamps: Array<(String, Int)>) extends SKStore.File
+class StaticLibsFile(
+  stamps: Array<(String, Int)>,
+  linkArgs: Array<String> = Array[],
+) extends SKStore.File
 
 // Creates the input directories the front end expects.
 fun createFrontendInputs(context: mutable SKStore.Context): void {
@@ -215,17 +218,22 @@ fun createFrontendInputs(context: mutable SKStore.Context): void {
 fun writeSourceInputs(
   context: mutable SKStore.Context,
   config: Config.Config,
+  declarativeModules: Array<BuildRunner.ModuleSkipInputs> = Array[],
 ): void {
+  makePath = (base: String, path: String) ~> {
+    full = Path.join(base, path);
+    if (config.canonize_paths) config.cwd.makeRelative(full) else full
+  };
   FileCache.writeFiles(
     context,
     config.input_files,
     config.dependencies,
     config.lib_name,
-    (base, path) ~> {
-      full = Path.join(base, path);
-      if (config.canonize_paths) config.cwd.makeRelative(full) else full
-    },
-  )
+    makePath,
+  );
+  if (!declarativeModules.isEmpty()) {
+    FileCache.writeDeclarativeModules(context, declarativeModules, makePath)
+  }
 }
 
 fun writeBackendInputs(
@@ -248,7 +256,11 @@ fun writeBackendInputs(
     SKStore.IID::keyType,
     StaticLibsFile::type,
     kStaticLibsDirName,
-  ).writeArray(context, SKStore.IID(0), Array[StaticLibsFile(stamps)])
+  ).writeArray(
+    context,
+    SKStore.IID(0),
+    Array[StaticLibsFile(stamps, config.link_args)],
+  )
 }
 
 fun verifyAll(
@@ -469,9 +481,63 @@ fun compile(
   frontend = ensureFrontend(context, config.allowModulePrivateAccess);
   trace("frontend-graph");
   startTick = context.getTick();
+  // Run declarative --module build graph (C/C++, header scan, resources) inside
+  // the same SKStore Context (one state.db, zero per-module .sklib).
+  planOpt: ?BuildRunner.BuildPlan = if (!config.buildModules.isEmpty()) {
+    try {
+      descriptors = config.buildModules.map(BuildDescriptor.parseFile);
+      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
+      objDir = `${config.output}.declbuild`;
+      opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
+        release => config.release,
+        optLevel => config.optLevel,
+        debugInfo => config.debugInfo,
+        pic => config.emit == "cdylib",
+        verbose => config.verbose,
+        skcVersion => #env ("SKARGO_PKG_VERSION"),
+      };
+      plan = runCompilerPhase("next/declbuild", () ->
+        BuildRunner.run(context, descriptors, profiles, opts)
+      );
+      trace("declbuild");
+      Some(plan)
+    } catch {
+    | err @ BuildDescriptor.Error _ ->
+      throw SkipError.CompileFailureException{
+        message => `${err.getMessage()}\n`,
+      }
+    | err @ BuildProfiles.Error _ ->
+      throw SkipError.CompileFailureException{
+        message => `${err.getMessage()}\n`,
+      }
+    | err @ BuildGraph.Error _ ->
+      throw SkipError.CompileFailureException{
+        message => `${err.getMessage()}\n`,
+      }
+    | err @ BuildRunner.Error _ ->
+      throw SkipError.CompileFailureException{
+        message => `${err.getMessage()}\n`,
+      }
+    | exn -> throw exn
+    }
+  } else {
+    None()
+  };
+  effectiveConfig = planOpt match {
+  | None() -> config
+  | Some(plan) ->
+    config with {
+      preambles => config.preambles.concat(plan.preambles),
+      static_libraries => config.static_libraries.concat(plan.objectFiles),
+      link_args => config.link_args.concat(plan.linkArgs),
+    }
+  };
+  declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
   // As getOrInitializeBackend: package environment directories may be new.
   FileCache.scaffoldPackageEnvDirs(context);
-  runCompilerPhase("next/read_files", () -> writeSourceInputs(context, config));
+  runCompilerPhase("next/read_files", () ->
+    writeSourceInputs(context, effectiveConfig, declarativeModules)
+  );
   hasBackend = context.unsafeMaybeGetEagerDir(kConfigDirName).isSome();
   outputsOpt: ?Outputs = try {
     // Drain the frontend first (only holding /reactive/ arrows when a backend
@@ -487,17 +553,17 @@ fun compile(
       }
     );
     ReleaseBuild.throwErrors(context);
-    if (config.check) {
+    if (effectiveConfig.check) {
       None()
-    } else if (config.emit == "sklib") {
-      compile_sklib(context, config);
+    } else if (effectiveConfig.emit == "sklib") {
+      compile_sklib(context, effectiveConfig);
       trace("sklib");
       None()
     } else {
       outputs = ensureBackend(context, frontend);
       trace("graph");
-      writeBackendInputs(context, config);
-      ReactiveLink.writeInputs(context, outputs.link, config);
+      writeBackendInputs(context, effectiveConfig);
+      ReactiveLink.writeInputs(context, outputs.link, effectiveConfig);
       trace("inputs");
       runCompilerPhase("next/update", () -> updateWithCollect(context));
       trace("update");
@@ -513,31 +579,42 @@ fun compile(
   | None() -> return void
   | Some(o) -> o
   };
-  if (
-    !config.stopAfterSpecialization &&
-    upToDate(context, config, outputs, startTick)
-  ) {
-    return void
-  };
-  if (config.optConfig.verify) {
-    problems = verifyAll(context, outputs);
-    if (!problems.isEmpty()) {
-      shown = problems.slice(0, 30).join("\n  ");
-      throw SkipError.CompileFailureException{
-        message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
-      }
+  alreadyUpToDate =
+    !effectiveConfig.stopAfterSpecialization &&
+    upToDate(context, effectiveConfig, outputs, startTick);
+  if (!alreadyUpToDate) {
+    if (effectiveConfig.optConfig.verify) {
+      problems = verifyAll(context, outputs);
+      if (!problems.isEmpty()) {
+        shown = problems.slice(0, 30).join("\n  ");
+        throw SkipError.CompileFailureException{
+          message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
+        }
+      };
+      trace("verify")
     };
-    trace("verify")
+    // Counts, structural checks of every function and dumps: debugging
+    // only, they read every function.
+    if (traced || Environ.varOpt("SKC_NEW_BACKEND_DUMP").isSome()) {
+      printSummary(context, outputs);
+      trace("summary")
+    };
+    if (effectiveConfig.stopAfterSpecialization) return void;
+    emitAndLink(context, effectiveConfig, outputs);
+    trace("link")
   };
-  // Counts, structural checks of every function and dumps: debugging
-  // only, they read every function.
-  if (traced || Environ.varOpt("SKC_NEW_BACKEND_DUMP").isSome()) {
-    printSummary(context, outputs);
-    trace("summary")
-  };
-  if (config.stopAfterSpecialization) return void;
-  emitAndLink(context, config, outputs);
-  trace("link")
+  // Emit atomic manifests only after a fully successful build.
+  planOpt.each(plan -> {
+    effectiveConfig.manifestPath.each(path ->
+      BuildManifest.writeAtomic(path, plan.manifest.toJson())
+    );
+    effectiveConfig.compileCommandsPath.each(path ->
+      BuildManifest.writeAtomic(
+        path,
+        BuildManifest.compileCommandsToJson(plan.compileCommands),
+      )
+    )
+  })
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice

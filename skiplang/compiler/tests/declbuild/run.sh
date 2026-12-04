@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# End-to-end test for declarative incremental builds directly inside `skc`
+# (single state.db, zero per-module .sklib, C/C++ header traversal, LLVM IR
+# binary resources, atomic external.info and compile_commands.json).
+set -euo pipefail
+
+SKC="${1:-./target/host/release/skc}"
+SYSROOT="${2:-./target/host/release/deps}"
+if [ ! -x "$SKC" ]; then
+  echo "Usage: $0 <path/to/skc> [sysroot]" >&2
+  exit 2
+fi
+SKC="$(realpath "$SKC")"
+SYSROOT="$(realpath "$SYSROOT")"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp/opencode}/skc-declbuild.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/dep/src" "$TMP/dep/inc" "$TMP/app/src" "$TMP/app/csrc" "$TMP/app/res" "$TMP/out"
+
+cat > "$TMP/dep/inc/helper.h" << 'EOF'
+#define HELPER_BASE 41
+EOF
+
+cat > "$TMP/dep/src/Dep.sk" << 'EOF'
+module Dep;
+
+fun prefix(): String {
+  "val="
+}
+
+module end;
+EOF
+
+cat > "$TMP/dep/build.toml" << 'EOF'
+[module]
+name = "dep"
+sources = ["src/**/*.sk"]
+
+[[c]]
+name = "dep_hdrs"
+target = "native"
+export-include = ["inc"]
+EOF
+
+cat > "$TMP/app/csrc/bridge.c" << 'EOF'
+#include <stdint.h>
+#include "helper.h"
+
+extern const unsigned char res_msg_bin[];
+extern const uint32_t res_msg_bin_len;
+
+int64_t app_calc(void) {
+  return (int64_t)(HELPER_BASE + 1);
+}
+
+int64_t app_res_len(void) {
+  return (int64_t)res_msg_bin_len;
+}
+
+int64_t app_res_byte(int64_t idx) {
+  return (int64_t)res_msg_bin[idx];
+}
+EOF
+
+printf 'HELLO' > "$TMP/app/res/msg.bin"
+
+cat > "$TMP/app/src/Main.sk" << 'EOF'
+@cpp_extern("app_calc")
+@no_alloc
+native fun appCalc(): Int;
+
+@cpp_extern("app_res_len")
+@no_alloc
+native fun appResLen(): Int;
+
+@cpp_extern("app_res_byte")
+@no_alloc
+native fun appResByte(idx: Int): Int;
+
+fun readResource(): String {
+  n = appResLen();
+  String::fromChars(Array::fillBy(n, i -> Char::fromCode(appResByte(i))))
+}
+
+fun main(): void {
+  print_string(`${Dep.prefix()}${appCalc()}:${readResource()}`)
+}
+EOF
+
+cat > "$TMP/app/build.toml" << 'EOF'
+[module]
+name = "app"
+deps = ["dep"]
+sources = ["src/**/*.sk"]
+
+[[c]]
+name = "app_c"
+target = "native"
+sources = ["csrc/**/*.c"]
+flags = ["recommended-c", "pic"]
+
+[[resource]]
+target = "native"
+files = ["res/msg.bin"]
+EOF
+
+run_skc() {
+  local mode="$1"
+  "$SKC" \
+    "$mode" "$TMP/out/state.db" \
+    --sysroot "$SYSROOT" \
+    --module "$TMP/dep/build.toml" \
+    --module "$TMP/app/build.toml" \
+    --root app \
+    --manifest "$TMP/out/external.info" \
+    --compile-commands "$TMP/out/compile_commands.json" \
+    -O0 --no-inline \
+    -o "$TMP/out/app"
+}
+
+check_output() {
+  local expected="$1"
+  local actual
+  actual="$("$TMP/out/app")"
+  if [ "$actual" != "$expected" ]; then
+    echo "FAIL: expected '$expected', got '$actual'" >&2
+    exit 1
+  fi
+}
+
+echo "1) Cold declarative build (single state.db, zero .sklib)..."
+run_skc --init
+check_output "val=42:HELLO"
+test -s "$TMP/out/external.info"
+test -s "$TMP/out/compile_commands.json"
+grep -q '"dep"' "$TMP/out/external.info"
+grep -q '"app"' "$TMP/out/external.info"
+grep -q 'helper.h' "$TMP/out/external.info"
+grep -q 'bridge.c' "$TMP/out/compile_commands.json"
+
+echo "2) Incremental no-op rebuild..."
+run_skc --data
+check_output "val=42:HELLO"
+
+echo "3) Incremental rebuild after editing exported C header in dep..."
+cat > "$TMP/dep/inc/helper.h" << 'EOF'
+#define HELPER_BASE 99
+EOF
+run_skc --data
+check_output "val=100:HELLO"
+
+echo "4) Incremental rebuild after editing Skip source in dep..."
+cat > "$TMP/dep/src/Dep.sk" << 'EOF'
+module Dep;
+
+fun prefix(): String {
+  "new="
+}
+
+module end;
+EOF
+run_skc --data
+check_output "new=100:HELLO"
+
+echo "5) Incremental rebuild after editing binary resource in app..."
+printf 'WORLD!' > "$TMP/app/res/msg.bin"
+run_skc --data
+check_output "new=100:WORLD!"
+
+echo "6) Negative test: raw compiler flag in build.toml is rejected..."
+cat > "$TMP/bad.toml" << 'EOF'
+[module]
+name = "bad"
+
+[[c]]
+name = "bad_c"
+flags = ["-O3"]
+EOF
+if "$SKC" --sysroot "$SYSROOT" --module "$TMP/bad.toml" -o "$TMP/out/bad" 2>"$TMP/out/bad.err"; then
+  echo "FAIL: expected raw flag in build.toml to fail" >&2
+  exit 1
+fi
+grep -q "raw compiler flag '-O3'" "$TMP/out/bad.err"
+
+echo "ALL 6 DECLBUILD E2E CHECKS PASSED"
