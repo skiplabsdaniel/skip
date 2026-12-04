@@ -305,7 +305,7 @@ fun parseDefinesMap(defines: Array<String>): Map<String, String> {
   out.chill()
 }
 
-private fun expandMacroInclude(
+fun expandMacroInclude(
   expr: String,
   knownDefines: readonly Map<String, String>,
   localMacros: readonly Map<String, String>,

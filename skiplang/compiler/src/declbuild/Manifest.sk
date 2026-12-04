@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Content hashing (BLAKE3), atomic manifest (`external.info`), and
+// Content hashing (XXH3 / hash128), atomic manifest (`external.info`), and
 // `compile_commands.json` emission for the declarative build engine.
 
 module BuildManifest;
@@ -94,41 +94,23 @@ fun compileCommandsToJson(commands: Array<CompileCommand>): String {
 }
 
 fun hashString(data: String): String {
-  "blake3:" + Blake3.hash128String(data).toStringHex()
+  "xxh3:" + XXH3.hash128String(data).toStringHex()
 }
 
 fun hashTaggedList(tag: String, items: Array<String>): String {
-  acc = Blake3.hash128String(tag);
+  acc = XXH3.hash128String(tag);
   for (item in items) {
-    !acc = Blake3.combine128(acc, Blake3.hash128String(item))
+    !acc = XXH3.combine128(acc, XXH3.hash128String(item))
   };
-  "blake3:" + acc.toStringHex()
+  "xxh3:" + acc.toStringHex()
 }
 
 fun hashBytes(bytes: readonly Vector<UInt8>): String {
-  // Hash raw binary bytes in chunks via hex-free String::fromChars? No:
-  // Strings in Skip hold arbitrary bytes, but we convert cleanly via chunks of
-  // raw byte strings or BLAKE3 combine over UTF-8-safe hex blocks so binary
-  // files with NUL or invalid UTF-8 never fail.
-  acc = Blake3.hash128String(`bytes:${bytes.size()}`);
-  chunkSize = 4096;
-  hex = mutable Vector<Char>[];
-  i = 0;
-  while (i < bytes.size()) {
-    end = min(bytes.size(), i + chunkSize);
-    hex.clear();
-    for (j in Range(i, end)) {
-      b = bytes[j].toInt();
-      hex.push(hexDigit(b.shr(4)));
-      hex.push(hexDigit(b.and(15)))
-    };
-    !acc = Blake3.combine128(
-      acc,
-      Blake3.hash128String(String::fromChars(hex.toArray())),
-    );
-    !i = end
-  };
-  "blake3:" + acc.toStringHex()
+  "xxh3:" + hash128(bytes.toArray()).toStringHex()
+}
+
+fun shortHash(data: String): String {
+  XXH3.hash128String(data).toStringHex().take(8)
 }
 
 fun hashFileOnDisk(path: String): String {
@@ -168,12 +150,6 @@ fun writeAtomic(path: String, content: String): void {
     invariant_violation(
       `Failed to atomically move '${tmpPath}' to '${path}': ${p.stderr}`,
     )
-  }
-}
-
-private fun hexDigit(nibble: Int): Char {
-  if (nibble < 10) Char::fromCode('0'.code() + nibble) else {
-    Char::fromCode('a'.code() + nibble - 10)
   }
 }
 

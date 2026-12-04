@@ -70,8 +70,8 @@ fun emitVersionSymbolLlvmIr(
   contentHash: String,
   targetTriple: String,
 ): String {
-  // Derive a non-zero positive 31-bit version integer from the BLAKE3 digest.
-  raw = Blake3.hash128String(contentHash).lo().toInt().and(0x7FFFFFFF);
+  // Derive a non-zero positive 31-bit version integer from the XXH3 digest.
+  raw = XXH3.hash128String(contentHash).lo().toInt().and(0x7FFFFFFF);
   version = if (raw == 0) 1 else raw;
   `target triple = "${targetTriple}"\n\n` +
     `define i32 @${sym}() nounwind readnone {\n` +
