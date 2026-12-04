@@ -1057,6 +1057,30 @@ mutable class BuildRunner(
           skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
         };
         bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
+      | None() if (unit.pkg.manifest.build.present) ->
+        target_triple = unit.arch match {
+        | TargetArchHost() -> this.bctx.target_data.host_target.toString()
+        | TargetArchTriple(t) -> t.toString()
+        };
+        out_dir = Path.join(
+          this.layout_for(unit).build,
+          `decl-${unit.pkg.name()}`,
+        );
+        bs_out = evaluate_decl_build_for_sklib(
+          unit.pkg,
+          target_triple,
+          unit.profile,
+          out_dir,
+        );
+        if (!bs_out.preambles.isEmpty()) {
+          skc.env("SKC_PREAMBLE", bs_out.preambles.join(Path.listSeparator))
+        };
+        skc.args(bs_out.extra_sources);
+        skc.args(bs_out.libraries);
+        if (!bs_out.link_args.isEmpty()) {
+          skc.args(Array[`--link-args`, bs_out.link_args.join(" ")])
+        };
+        bs_out.env.each(kv -> skc.env(kv.i0, kv.i1))
       | None() -> void
       }
     };

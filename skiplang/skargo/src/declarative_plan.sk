@@ -822,4 +822,129 @@ private fun emit_declarative_plan_toml(
   sb.concat(extern_blocks).concat(c_blocks).concat(res_blocks).join("")
 }
 
+// Compatibility bridge for hybrid graphs where another dependency (e.g. `std`
+// before libbacktrace migration) still uses `build.sk` and forces the `.sklib`
+// path: evaluates a package's `[build]` section into a `BuildScriptOutput`.
+private fun evaluate_decl_build_for_sklib(
+  pkg: Package,
+  target_triple: String,
+  profile: String,
+  out_dir: String,
+): BuildScriptOutput {
+  spec = pkg.manifest.build;
+  root = pkg.root();
+  is_release = (profile == "release");
+  opt_level = if (is_release) 2 else 0;
+  profiles = DeclProfiles::builtins();
+  ws_profile = decl_resolve(root, "profiles.toml");
+  if (FileSystem.exists(ws_profile)) {
+    !profiles = profiles.merge_file(ws_profile)
+  };
+  for (p in spec.profiles) {
+    !profiles = profiles.merge_file(decl_resolve(root, p))
+  };
+
+  libraries = mutable Vector<String>[];
+  link_args = mutable Vector<String>[];
+  preambles = mutable Vector<String>[];
+  extra_sources = mutable Vector<String>[];
+  env = mutable Vector<(String, String)>[];
+  rerun = mutable Vector<String>[];
+
+  for (to in spec.targets) {
+    if (!target_matches(to.predicate, target_triple)) continue;
+    for (es in decl_expand_globs(root, to.extra_sources, Array[])) {
+      extra_sources.push(es);
+      rerun.push(es)
+    };
+    for (pre in to.preambles) {
+      abs_p = decl_resolve(root, pre);
+      preambles.push(abs_p);
+      rerun.push(abs_p)
+    };
+    for (lg in to.link_groups) {
+      profiles.link_groups.maybeGet(lg).each(link_args.extend)
+    }
+  };
+
+  for (k => v in spec.env.vars) env.push((k, v));
+  if (spec.env.git_commit_hash) {
+    git_hash = System.subprocess(
+      Array["git", "-C", root, "rev-parse", "--short", "HEAD"],
+    ) match {
+    | Success(p) if (p.success()) -> p.stdout.trim()
+    | _ -> "unknown"
+    };
+    env.push(("GIT_COMMIT_HASH", git_hash))
+  };
+
+  if (!spec.c_units.isEmpty()) {
+    _ = System.subprocess(Array["mkdir", "-p", out_dir]).fromSuccess()
+  };
+  for (cu in spec.c_units) {
+    if (!target_matches(cu.target, target_triple)) continue;
+    compiler = if (cu.cpp) "clang++" else "clang";
+    flags = mutable Vector<String>[`-O${opt_level}`];
+    if (target_triple.startsWith("wasm32")) flags.push("--target=wasm32");
+    defines = mutable Vector<String>[];
+    if (is_release) defines.push("SKIP_RELEASE");
+    for (fg_name in cu.flags) {
+      profiles.flag_groups.maybeGet(fg_name).each(fg -> {
+        flags.extend(fg.flags);
+        defines.extend(fg.defines)
+      })
+    };
+    defines.extend(cu.defines);
+    inc_dirs = cu.include.map(d -> decl_resolve(root, d));
+    (pkg_cflags, pkg_libs) = decl_pkg_config(cu.pkg_config);
+    flags.extend(pkg_cflags);
+    link_args.extend(pkg_libs);
+
+    c_srcs = decl_expand_globs(root, cu.sources, cu.exclude);
+    objs = mutable Vector<String>[];
+    for (src in c_srcs) {
+      rerun.push(src);
+      obj = Path.join(
+        out_dir,
+        `${cu.name}_${decl_symbol_name(Path.basename(src))}.o`,
+      );
+      argv = mutable Vector<String>[compiler];
+      argv.extend(flags);
+      for (d in defines) argv.push(`-D${d}`);
+      for (inc in inc_dirs) argv.push(`-I${inc}`);
+      argv.push("-c");
+      argv.push(src);
+      argv.push("-o");
+      argv.push(obj);
+      p = System.subprocess(argv.toArray()).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(`Failed to compile '${src}':\n${p.stderr}`)
+      };
+      objs.push(obj)
+    };
+    if (!objs.isEmpty()) {
+      archive = Path.join(out_dir, `lib${cu.name}.a`);
+      ar_args = mutable Vector<String>["llvm-ar"];
+      if (target_triple.contains("apple")) ar_args.push("--format=gnu");
+      ar_args.push("crs");
+      ar_args.push(archive);
+      ar_args.extend(objs);
+      p = System.subprocess(ar_args.toArray()).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(`llvm-ar failed for '${archive}':\n${p.stderr}`)
+      };
+      libraries.push(archive)
+    }
+  };
+
+  BuildScriptOutput{
+    libraries => libraries.toArray(),
+    link_args => link_args.toArray(),
+    preambles => preambles.toArray(),
+    extra_sources => extra_sources.toArray(),
+    env => env.toArray(),
+    rerun_if_changed => rerun.toArray(),
+  }
+}
+
 module end;

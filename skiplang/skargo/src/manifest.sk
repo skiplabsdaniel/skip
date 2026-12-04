@@ -326,7 +326,10 @@ private fun manifest_targets(
   };
 
   build_script_path = "build.sk";
-  if (FileSystem.exists(Path.join(package_root, build_script_path))) {
+  if (
+    !manifest.build.present &&
+    FileSystem.exists(Path.join(package_root, build_script_path))
+  ) {
     res.push(
       Target(
         CustomBuildTarget(),
