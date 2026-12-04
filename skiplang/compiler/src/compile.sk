@@ -1858,7 +1858,7 @@ fun compile(
   };
 
   (effectiveConfig, planOpt) = runCompilerPhase("frontend/declbuild", () ->
-    BuildRunner.prepareCompile(context, config)
+    BuildDriver.prepareCompile(context, config)
   );
   declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
 
@@ -1936,7 +1936,7 @@ fun compile(
   // Also check invocations that bypass or reuse the backend entry point,
   // including --check. Failures abort before the transaction is persisted.
   throwIfFrontendErrors(context);
-  BuildRunner.writeManifests(effectiveConfig, planOpt)
+  BuildDriver.writeManifests(effectiveConfig, planOpt)
 }
 
 fun compilerAfterOptimizer(dir: SKStore.DirName): Bool {

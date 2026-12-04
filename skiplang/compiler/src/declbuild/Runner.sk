@@ -141,6 +141,7 @@ class ResourceJobFile(
   llPath: String,
   objPath: String,
   targetTriple: String,
+  pic: Bool,
   refreshRev: Int,
 ) extends SKStore.File
 
@@ -713,7 +714,13 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       };
       inputHash = BuildManifest.hashTaggedList(
         "resource",
-        Array[cfg.toolchainHash, sym, seedHash, cfg.targetTriple],
+        Array[
+          cfg.toolchainHash,
+          sym,
+          seedHash,
+          cfg.targetTriple,
+          if (cfg.pic) "pic" else "nopic",
+        ],
       );
       base = BuildResources.symbolName(
         `${spec.moduleName}_${sym}_${BuildManifest.shortHash(stableId)}`,
@@ -729,6 +736,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           llPath,
           objPath,
           cfg.targetTriple,
+          cfg.pic,
           refreshRev,
         ),
       )
@@ -952,16 +960,17 @@ private fun executeResourceJob(job: ResourceJobFile): CompiledResourceFile {
     BuildResources.emitVersionSymbolLlvmIr(sym, seed, job.targetTriple)
   };
   FileSystem.writeTextFile(job.llPath, irText);
-  clangArgs = Array[
+  clangArgs = mutable Vector<String>[
     "clang",
     `--target=${job.targetTriple}`,
     "-Wno-override-module",
-    "-c",
-    job.llPath,
-    "-o",
-    job.objPath,
   ];
-  p = System.subprocess(clangArgs).fromSuccess();
+  if (job.pic) clangArgs.push("-fPIC");
+  clangArgs.push("-c");
+  clangArgs.push(job.llPath);
+  clangArgs.push("-o");
+  clangArgs.push(job.objPath);
+  p = System.subprocess(clangArgs.toArray()).fromSuccess();
   if (!p.success()) {
     throw Error(
       `Failed to compile resource '${job.llPath}' (${job.moduleName}):\n${
@@ -1463,7 +1472,15 @@ fun runPlan(
         for (gh in o.generatedHeaders) {
           if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };
-        for ((libPath, libHash) in o.linkLibs) {
+        for ((libPath, cachedLibHash) in o.linkLibs) {
+          // Re-check on-disk linkLibs via kRacyMtime-guarded syncFile so even a
+          // manual/external overwrite of a `.so`/`.dylib`/`.a` updates the
+          // content hash and forces a relink.
+          _ = syncFile(context, h, libPath, false, now);
+          libHash = h.files
+            .unsafeMaybeGet(context, SKStore.SID(Path.normalize(libPath)))
+            .map(b -> b.contentHash)
+            .default(cachedLibHash);
           allObjects.push(libPath);
           allObjectHashes.push((libPath, libHash));
           modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
@@ -1575,66 +1592,6 @@ fun runFromPaths(
     debugInfo => options.debugInfo,
   };
   runPlan(context, plan, options)
-}
-
-// Shared driver helper used by ReactivePipeline, compile.sk
-// (--no-incremental-backend), and ReleaseBuild.sk (--one-shot).
-fun prepareCompile(
-  context: mutable SKStore.Context,
-  config: Config.Config,
-): (Config.Config, ?BuildResult) {
-  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
-  if (!hasDeclBuild) return (config, None());
-  res = try {
-    objDir = `${config.output}.declbuild`;
-    opts = BuildOptions(config.target, objDir, config.buildRoot){
-      release => config.release,
-      optLevel => config.optLevel,
-      debugInfo => config.debugInfo,
-      pic => config.emit == "cdylib",
-      verbose => config.verbose,
-      skcVersion => #env ("SKARGO_PKG_VERSION"),
-    };
-    config.buildPlan match {
-    | Some(planPath) -> runPlan(context, BuildPlan.parseFile(planPath), opts)
-    | None() ->
-      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
-      runFromPaths(context, config.buildModules, profiles, opts)
-    }
-  } catch {
-  | err @ BuildPlan.Error _ ->
-    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
-  | err @ BuildDescriptor.Error _ ->
-    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
-  | err @ BuildProfiles.Error _ ->
-    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
-  | err @ BuildGraph.Error _ ->
-    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
-  | err @ Error _ ->
-    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
-  | exn -> throw exn
-  };
-  effectiveConfig = config with {
-    preambles => config.preambles.concat(res.preambles),
-    static_libraries => config.static_libraries.concat(res.objectFiles),
-    link_args => config.link_args.concat(res.linkArgs),
-  };
-  (effectiveConfig, Some(res))
-}
-
-// Emits atomic external.info and compile_commands.json after a successful build.
-fun writeManifests(config: Config.Config, planOpt: ?BuildResult): void {
-  planOpt.each(plan -> {
-    config.manifestPath.each(path ->
-      BuildManifest.writeAtomic(path, plan.manifest.toJson())
-    );
-    config.compileCommandsPath.each(path ->
-      BuildManifest.writeAtomic(
-        path,
-        BuildManifest.compileCommandsToJson(plan.compileCommands),
-      )
-    )
-  })
 }
 
 module end;

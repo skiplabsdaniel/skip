@@ -316,12 +316,12 @@ fun run(config: Config.Config, debugStore: Bool): void {
   try {
     declCtx = SKStore.Context::mcreate{};
     (effectiveConfig, planOpt) = runCompilerPhase("release/declbuild", () ->
-      BuildRunner.prepareCompile(declCtx, config)
+      BuildDriver.prepareCompile(declCtx, config)
     );
     declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
     initial: State = Start(effectiveConfig, debugStore, declarativeModules);
     SKStore.withRegionPipeline(initial, step);
-    BuildRunner.writeManifests(effectiveConfig, planOpt)
+    BuildDriver.writeManifests(effectiveConfig, planOpt)
   } catch {
   | exn ->
     print_error(exn.getMessage());

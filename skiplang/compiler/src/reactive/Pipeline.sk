@@ -487,7 +487,7 @@ fun compile(
   // header scan, resources) inside the same SKStore Context (one state.db,
   // zero per-module .sklib).
   (effectiveConfig, planOpt) = runCompilerPhase("next/declbuild", () ->
-    BuildRunner.prepareCompile(context, config)
+    BuildDriver.prepareCompile(context, config)
   );
   if (planOpt.isSome()) trace("declbuild");
   declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
@@ -563,7 +563,7 @@ fun compile(
     trace("link")
   };
   // Emit atomic manifests only after a fully successful build.
-  BuildRunner.writeManifests(effectiveConfig, planOpt)
+  BuildDriver.writeManifests(effectiveConfig, planOpt)
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice

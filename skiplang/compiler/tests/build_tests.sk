@@ -679,6 +679,16 @@ files = ["res/data.bin"]
   T.expectEq(plan7.recompiledCUnits + plan7.recompiledResources, 1);
   T.expectTrue(FileSystem.exists(removedObj));
 
+  // Verify PIC resource object links cleanly into a shared library (`cdylib`).
+  resObj = plan7.objectFiles
+    .find(p -> p.contains("/resources/"))
+    .fromSome();
+  soPath = Path.join(tmpRoot, "libpic_res.so");
+  soLink = System.subprocess(
+    Array["clang", "-shared", resObj, "-o", soPath],
+  ).fromSuccess();
+  T.expectTrue(soLink.success(), `PIC resource link failed: ${soLink.stderr}`);
+
   // Clean up scratch directory.
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
@@ -766,6 +776,7 @@ fun testExternStepWithDepfileAndOutputCutoff(): void {
       "set -euo pipefail\n" +
       "val=$(head -n 1 src/value.txt)\n" +
       "printf '#define EXT_VAL %s\\n' \"$val\" > out/gen.h\n" +
+      "printf 'LIB_%s\\n' \"$val\" > out/libfake.so\n" +
       "printf 'out/gen.h: src/value.txt\\n' > out/gen.d\n",
   );
   _ = System.subprocess(Array["chmod", "+x", scriptPath]).fromSuccess();
@@ -778,6 +789,7 @@ fun testExternStepWithDepfileAndOutputCutoff(): void {
 
   genH = Path.join(extDir, "out/gen.h");
   genD = Path.join(extDir, "out/gen.d");
+  fakeSo = Path.join(extDir, "out/libfake.so");
   plan = BuildPlan.Plan(
     Array[BuildPlan.ModuleEntry("app", tmpRoot)],
     Array[
@@ -787,11 +799,11 @@ fun testExternStepWithDepfileAndOutputCutoff(): void {
         extDir,
         Array["bash", scriptPath],
         Array[Path.join(extDir, "manifest.txt")],
-        Array[genH],
+        Array[genH, fakeSo],
         Some(genD),
         Array[],
         false,
-        Array[],
+        Array[fakeSo],
         Array[],
         Array[genH],
         Array[],
@@ -852,6 +864,17 @@ fun testExternStepWithDepfileAndOutputCutoff(): void {
   r4 = BuildRunner.runPlan(ctx, plan, opts);
   T.expectEq(r4.ranExternSteps, 1);
   T.expectEq(r4.recompiledCUnits, 1);
+
+  // 5th run (manual/external overwrite of out/libfake.so on disk in the same
+  // second, without touching any extern input): extern does not rerun, but
+  // objectHashes detects the new library content hash so the linker relinks!
+  hashBefore = r4.objectHashes.find(kv -> kv.i0 == fakeSo).fromSome().i1;
+  FileSystem.writeTextFile(fakeSo, "LIB_EXTERNAL_OVERRIDE\n");
+  r5 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r5.ranExternSteps, 0);
+  T.expectEq(r5.recompiledCUnits, 0);
+  hashAfter = r5.objectHashes.find(kv -> kv.i0 == fakeSo).fromSome().i1;
+  T.expectNe(hashBefore, hashAfter);
 
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
