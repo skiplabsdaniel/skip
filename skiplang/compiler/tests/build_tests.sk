@@ -311,6 +311,145 @@ deps = ["a"]
   )
 }
 
+fun testDepfileParser(): void {
+  sample =
+    "/out/foo.o: /repo/src/foo.c \\\n" +
+    "  /repo/include/a.h /repo/include/b\\ with\\ space.h \\\n" +
+    "  /repo/include/price$$1.h /repo/include/a.h\n" +
+    "\n" +
+    "/repo/include/a.h:\n";
+  parsed = BuildDepfile.parse(sample);
+  T.expectEq(
+    parsed,
+    Array[
+      "/repo/include/a.h",
+      "/repo/include/b with space.h",
+      "/repo/include/price$1.h",
+      "/repo/src/foo.c",
+    ],
+  )
+}
+
+fun testHeaderScanDirectivesAndComments(): void {
+  src =
+    "// #include \"in_line_comment.h\"\n" +
+    "/* multi-line\n" +
+    "#include \"in_block_comment.h\"\n" +
+    "*/\n" +
+    "const char* s = \"#include \\\"in_string.h\\\"\";\n" +
+    "#include /* comment */ \"local.h\"\n" +
+    "#  include <sys/types.h>\n" +
+    "#define OS_HDR \"platform.h\"\n" +
+    "#define FUNC_MACRO(x) \"ignored.h\"\n" +
+    "#if 0\n" +
+    "#include \"ifdef_branch.h\"\n" +
+    "#endif\n" +
+    "#inc\\\n" +
+    "lude OS_HDR\n" +
+    "#include UNKNOWN_MACRO\n";
+  res = BuildHeaderScan.scanSource(src);
+  T.expectEq(
+    res.includes,
+    Array[
+      BuildHeaderScan.IncludeDirective(BuildHeaderScan.Quoted("local.h"), 6),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Angled("sys/types.h"),
+        7,
+      ),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Quoted("ifdef_branch.h"),
+        11,
+      ),
+      BuildHeaderScan.IncludeDirective(BuildHeaderScan.Macro("OS_HDR"), 13),
+      BuildHeaderScan.IncludeDirective(
+        BuildHeaderScan.Macro("UNKNOWN_MACRO"),
+        15,
+      ),
+    ],
+  );
+  T.expectEq(res.objectMacros.get("OS_HDR"), "\"platform.h\"");
+  T.expectFalse(res.objectMacros.containsKey("FUNC_MACRO"))
+}
+
+fun testHeaderScanTransitiveCyclesMacrosAndHybridUnion(): void {
+  files = Map[
+    "/repo/mod/src/main.c" =>
+      "#include \"local.h\"\n#include <dep.h>\n#include <gen_api.h>\n#include CFG_HDR\n",
+    "/repo/mod/src/local.h" => "#include \"cycle.h\"\n",
+    "/repo/mod/src/cycle.h" => "#include \"local.h\"\n",
+    "/repo/dep/inc/dep.h" => "#include \"dep_inner.h\"\n",
+    "/repo/dep/inc/dep_inner.h" => "int x;\n",
+    "/repo/mod/inc/cfg.h" => "int cfg;\n",
+    "/repo/mod/inc/extra.h" => "int extra;\n",
+  ];
+  fileExists = (p: String) -> files.containsKey(p);
+  readFile = (p: String) -> files[p];
+  listHeaders = (dir: String) ->
+    if (dir == "/repo/mod/inc") {
+      Array["/repo/mod/inc/cfg.h", "/repo/mod/inc/extra.h"]
+    } else {
+      Array[]
+    };
+  cache = mutable UnorderedMap<String, BuildHeaderScan.ScanResult>[];
+
+  // Case 1: CFG_HDR is resolved via knownDefines -> zero warnings, no over-approx!
+  resResolved = BuildHeaderScan.resolveTransitive(
+    "mod",
+    "/repo/mod/src/main.c",
+    Array["/repo/mod/inc", "/repo/dep/inc", "/repo/genmod/generated"],
+    Array["/repo/mod/inc"],
+    BuildHeaderScan.parseDefinesMap(Array["CFG_HDR=\"cfg.h\""]),
+    Map["/repo/genmod/generated" => "genmod"],
+    fileExists,
+    readFile,
+    listHeaders,
+    cache,
+  );
+  T.expectFalse(resResolved.overApproximated);
+  T.expectEq(resResolved.warnings.size(), 0);
+  T.expectEq(resResolved.generatedModuleDeps, Array["genmod"]);
+  T.expectEq(
+    resResolved.headers,
+    Array[
+      "/repo/dep/inc/dep.h",
+      "/repo/dep/inc/dep_inner.h",
+      "/repo/mod/inc/cfg.h",
+      "/repo/mod/src/cycle.h",
+      "/repo/mod/src/local.h",
+    ],
+  );
+
+  // Case 2: CFG_HDR is unknown -> explicit warning + local over-approximation
+  // includes extra.h as well.
+  resUnresolved = BuildHeaderScan.resolveTransitive(
+    "mod",
+    "/repo/mod/src/main.c",
+    Array["/repo/mod/inc", "/repo/dep/inc"],
+    Array["/repo/mod/inc"],
+    Map[],
+    Map[],
+    fileExists,
+    readFile,
+    listHeaders,
+    cache,
+  );
+  T.expectTrue(resUnresolved.overApproximated);
+  T.expectEq(resUnresolved.warnings.size(), 1);
+  T.expectEq(resUnresolved.warnings[0].line, 4);
+  T.expectEq(resUnresolved.warnings[0].expr, "CFG_HDR");
+  T.expectTrue(resUnresolved.headers.contains("/repo/mod/inc/extra.h"));
+
+  // Hybrid union with -MMD depfile refines dependencies and excludes sourcePath.
+  merged = BuildHeaderScan.mergeWithDepfile(
+    resResolved,
+    Array["/repo/mod/src/main.c", "/repo/sdk/magic.h", "/repo/mod/inc/cfg.h"],
+    "/repo/mod/src/main.c",
+  );
+  T.expectFalse(merged.contains("/repo/mod/src/main.c"));
+  T.expectTrue(merged.contains("/repo/sdk/magic.h"));
+  T.expectTrue(merged.contains("/repo/mod/inc/cfg.h"))
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -326,6 +465,15 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "graph_topo_order_cycles_and_export_includes",
         func => () ~> testGraphTopoOrderCyclesAndExportIncludes(),
+      },
+      T.Test{name => "depfile_parser", func => () ~> testDepfileParser()},
+      T.Test{
+        name => "header_scan_directives_and_comments",
+        func => () ~> testHeaderScanDirectivesAndComments(),
+      },
+      T.Test{
+        name => "header_scan_transitive_cycles_macros_and_hybrid_union",
+        func => () ~> testHeaderScanTransitiveCyclesMacrosAndHybridUnion(),
       },
     ],
   )

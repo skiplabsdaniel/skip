@@ -1,0 +1,489 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Self-contained C/C++ lexical header scanner and transitive dependency
+// resolver for incremental builds.
+//
+// Policy: over-approximate, never under-approximate.
+// - Joins backslash-newline continuations and strips /* */ and // comments
+//   while preserving exact 1-based line numbers.
+// - Ignores `#include` inside string/char literals.
+// - Counts includes across all `#ifdef` branches.
+// - Attempts mini-expansion of `#include MACRO` using known defines and local
+//   simple object-like `#define`s; if still unresolved, records an explicit
+//   warning and locally over-approximates over the module's include dirs.
+
+module BuildHeaderScan;
+
+base class IncludeKind uses Equality, Show {
+  children =
+  | Quoted(path: String)
+  | Angled(path: String)
+  | Macro(expr: String)
+
+  fun toString(): String
+  | Quoted(p) -> `"${p}"`
+  | Angled(p) -> `<${p}>`
+  | Macro(e) -> e
+}
+
+class IncludeDirective(kind: IncludeKind, line: Int) uses Equality
+
+class ScanResult(
+  includes: Array<IncludeDirective>,
+  // Simple object-like `#define NAME <...>` / `"..."` seen in this file.
+  objectMacros: Map<String, String>,
+) uses Equality
+
+class MacroWarning(
+  moduleName: String,
+  file: String,
+  line: Int,
+  expr: String,
+) uses Equality, Show {
+  fun toString(): String {
+    `${this.moduleName}: ${this.file}:${this.line}: unresolved macro include '${
+      this.expr
+    }'`
+  }
+}
+
+class ResolvedHeaders(
+  headers: Array<String>,
+  generatedModuleDeps: Array<String>,
+  warnings: Array<MacroWarning>,
+  overApproximated: Bool,
+) uses Equality
+
+private fun isIdentStart(c: Char): Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+private fun isIdentChar(c: Char): Bool {
+  isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+private fun isHSpace(c: Char): Bool {
+  c == ' ' || c == '\t' || c == '\r'
+}
+
+// Produces logical lines `(startLine, cleanedText)` where line continuations
+// are joined and comments are replaced with spaces while respecting string and
+// character literals.
+private fun preprocessLogicalLines(text: String): Array<(Int, String)> {
+  chars = text.chars();
+  n = chars.size();
+  lines = mutable Vector<(Int, String)>[];
+  buf = mutable Vector<Char>[];
+  line = 1;
+  logicalStartLine = 1;
+  inBlockComment = false;
+  inLineComment = false;
+  inString = false;
+  inChar = false;
+  i = 0;
+
+  while (i < n) {
+    c = chars[i];
+
+    // Physical line continuation: backslash immediately before \n or \r\n.
+    if (c == '\\' && i + 1 < n && chars[i + 1] == '\n') {
+      !line = line + 1;
+      !i = i + 2;
+      continue
+    };
+    if (
+      c == '\\' &&
+      i + 2 < n &&
+      chars[i + 1] == '\r' &&
+      chars[i + 2] == '\n'
+    ) {
+      !line = line + 1;
+      !i = i + 3;
+      continue
+    };
+
+    if (inBlockComment) {
+      if (c == '*' && i + 1 < n && chars[i + 1] == '/') {
+        !inBlockComment = false;
+        buf.push(' ');
+        !i = i + 2
+      } else {
+        if (c == '\n') !line = line + 1;
+        !i = i + 1
+      };
+      continue
+    };
+
+    if (inLineComment) {
+      if (c == '\n') {
+        !inLineComment = false;
+        if (!buf.isEmpty()) {
+          lines.push((logicalStartLine, String::fromChars(buf.toArray())));
+          buf.clear()
+        };
+        !line = line + 1;
+        !logicalStartLine = line
+      };
+      !i = i + 1;
+      continue
+    };
+
+    if (inString) {
+      buf.push(c);
+      if (c == '\\' && i + 1 < n) {
+        buf.push(chars[i + 1]);
+        if (chars[i + 1] == '\n') !line = line + 1;
+        !i = i + 2
+      } else {
+        if (c == '"') !inString = false;
+        if (c == '\n') {
+          lines.push((logicalStartLine, String::fromChars(buf.toArray())));
+          buf.clear();
+          !line = line + 1;
+          !logicalStartLine = line;
+          !inString = false
+        };
+        !i = i + 1
+      };
+      continue
+    };
+
+    if (inChar) {
+      buf.push(c);
+      if (c == '\\' && i + 1 < n) {
+        buf.push(chars[i + 1]);
+        if (chars[i + 1] == '\n') !line = line + 1;
+        !i = i + 2
+      } else {
+        if (c == '\'') !inChar = false;
+        if (c == '\n') {
+          lines.push((logicalStartLine, String::fromChars(buf.toArray())));
+          buf.clear();
+          !line = line + 1;
+          !logicalStartLine = line;
+          !inChar = false
+        };
+        !i = i + 1
+      };
+      continue
+    };
+
+    if (c == '/' && i + 1 < n && chars[i + 1] == '/') {
+      !inLineComment = true;
+      !i = i + 2;
+      continue
+    };
+    if (c == '/' && i + 1 < n && chars[i + 1] == '*') {
+      !inBlockComment = true;
+      !i = i + 2;
+      continue
+    };
+    if (c == '"') {
+      if (buf.isEmpty()) !logicalStartLine = line;
+      !inString = true;
+      buf.push(c);
+      !i = i + 1;
+      continue
+    };
+    if (c == '\'') {
+      if (buf.isEmpty()) !logicalStartLine = line;
+      !inChar = true;
+      buf.push(c);
+      !i = i + 1;
+      continue
+    };
+    if (c == '\n') {
+      if (!buf.isEmpty()) {
+        lines.push((logicalStartLine, String::fromChars(buf.toArray())));
+        buf.clear()
+      };
+      !line = line + 1;
+      !logicalStartLine = line;
+      !i = i + 1;
+      continue
+    };
+
+    if (buf.isEmpty() && !isHSpace(c)) !logicalStartLine = line;
+    buf.push(c);
+    !i = i + 1
+  };
+
+  if (!buf.isEmpty()) {
+    lines.push((logicalStartLine, String::fromChars(buf.toArray())))
+  };
+  lines.toArray()
+}
+
+private fun parseHeaderToken(raw: String): ?IncludeKind {
+  trimmed = raw.trim();
+  if (trimmed.isEmpty()) return None();
+  chars = trimmed.chars();
+  if (chars[0] == '"') {
+    endIdx = for (j in Range(1, chars.size())) {
+      if (chars[j] == '"') break j
+    } else {
+      -1
+    };
+    if (endIdx > 1) {
+      return Some(Quoted(String::fromChars(chars.slice(1, endIdx).toArray())))
+    };
+    return None()
+  };
+  if (chars[0] == '<') {
+    endIdx = for (j in Range(1, chars.size())) {
+      if (chars[j] == '>') break j
+    } else {
+      -1
+    };
+    if (endIdx > 1) {
+      return Some(Angled(String::fromChars(chars.slice(1, endIdx).toArray())))
+    };
+    return None()
+  };
+  Some(Macro(trimmed))
+}
+
+fun scanSource(text: String): ScanResult {
+  includes = mutable Vector<IncludeDirective>[];
+  objectMacros = mutable Map<String, String>[];
+
+  for ((lineNum, rawLine) in preprocessLogicalLines(text)) {
+    trimmed = rawLine.trim();
+    if (!trimmed.startsWith("#")) continue;
+    afterHash = trimmed.stripPrefix("#").trimLeft();
+    chars = afterHash.chars();
+    dirEnd = for (j in Range(0, chars.size())) {
+      if (!isIdentChar(chars[j])) break j
+    } else {
+      chars.size()
+    };
+    if (dirEnd == 0) continue;
+    directive = String::fromChars(chars.slice(0, dirEnd).toArray());
+    rest = String::fromChars(chars.slice(dirEnd).toArray()).trim();
+
+    if (directive == "include" || directive == "include_next") {
+      parseHeaderToken(rest).each(kind ->
+        includes.push(IncludeDirective(kind, lineNum))
+      )
+    } else if (directive == "define") {
+      rchars = rest.chars();
+      nameEnd = for (j in Range(0, rchars.size())) {
+        if (!isIdentChar(rchars[j])) break j
+      } else {
+        rchars.size()
+      };
+      if (nameEnd > 0 && isIdentStart(rchars[0])) {
+        // Only record object-like macros (skip function-like `#define F(x)`).
+        if (nameEnd < rchars.size() && rchars[nameEnd] != '(') {
+          macroName = String::fromChars(rchars.slice(0, nameEnd).toArray());
+          rhs = String::fromChars(rchars.slice(nameEnd).toArray()).trim();
+          if (!rhs.isEmpty()) {
+            objectMacros.set(macroName, rhs)
+          }
+        }
+      }
+    }
+  };
+
+  ScanResult(includes.toArray(), objectMacros.chill())
+}
+
+// Parses `FOO=bar` defines from descriptors into a name -> value map.
+fun parseDefinesMap(defines: Array<String>): Map<String, String> {
+  out = mutable Map<String, String>[];
+  for (def in defines) {
+    if (def.contains("=")) {
+      (k, v) = def.splitFirst("=");
+      out.set(k.trim(), v.trim())
+    }
+  };
+  out.chill()
+}
+
+private fun expandMacroInclude(
+  expr: String,
+  knownDefines: readonly Map<String, String>,
+  localMacros: readonly Map<String, String>,
+): ?IncludeKind {
+  cur = expr.trim();
+  for (_ in Range(0, 8)) {
+    nextOpt = knownDefines.maybeGet(cur) match {
+    | s @ Some _ -> s
+    | None() -> localMacros.maybeGet(cur)
+    };
+    nextOpt match {
+    | None() -> return None()
+    | Some(expanded) ->
+      parseHeaderToken(expanded) match {
+      | Some(Macro(nextExpr)) -> !cur = nextExpr
+      | Some(resolved) -> return Some(resolved)
+      | None() -> return None()
+      }
+    }
+  };
+  None()
+}
+
+// Resolves all transitive headers for `sourcePath` using pure I/O callbacks
+// and a memoized scan cache.
+fun resolveTransitive(
+  moduleName: String,
+  sourcePath: String,
+  includeDirs: Array<String>,
+  moduleIncludeDirs: Array<String>,
+  knownDefines: Map<String, String>,
+  generatedIncludeOwners: Map<String, String>,
+  fileExists: String -> Bool,
+  readFile: String -> String,
+  listHeadersInDir: String -> Array<String>,
+  scanCache: mutable UnorderedMap<String, ScanResult>,
+): ResolvedHeaders {
+  visited = mutable UnorderedSet<String>[];
+  headers = mutable Vector<String>[];
+  headerSet = mutable UnorderedSet<String>[];
+  genDeps = mutable Vector<String>[];
+  genDepSet = mutable UnorderedSet<String>[];
+  warnings = mutable Vector<MacroWarning>[];
+  overApproximated = false;
+
+  getScan = (path: String) ->
+    scanCache.getOrAdd(path, () -> scanSource(readFile(path)));
+
+  resolvePath: (String, IncludeKind) -> ?String = (
+    curFile: String,
+    kind: IncludeKind,
+  ) -> {
+    kind match {
+    | Quoted(rel) ->
+      localCand = Path.normalize(Path.join(Path.dirname(curFile), rel));
+      if (fileExists(localCand)) return Some(localCand);
+      for (dir in includeDirs) {
+        cand = Path.normalize(Path.join(dir, rel));
+        if (fileExists(cand)) return Some(cand)
+      };
+      None()
+    | Angled(rel) ->
+      for (dir in includeDirs) {
+        cand = Path.normalize(Path.join(dir, rel));
+        if (fileExists(cand)) return Some(cand)
+      };
+      None()
+    | Macro(_) -> None()
+    }
+  };
+
+  checkGeneratedDep = (kind: IncludeKind) -> {
+    relOpt = kind match {
+    | Quoted(rel) -> Some(rel)
+    | Angled(rel) -> Some(rel)
+    | Macro(_) -> None()
+    };
+    relOpt.each(rel -> {
+      for (genDir => owner in generatedIncludeOwners) {
+        if (owner == moduleName) continue;
+        // If `genDir` is in the module's includeDirs, an unresolved include may
+        // be generated there; record the module edge so generation runs first.
+        if (includeDirs.contains(genDir) || !rel.isEmpty()) {
+          if (includeDirs.contains(genDir) && genDepSet.maybeInsert(owner)) {
+            genDeps.push(owner)
+          }
+        }
+      }
+    })
+  };
+
+  worklist = mutable Vector<String>[Path.normalize(sourcePath)];
+  _ = visited.maybeInsert(Path.normalize(sourcePath));
+  accumMacros = mutable Map<String, String>[];
+
+  idx = 0;
+  while (idx < worklist.size()) {
+    curFile = worklist[idx];
+    !idx = idx + 1;
+    if (!fileExists(curFile)) continue;
+
+    scan = getScan(curFile);
+    for (k => v in scan.objectMacros) accumMacros.set(k, v);
+
+    for (inc in scan.includes) {
+      effectiveKind = inc.kind match {
+      | Macro(expr) ->
+        expandMacroInclude(expr, knownDefines, accumMacros) match {
+        | Some(resolvedKind) -> Some(resolvedKind)
+        | None() ->
+          warnings.push(MacroWarning(moduleName, curFile, inc.line, expr));
+          if (!overApproximated) {
+            !overApproximated = true;
+            for (incDir in moduleIncludeDirs) {
+              for (hdr in listHeadersInDir(incDir)) {
+                normHdr = Path.normalize(hdr);
+                if (headerSet.maybeInsert(normHdr)) headers.push(normHdr);
+                if (visited.maybeInsert(normHdr)) worklist.push(normHdr)
+              }
+            }
+          };
+          None()
+        }
+      | other -> Some(other)
+      };
+
+      effectiveKind.each(kind -> {
+        resolvePath(curFile, kind) match {
+        | Some(found) ->
+          if (headerSet.maybeInsert(found)) headers.push(found);
+          if (visited.maybeInsert(found)) worklist.push(found)
+        | None() -> checkGeneratedDep(kind)
+        }
+      })
+    }
+  };
+
+  headers.sort();
+  genDeps.sort();
+  ResolvedHeaders(
+    headers.toArray(),
+    genDeps.toArray(),
+    warnings.toArray(),
+    overApproximated,
+  )
+}
+
+// Hybrid union: static scan results ∪ compiler `-MMD -MF` depfile paths,
+// excluding `sourcePath` itself, sorted and deduplicated.
+fun mergeWithDepfile(
+  resolved: ResolvedHeaders,
+  depfilePaths: Array<String>,
+  sourcePath: String,
+): Array<String> {
+  normSrc = Path.normalize(sourcePath);
+  seen = mutable UnorderedSet<String>[];
+  out = mutable Vector<String>[];
+  for (h in resolved.headers) {
+    norm = Path.normalize(h);
+    if (norm != normSrc && seen.maybeInsert(norm)) out.push(norm)
+  };
+  for (d in depfilePaths) {
+    norm = Path.normalize(d);
+    if (norm != normSrc && seen.maybeInsert(norm)) out.push(norm)
+  };
+  out.sort();
+  out.toArray()
+}
+
+// Default filesystem header lister for local over-approximation on `#include MACRO`.
+fun listHeadersOnDisk(dir: String): Array<String> {
+  if (!FileSystem.exists(dir)) return Array[];
+  FileSystem.readFilesRecursive(dir, f ->
+    f.endsWith(".h") ||
+      f.endsWith(".hpp") ||
+      f.endsWith(".hh") ||
+      f.endsWith(".hxx")
+  ).toArray()
+}
+
+module end;
