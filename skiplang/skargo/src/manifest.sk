@@ -129,6 +129,7 @@ class TomlManifest{
   build_dependencies: Map<String, TomlDependency>,
   bin: Array<TomlBinary>,
   lib: TomlLibrary,
+  build: DeclBuildSpec = DeclBuildSpec::empty(),
 } {
   static fun read(path: String): TomlManifest {
     basePath = Path.dirname(path);
@@ -171,6 +172,8 @@ class TomlManifest{
     | None() -> Array[]
     };
 
+    build = DeclBuildSpec::fromTOML(toml, path);
+
     TomlManifest{
       name,
       version,
@@ -181,6 +184,7 @@ class TomlManifest{
       build_dependencies,
       lib,
       bin,
+      build,
     }
   }
 }
@@ -189,6 +193,7 @@ class Manifest(
   package_id: PackageId,
   dependencies: Array<Dependency>,
   targets: Array<Target>,
+  build: DeclBuildSpec = DeclBuildSpec::empty(),
 ) {
   static fun read(path: String): Manifest {
     static::fromTomlManifest(TomlManifest::read(path), path)
@@ -219,7 +224,7 @@ class Manifest(
     );
     targets = manifest_targets(manifest, package_root);
 
-    Manifest(package_id, dependencies, targets)
+    Manifest(package_id, dependencies, targets, manifest.build)
   }
 
   fun lib_target(): ?Target {
