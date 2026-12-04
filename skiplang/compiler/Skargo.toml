@@ -23,3 +23,6 @@ main = "main"
 [[bin]]
 name = "skfmt"
 main = "SkipPrinter.main"
+
+[build.env]
+git-commit-hash = true

@@ -1,6 +1,6 @@
 [package]
 name = "skdate"
-version = "0.2.4"
+version = "0.2.5"
 
 [dependencies]
 std = { path = "../prelude" }
@@ -8,5 +8,9 @@ std = { path = "../prelude" }
 [dev-dependencies]
 sktest = { path = "../sktest" }
 
-[build-dependencies]
-cc = { path = "../cc" }
+[build]
+[[build.c]]
+name = "date"
+target = "native"
+sources = ["extern/src/date.c"]
+flags = ["recommended-c"]
