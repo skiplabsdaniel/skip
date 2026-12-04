@@ -11,6 +11,7 @@ test-harness = "SkcTests.main"
 std = { path = "../prelude" }
 cli = { path = "../cli" }
 arparser = { path = "../arparser" }
+toml = { path = "../toml" }
 
 [dev-dependencies]
 sktest = { path = "../sktest" }

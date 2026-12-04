@@ -1,0 +1,334 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SkcBuildTests;
+
+private fun expectThrows(msgSubstr: String, f: () -> void): void {
+  caught: ?String = None();
+  try {
+    f()
+  } catch {
+  | err @ BuildDescriptor.Error _ -> !caught = Some(err.getMessage())
+  | err @ BuildProfiles.Error _ -> !caught = Some(err.getMessage())
+  | err @ BuildGraph.Error _ -> !caught = Some(err.getMessage())
+  | exn -> throw exn
+  };
+  caught match {
+  | None() -> T.fail(`Expected error containing '${msgSubstr}', got none`)
+  | Some(msg) ->
+    T.expectTrue(
+      msg.contains(msgSubstr),
+      `Expected '${msgSubstr}' in error: ${msg}`,
+    )
+  }
+}
+
+fun testDescriptorParsingAndValidation(): void {
+  sdlToml = `
+[module]
+name = "skuisdl"
+deps = ["skuibase", "skuiopengl"]
+sources = ["src/**/*.sk"]
+
+[module.target.native]
+extra-sources = ["extra/Host.sk", "extra/SDLEvents.sk"]
+preambles = ["preamble/preamble64.ll"]
+link-groups = ["lld"]
+
+[module.target.wasm32]
+extra-sources = ["extra/Wasm32.sk"]
+wasm-version-symbol = "SKIP_get_version"
+
+[[c]]
+name = "skuisdl"
+target = "native"
+sources = ["native/src/**/*.c", "native/src/**/*.cpp"]
+exclude = ["native/src/unused.c"]
+include = ["native/src/includes"]
+export-include = ["native/src/includes"]
+defines = ["SDL_ENABLE_OLD_NAMES=0"]
+flags = ["recommended-c", "skip64", "pic"]
+sdks = ["sdl3"]
+
+[[resource]]
+target = "native"
+files = ["resources/textures/steel.rgba", "resources/textures/wood.rgba"]
+
+[env]
+git-commit-hash = true
+vars = { CUSTOM_FLAG = "1" }
+`;
+  desc = BuildDescriptor.parse(sdlToml, "/repo/sdl/build.toml");
+  T.expectEq(desc.name, "skuisdl");
+  T.expectEq(desc.baseDir, "/repo/sdl");
+  T.expectEq(desc.deps, Array["skuibase", "skuiopengl"]);
+  T.expectEq(desc.sources, Array["src/**/*.sk"]);
+  T.expectEq(desc.env.gitCommitHash, true);
+  T.expectEq(desc.env.vars.get("CUSTOM_FLAG"), "1");
+
+  nativeTargets = desc.activeTargets("x86_64-unknown-linux-gnu");
+  T.expectEq(nativeTargets.size(), 1);
+  T.expectEq(
+    nativeTargets[0].extraSources,
+    Array["extra/Host.sk", "extra/SDLEvents.sk"],
+  );
+  T.expectEq(nativeTargets[0].linkGroups, Array["lld"]);
+
+  wasmTargets = desc.activeTargets("wasm32-unknown-unknown");
+  T.expectEq(wasmTargets.size(), 1);
+  T.expectEq(wasmTargets[0].wasmVersionSymbol, Some("SKIP_get_version"));
+
+  T.expectEq(desc.activeCUnits("x86_64-unknown-linux-gnu").size(), 1);
+  T.expectEq(desc.activeCUnits("wasm32-unknown-unknown").size(), 0);
+  T.expectEq(desc.activeResources("x86_64-unknown-linux-gnu").size(), 1);
+  T.expectEq(desc.activeResources("wasm32-unknown-unknown").size(), 0);
+
+  // Raw compiler flags in [[c]].flags must be rejected.
+  rawFlagToml = `
+[module]
+name = "bad"
+
+[[c]]
+name = "bad"
+flags = ["-O3"]
+`;
+  expectThrows("raw compiler flag '-O3'", () -> {
+    _ = BuildDescriptor.parse(rawFlagToml, "/repo/bad/build.toml")
+  });
+
+  // Raw linker flags in link-groups must be rejected.
+  rawLinkToml = `
+[module]
+name = "badlink"
+
+[module.target.native]
+link-groups = ["-fuse-ld=lld"]
+`;
+  expectThrows("raw flag '-fuse-ld=lld'", () -> {
+    _ = BuildDescriptor.parse(rawLinkToml, "/repo/badlink/build.toml")
+  });
+
+  // Unknown fields must be rejected.
+  unknownKeyToml = `
+[module]
+name = "badkey"
+bogus = true
+`;
+  expectThrows("unknown field 'bogus'", () -> {
+    _ = BuildDescriptor.parse(unknownKeyToml, "/repo/badkey/build.toml")
+  })
+}
+
+fun testProfilesAndSdkExpansion(): void {
+  profileToml = `
+[flaggroup.skui-extra]
+flags = ["-fno-exceptions"]
+defines = ["SKUI_BUILD=1"]
+
+[linkgroup.gl]
+flags = ["-lm"]
+
+[sdk.sdl3]
+env = "SKUI_SDL3_DIR"
+default = "/opt/sdl3"
+include = "include"
+lib = "lib"
+libs = ["SDL3"]
+rpath = true
+`;
+  profiles = BuildProfiles.Profiles::builtins().merge(
+    BuildProfiles.parse(profileToml, "/repo/profiles.toml"),
+  );
+  unit = BuildDescriptor.CUnitDescriptor(
+    "skuisdl",
+    BuildDescriptor.TargetNative(),
+    false,
+    Array["native/src/win.c"],
+    Array[],
+    Array["native/src/includes"],
+    Array[],
+    Array[],
+    Array["UNIT_DEF=2"],
+    Array["pic", "skip64", "skui-extra"],
+    Array["sdl3"],
+  );
+  envLookup = (varName: String) ->
+    if (varName == "SKUI_SDL3_DIR") Some("/custom/sdl3") else None();
+  expanded = profiles.expandCUnit(
+    unit,
+    "aarch64-unknown-linux-gnu",
+    Array["/repo/sdl/native/src/includes", "/repo/base/native/src/includes"],
+  ){release => true, optLevel => 2, debugInfo => true, envLookup};
+  T.expectEq(expanded.compiler, "clang");
+  T.expectTrue(expanded.flags.contains("-O2"));
+  T.expectTrue(expanded.flags.contains("-g"));
+  T.expectTrue(expanded.flags.contains("-fPIC"));
+  T.expectTrue(expanded.flags.contains("-fno-exceptions"));
+  T.expectTrue(expanded.defines.contains("SKIP_RELEASE"));
+  T.expectTrue(expanded.defines.contains("SKIP64"));
+  T.expectTrue(expanded.defines.contains("SKUI_BUILD=1"));
+  T.expectTrue(expanded.defines.contains("UNIT_DEF=2"));
+  T.expectEq(
+    expanded.includeDirs,
+    Array[
+      "/repo/sdl/native/src/includes",
+      "/repo/base/native/src/includes",
+      "/custom/sdl3/include",
+    ],
+  );
+  T.expectEq(
+    expanded.linkArgs,
+    Array["-L/custom/sdl3/lib", "-Wl,-rpath,/custom/sdl3/lib", "-lSDL3"],
+  );
+  T.expectEq(
+    profiles.expandLinkGroups(Array["lld", "gl"]),
+    Array["-fuse-ld=lld", "-lm"],
+  );
+
+  // Unknown flag group must error clearly.
+  badUnit = unit with {flags => Array["nonexistent"]};
+  expectThrows("unknown flag group 'nonexistent'", () -> {
+    _ = profiles.expandCUnit(badUnit, "aarch64-unknown-linux-gnu", Array[])
+  })
+}
+
+fun testGraphTopoOrderCyclesAndExportIncludes(): void {
+  baseDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "skuibase"
+
+[[c]]
+name = "skuibase"
+target = "native"
+export-include = ["native/src/includes"]
+generated-include = ["generated"]
+`,
+    "/repo/base/build.toml",
+  );
+  glDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "skuiopengl"
+deps = ["skuibase"]
+
+[[c]]
+name = "skuiopengl"
+target = "native"
+export-include = ["native/src/includes"]
+`,
+    "/repo/opengl/build.toml",
+  );
+  sdlDesc = BuildDescriptor.parse(
+    `
+[module]
+name = "skuisdl"
+deps = ["skuiopengl"]
+
+[[c]]
+name = "skuisdl"
+target = "native"
+include = ["native/src/includes"]
+`,
+    "/repo/sdl/build.toml",
+  );
+  unrelated = BuildDescriptor.parse(
+    `
+[module]
+name = "unused"
+`,
+    "/repo/unused/build.toml",
+  );
+
+  graph = BuildGraph.ModuleGraph::build(
+    Array[sdlDesc, glDesc, baseDesc, unrelated],
+    "aarch64-unknown-linux-gnu",
+  ){root => Some("skuisdl")};
+  T.expectEq(
+    graph.ordered.map(m -> m.descriptor.name),
+    Array["skuibase", "skuiopengl", "skuisdl"],
+  );
+  // skuisdl transitively inherits export-include from both skuibase and skuiopengl.
+  T.expectEq(
+    graph.byName["skuisdl"].inheritedIncludeDirs,
+    Array["/repo/base/native/src/includes", "/repo/opengl/native/src/includes"],
+  );
+  T.expectEq(
+    graph.byName["skuisdl"].generatedIncludeOwners.get("/repo/base/generated"),
+    "skuibase",
+  );
+
+  // Cycle detection.
+  cycA = BuildDescriptor.parse(
+    `
+[module]
+name = "a"
+deps = ["b"]
+`,
+    "/repo/a/build.toml",
+  );
+  cycB = BuildDescriptor.parse(
+    `
+[module]
+name = "b"
+deps = ["a"]
+`,
+    "/repo/b/build.toml",
+  );
+  expectThrows("Circular module dependency", () -> {
+    _ = BuildGraph.ModuleGraph::build(
+      Array[cycA, cycB],
+      "aarch64-unknown-linux-gnu",
+    )
+  });
+
+  // Glob expansion and exclusions.
+  T.expectTrue(BuildGraph.matchGlob("src/**/*.sk", "src/a.sk"));
+  T.expectTrue(BuildGraph.matchGlob("src/**/*.sk", "src/sub/deep/b.sk"));
+  T.expectFalse(BuildGraph.matchGlob("src/*.sk", "src/sub/b.sk"));
+  T.expectTrue(BuildGraph.matchGlob("runtime/foo_?.c", "runtime/foo_1.c"));
+  T.expectEq(BuildGraph.globStaticPrefix("src/sub/**/*.sk"), "src/sub");
+
+  expanded = BuildGraph.expandPatternsFromList(
+    Array["runtime/**/*.c", "extra/init.c"],
+    Array["runtime/posix.c", "runtime/tests/**"],
+    Array[
+      "runtime/a.c",
+      "runtime/posix.c",
+      "runtime/ryu/d2s.c",
+      "runtime/tests/t.c",
+    ],
+  );
+  T.expectEq(
+    expanded,
+    Array["extra/init.c", "runtime/a.c", "runtime/ryu/d2s.c"],
+  )
+}
+
+fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
+  tests.set(
+    "build",
+    mutable Vector[
+      T.Test{
+        name => "descriptor_parsing_and_validation",
+        func => () ~> testDescriptorParsingAndValidation(),
+      },
+      T.Test{
+        name => "profiles_and_sdk_expansion",
+        func => () ~> testProfilesAndSdkExpansion(),
+      },
+      T.Test{
+        name => "graph_topo_order_cycles_and_export_includes",
+        func => () ~> testGraphTopoOrderCyclesAndExportIncludes(),
+      },
+    ],
+  )
+}
+
+module end;

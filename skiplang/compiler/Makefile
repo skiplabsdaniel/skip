@@ -194,7 +194,7 @@ stage3/bin/skargo: stage2
 # compiler; skargo and skfmt are built using the skargo found in PATH and the
 # stageD compiler
 
-STAGED_SRC := $(shell find ../prelude/src ../arparser/src ../cli/src src -name '*.sk')
+STAGED_SRC := $(shell find ../prelude/src ../arparser/src ../cli/src ../toml/src src -name '*.sk')
 
 stageD/bin/skc: $(STAGED_SRC) $(PRELUDE_BUILD_SRCS)
 	mkdir -p $(@D)
