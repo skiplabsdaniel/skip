@@ -466,12 +466,12 @@ fun testResourceLlvmIrAndManifestJson(): void {
 
   verIr1 = BuildResources.emitVersionSymbolLlvmIr(
     "SKIP_get_version",
-    "blake3:abc123",
+    "xxh3:abc123",
     "wasm32-unknown-unknown",
   );
   verIr2 = BuildResources.emitVersionSymbolLlvmIr(
     "SKIP_get_version",
-    "blake3:abc123",
+    "xxh3:abc123",
     "wasm32-unknown-unknown",
   );
   T.expectEq(verIr1, verIr2);
@@ -483,14 +483,14 @@ fun testResourceLlvmIrAndManifestJson(): void {
       "clang",
       "clang 20",
       "aarch64-unknown-linux-gnu",
-      "blake3:tc",
+      "xxh3:tc",
     ),
     Array[
       BuildManifest.ModuleManifest(
         "foo",
-        "blake3:m1",
+        "xxh3:m1",
         Array["bar"],
-        Array[BuildManifest.ArtifactEntry("/out/foo.o", "blake3:a1")],
+        Array[BuildManifest.ArtifactEntry("/out/foo.o", "xxh3:a1")],
         Array["/repo/foo/inc/a.h"],
         Array["res/icon.bin"],
       ),
@@ -614,7 +614,8 @@ files = ["res/data.bin"]
   T.expectEq(plan2.skippedResources, 1);
 
   // 3rd run (edit exported header body in `dep`): SKStore invalidates ONLY
-  // calc.c (other.c and the resource stay untouched!).
+  // calc.c (other.c and the resource stay untouched!), AND keeps stable `.o`
+  // path (no orphan `.o` files!).
   FileSystem.writeTextFile(
     Path.join(depDir, "inc/helper.h"),
     "#define HELPER_VAL 99\n",
@@ -624,6 +625,7 @@ files = ["res/data.bin"]
   T.expectEq(plan3.skippedCUnits, 1);
   T.expectEq(plan3.recompiledResources, 0);
   T.expectEq(plan3.skippedResources, 1);
+  T.expectEq(plan3.objectFiles, plan1.objectFiles);
 
   // 4th run (add brand-new transitive header `nested.h` via helper.h):
   // SKStore discovers and tracks nested.h automatically.
@@ -658,14 +660,199 @@ files = ["res/data.bin"]
   T.expectEq(plan5.recompiledResources, 0);
   T.expectEq(plan5.skippedResources, 1);
 
-  // 6th run (delete one compiled .o on disk): refresh invalidates ONLY that .o!
-  removedObj = plan5.objectFiles[0];
-  _ = System.subprocess(Array["rm", "-f", removedObj]);
+  // 6th run (add a brand-new .c file matching `src/**/*.c`):
+  // detected immediately without touching build.toml, only the new file compiles!
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/added.c"),
+    "int added_value(void) { return 123; }\n",
+  );
   plan6 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
-  T.expectEq(plan6.recompiledCUnits + plan6.recompiledResources, 1);
+  T.expectEq(plan6.recompiledCUnits, 1);
+  T.expectEq(plan6.skippedCUnits, 2);
+  T.expectEq(plan6.recompiledResources, 0);
+  T.expectEq(plan6.skippedResources, 1);
+
+  // 7th run (delete one compiled .o on disk): refresh invalidates ONLY that .o!
+  removedObj = plan6.objectFiles[0];
+  _ = System.subprocess(Array["rm", "-f", removedObj]);
+  plan7 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan7.recompiledCUnits + plan7.recompiledResources, 1);
   T.expectTrue(FileSystem.exists(removedObj));
 
   // Clean up scratch directory.
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
+fun testPlanTomlRoundTrip(): void {
+  plan = BuildPlan.Plan(
+    Array[
+      BuildPlan.ModuleEntry(
+        "app",
+        "/repo/app",
+        Array["dep"],
+        Array["/repo/app/src/Main.sk"],
+        Array["/repo/app/preamble.ll"],
+        Array["-fuse-ld=lld"],
+        Some("SKIP_get_version"),
+        Map["GIT_COMMIT_HASH" => "abc1234"],
+      ),
+    ],
+    Array[
+      BuildPlan.ExternStep(
+        "rust-bridge",
+        "app",
+        "/repo/app/rust",
+        Array["cargo", "build", "--release"],
+        Array["/repo/app/rust/Cargo.toml", "/repo/app/rust/Cargo.lock"],
+        Array["/repo/app/rust/target/release/libbridge.so"],
+        Some("/repo/app/rust/target/release/libbridge.d"),
+        Array["RUSTFLAGS"],
+        false,
+        Array["/repo/app/rust/target/release/libbridge.so"],
+        Array["-Wl,-rpath,/repo/app/rust/target/release"],
+        Array["/repo/app/rust/include/bridge.h"],
+        Array["/repo/app/rust/bindings.sk"],
+      ),
+    ],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "app",
+        "app_c",
+        "/repo/app",
+        "/repo/app/src/c.c",
+        "clang",
+        Array["-O0", "-fPIC"],
+        Array["SKIP64"],
+        Array["/repo/app/rust/include"],
+        Array["/repo/app/inc"],
+        Map[],
+        Array[],
+        Array["rust-bridge"],
+      ),
+    ],
+    Array[
+      BuildPlan.ResourceEntry(
+        "app",
+        "res/a.bin",
+        "/repo/app/res/a.bin",
+        "res_a_bin",
+      ),
+    ],
+  );
+  tomlText = BuildPlan.toToml(plan);
+  parsed = BuildPlan.parse(tomlText, "/repo/plan.toml");
+  T.expectEq(parsed, plan)
+}
+
+fun testExternStepWithDepfileAndOutputCutoff(): void {
+  tmpRoot = `/tmp/opencode/skc_extern_test_${Time.time_ns()}`;
+  extDir = Path.join(tmpRoot, "ext");
+  cDir = Path.join(tmpRoot, "c");
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(Path.join(extDir, "src"));
+  BuildManifest.ensureDir(Path.join(extDir, "out"));
+  BuildManifest.ensureDir(cDir);
+
+  // External tool (simulating cargo + cbindgen):
+  // - reads manifest.txt (declared in `inputs`) and src/value.txt (ONLY listed
+  //   in the generated `.d` depfile, NOT in `inputs`!).
+  // - writes out/gen.h (generated header) and out/gen.d (GNU Make depfile).
+  FileSystem.writeTextFile(Path.join(extDir, "manifest.txt"), "v1\n");
+  FileSystem.writeTextFile(Path.join(extDir, "src/value.txt"), "42\n");
+  scriptPath = Path.join(extDir, "gen.sh");
+  FileSystem.writeTextFile(
+    scriptPath,
+    "#!/usr/bin/env bash\n" +
+      "set -euo pipefail\n" +
+      "val=$(head -n 1 src/value.txt)\n" +
+      "printf '#define EXT_VAL %s\\n' \"$val\" > out/gen.h\n" +
+      "printf 'out/gen.h: src/value.txt\\n' > out/gen.d\n",
+  );
+  _ = System.subprocess(Array["chmod", "+x", scriptPath]).fromSuccess();
+
+  cSrc = Path.join(cDir, "use_ext.c");
+  FileSystem.writeTextFile(
+    cSrc,
+    "#include \"gen.h\"\nint use_ext(void) { return EXT_VAL; }\n",
+  );
+
+  genH = Path.join(extDir, "out/gen.h");
+  genD = Path.join(extDir, "out/gen.d");
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[
+      BuildPlan.ExternStep(
+        "gen-hdr",
+        "app",
+        extDir,
+        Array["bash", scriptPath],
+        Array[Path.join(extDir, "manifest.txt")],
+        Array[genH],
+        Some(genD),
+        Array[],
+        false,
+        Array[],
+        Array[],
+        Array[genH],
+        Array[],
+      ),
+    ],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "app",
+        "use_ext",
+        cDir,
+        cSrc,
+        "clang",
+        Array["-O0", "-fPIC"],
+        Array[],
+        Array[Path.join(extDir, "out")],
+        Array[],
+        Map[],
+        Array[],
+        Array["gen-hdr"],
+      ),
+    ],
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  opts = BuildRunner.BuildOptions(target, objDir);
+  ctx = SKStore.Context::mcreate{};
+
+  // 1st run (cold): runs extern step, parses out/gen.d, compiles use_ext.c.
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r1.ranExternSteps, 1);
+  T.expectEq(r1.skippedExternSteps, 0);
+  T.expectEq(r1.recompiledCUnits, 1);
+
+  // 2nd run (no-op): skips BOTH extern step (< 1ms!) AND C unit!
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.ranExternSteps, 0);
+  T.expectEq(r2.skippedExternSteps, 1);
+  T.expectEq(r2.recompiledCUnits, 0);
+  T.expectEq(r2.skippedCUnits, 1);
+
+  // 3rd run (edit src/value.txt — tracked ONLY via gen.d — without changing
+  // the 1st line so out/gen.h content stays identical):
+  // extern step reruns, but SKStore cuts off C recompilation!
+  FileSystem.writeTextFile(
+    Path.join(extDir, "src/value.txt"),
+    "42\n# comment only\n",
+  );
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.ranExternSteps, 1);
+  T.expectEq(r3.recompiledCUnits, 0);
+  T.expectEq(r3.skippedCUnits, 1);
+
+  // 4th run (edit 1st line of src/value.txt -> out/gen.h changes -> C unit
+  // recompiles!).
+  FileSystem.writeTextFile(Path.join(extDir, "src/value.txt"), "77\n");
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.ranExternSteps, 1);
+  T.expectEq(r4.recompiledCUnits, 1);
+
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
@@ -701,6 +888,14 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "runner_incremental_c_and_resource_build",
         func => () ~> testRunnerIncrementalCAndResourceBuild(),
+      },
+      T.Test{
+        name => "plan_toml_round_trip",
+        func => () ~> testPlanTomlRoundTrip(),
+      },
+      T.Test{
+        name => "extern_step_with_depfile_and_output_cutoff",
+        func => () ~> testExternStepWithDepfileAndOutputCutoff(),
       },
     ],
   )

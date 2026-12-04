@@ -194,6 +194,7 @@ fun graph(
 class StaticLibsFile(
   stamps: Array<(String, Int)>,
   linkArgs: Array<String> = Array[],
+  objectHashes: Array<(String, String)> = Array[],
 ) extends SKStore.File
 
 // Creates the input directories the front end expects.
@@ -239,6 +240,7 @@ fun writeSourceInputs(
 fun writeBackendInputs(
   context: mutable SKStore.Context,
   config: Config.Config,
+  objectHashes: Array<(String, String)> = Array[],
 ): void {
   SKStore.EHandle(
     SKStore.IID::keyType,
@@ -259,7 +261,7 @@ fun writeBackendInputs(
   ).writeArray(
     context,
     SKStore.IID(0),
-    Array[StaticLibsFile(stamps, config.link_args)],
+    Array[StaticLibsFile(stamps, config.link_args, objectHashes)],
   )
 }
 
@@ -481,11 +483,12 @@ fun compile(
   frontend = ensureFrontend(context, config.allowModulePrivateAccess);
   trace("frontend-graph");
   startTick = context.getTick();
-  // Run declarative --module build graph (C/C++, header scan, resources) inside
-  // the same SKStore Context (one state.db, zero per-module .sklib).
-  planOpt: ?BuildRunner.BuildPlan = if (!config.buildModules.isEmpty()) {
+  // Run declarative --plan or --module build graph (extern steps, C/C++,
+  // header scan, resources) inside the same SKStore Context (one state.db,
+  // zero per-module .sklib).
+  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
+  planOpt: ?BuildRunner.BuildResult = if (hasDeclBuild) {
     try {
-      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
       objDir = `${config.output}.declbuild`;
       opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
         release => config.release,
@@ -495,12 +498,22 @@ fun compile(
         verbose => config.verbose,
         skcVersion => #env ("SKARGO_PKG_VERSION"),
       };
-      plan = runCompilerPhase("next/declbuild", () ->
-        BuildRunner.runFromPaths(context, config.buildModules, profiles, opts)
+      res = runCompilerPhase("next/declbuild", () ->
+        config.buildPlan match {
+        | Some(planPath) ->
+          BuildRunner.runPlan(context, BuildPlan.parseFile(planPath), opts)
+        | None() ->
+          profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
+          BuildRunner.runFromPaths(context, config.buildModules, profiles, opts)
+        }
       );
       trace("declbuild");
-      Some(plan)
+      Some(res)
     } catch {
+    | err @ BuildPlan.Error _ ->
+      throw SkipError.CompileFailureException{
+        message => `${err.getMessage()}\n`,
+      }
     | err @ BuildDescriptor.Error _ ->
       throw SkipError.CompileFailureException{
         message => `${err.getMessage()}\n`,
@@ -532,6 +545,7 @@ fun compile(
     }
   };
   declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
+  declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
   // As getOrInitializeBackend: package environment directories may be new.
   FileCache.scaffoldPackageEnvDirs(context);
   runCompilerPhase("next/read_files", () ->
@@ -561,7 +575,7 @@ fun compile(
     } else {
       outputs = ensureBackend(context, frontend);
       trace("graph");
-      writeBackendInputs(context, effectiveConfig);
+      writeBackendInputs(context, effectiveConfig, declObjectHashes);
       ReactiveLink.writeInputs(context, outputs.link, effectiveConfig);
       trace("inputs");
       runCompilerPhase("next/update", () -> updateWithCollect(context));

@@ -243,8 +243,15 @@ fun writeFiles(
   }
 }
 
-// Writes declarative --module Skip sources and per-module env vars directly
-// into SKStore without any intermediate `.sklib` files.
+const kDeclarativeModulesKey: String = "FILECACHE_DECLARATIVE_MODULES";
+
+private class DeclarativeModuleListFile(
+  names: Array<String>,
+) extends SKStore.File
+
+// Writes declarative Skip sources and per-module env vars directly into
+// SKStore without any intermediate `.sklib` files, cleaning up any modules
+// removed since the previous `--data` invocation.
 fun writeDeclarativeModules(
   context: mutable SKStore.Context,
   modules: Array<BuildRunner.ModuleSkipInputs>,
@@ -252,7 +259,9 @@ fun writeDeclarativeModules(
 ): void {
   now = Time.time();
   baseEnv = Map::createFromIterator(Environ.vars());
+  activeNames = mutable UnorderedSet<String>[];
   for (mod in modules) {
+    _ = activeNames.maybeInsert(mod.moduleName);
     pkg = InputPackageFiles(
       "",
       mod.skipFiles.map(fn ->
@@ -273,7 +282,26 @@ fun writeDeclarativeModules(
       Some(mod.moduleName),
       mergedEnv.items().collect(Array),
     )
-  }
+  };
+  // Retire any previously active declarative module that disappeared.
+  context.getPersistent(kDeclarativeModulesKey).each(prevFile -> {
+    for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
+      if (!activeNames.contains(oldName)) {
+        updatePackageFiles(
+          context,
+          Some(oldName),
+          InputPackageFiles("", Array[]),
+          _ ~> "",
+          make_input_source_path,
+        );
+        updatePackageEnv(context, Some(oldName), Array[])
+      }
+    }
+  });
+  context.setPersistent(
+    kDeclarativeModulesKey,
+    DeclarativeModuleListFile(modules.map(m -> m.moduleName)),
+  )
 }
 
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.

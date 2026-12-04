@@ -5,29 +5,17 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Reactive SKStore incremental build graph embedded inside skc's single
+// 100% reactive SKStore incremental build engine inside `skc`'s single
 // `state.db` (`SKStore.Context`).
 //
-// Every incremental step is modeled as SKStore directories (EHandle.map,
-// LHandle, parallelMap) under `/declbuild/`:
-//   Inputs:
-//     /declbuild/config/           IID(0)   -> BuildConfigFile
-//     /declbuild/rawDescriptors/   SID(p)   -> RawDescriptorFile
-//     /declbuild/fileStats/        SID(p)   -> FileStatFile (kRacyMtime guard)
-//     /declbuild/files/            SID(p)   -> FileBlobFile (BLAKE3 + textOpt)
-//     /declbuild/cDepfiles/        SID(k)   -> DepfilePathsFile (-MMD -MF)
-//     /declbuild/refresh/          SID(k)   -> IntFile (missing on-disk .o)
-//   Derived reactive graph (registered once per state.db):
-//     /declbuild/descriptors/      EHandle  parsed build.toml per path
-//     /declbuild/graph/            EHandle  topological ModuleGraph + includes
-//     /declbuild/directIncludes/   LHandle  memoized lexical scan per C/H file
-//     /declbuild/c/specs/          EHandle  per-C-unit resolved flags & paths
-//     /declbuild/c/headers/        EHandle  transitive headers (scan ∪ depfile)
-//     /declbuild/c/jobs/           EHandle  content-hashed compile jobs
-//     /declbuild/c/objects/        parallelMap (<= 8 workers) clang -MMD -MF
-//     /declbuild/res/specs/        EHandle  per-resource / version-symbol specs
-//     /declbuild/res/jobs/         EHandle  content-hashed resource jobs
-//     /declbuild/res/objects/      parallelMap (<= 8 workers) LLVM IR -> .o
+// Consumes a flat `BuildPlan.Plan` (produced from `--plan plan.toml` or from
+// `--module build.toml`) and manages ALL incrementality inside `/declbuild/`:
+//   Phase A: `[[extern]]` (inputs ∪ GNU Make `.d` depfile, env-inputs,
+//            always-run, parallelMap ≤ 8, output content-hash cutoff)
+//   Phase B: `[[c]]` (lazy memoized `directIncludes` LHandle, transitive
+//            headers `scan ∪ -MMD`, stable `.o` paths, parallelMap ≤ 8)
+//   Phase C: `[[resource]]` + content-hashed `wasm-version-symbol`
+//            (direct LLVM IR -> stable `.o`, parallelMap ≤ 8)
 
 module BuildRunner;
 
@@ -45,7 +33,7 @@ private fun dirName(sub: String): SKStore.DirName {
   SKStore.DirName::create(`/declbuild/${sub}/`)
 }
 
-private const kGraphRegisteredKey: String = "DECLBUILD_GRAPH_REGISTERED";
+private const kGraphRegisteredKey: String = "DECLBUILD_PLAN_GRAPH_REGISTERED";
 
 // ---------------------------------------------------------------------------
 // SKStore File types
@@ -54,23 +42,11 @@ private const kGraphRegisteredKey: String = "DECLBUILD_GRAPH_REGISTERED";
 class BuildConfigFile(
   targetTriple: String,
   objDir: String,
-  rootModule: ?String,
-  release: Bool,
-  optLevel: Int,
-  debugInfo: Bool,
   pic: Bool,
   verbose: Bool,
   skcVersion: String,
   ccVersion: String,
   toolchainHash: String,
-  profiles: BuildProfiles.Profiles,
-  sdkEnv: Map<String, String>,
-) extends SKStore.File
-
-class RawDescriptorFile(path: String, content: String) extends SKStore.File
-
-class DescriptorFile(
-  value: BuildDescriptor.ModuleDescriptor,
 ) extends SKStore.File
 
 class FileStatFile(
@@ -79,39 +55,43 @@ class FileStatFile(
   contentHash: String,
 ) extends SKStore.File
 
-// Stored in /declbuild/files/ keyed by normalized absolute path.
-// `text` is Some(...) for C/C++ sources & headers (scanned lexically), and
-// None() for binary resources (only contentHash is needed in SKStore).
 class FileBlobFile(contentHash: String, text: ?String) extends SKStore.File
 
 class DepfilePathsFile(paths: Array<String>) extends SKStore.File
 
 class ScanResultFile(value: BuildHeaderScan.ScanResult) extends SKStore.File
 
-class ModuleGraphFile(
-  ordered: Array<BuildGraph.ResolvedModule>,
-  byName: Map<String, BuildGraph.ResolvedModule>,
+class ExternSpecFile(
+  step: BuildPlan.ExternStep,
+  envValues: Array<(String, String)>,
 ) extends SKStore.File
 
-class CUnitSpecFile(
-  moduleName: String,
-  unitName: String,
-  baseDir: String,
-  srcPath: String,
-  compiler: String,
-  flags: Array<String>,
-  pkgCflags: Array<String>,
-  defines: Array<String>,
-  includeDirs: Array<String>,
-  ownIncludeDirs: Array<String>,
-  linkArgs: Array<String>,
-  generatedIncludeOwners: Map<String, String>,
+class ExternJobFile(
+  step: BuildPlan.ExternStep,
+  inputHash: String,
+  stampPath: String,
+  verbose: Bool,
+  refreshRev: Int,
+  alwaysRun: Bool,
 ) extends SKStore.File
+
+class ExternOutputFile(
+  name: String,
+  moduleName: String,
+  inputHash: String,
+  depfilePaths: Array<String>,
+  linkLibs: Array<(String, String)>, // (path, contentHash)
+  linkArgs: Array<String>,
+  generatedHeaders: Array<String>,
+  generatedSources: Array<String>,
+  refreshRev: Int,
+) extends SKStore.File
+
+class CUnitSpecFile(unit: BuildPlan.CTranslationUnit) extends SKStore.File
 
 class CUnitHeadersFile(
   headers: Array<String>,
-  // Headers resolved on disk that were not yet present in /declbuild/files/.
-  untrackedHeaders: Array<String>,
+  missingFiles: Array<String>,
   warnings: Array<String>,
 ) extends SKStore.File
 
@@ -174,7 +154,7 @@ class CompiledResourceFile(
 ) extends SKStore.File
 
 // ---------------------------------------------------------------------------
-// Public options & outputs
+// Public options & execution result
 // ---------------------------------------------------------------------------
 
 class BuildOptions(
@@ -197,31 +177,34 @@ class ModuleSkipInputs(
   envVars: Map<String, String>,
 ) uses Equality
 
-class BuildPlan(
+class BuildResult(
   skipModules: Array<ModuleSkipInputs>,
   preambles: Array<String>,
   objectFiles: Array<String>,
+  objectHashes: Array<(String, String)>,
   linkArgs: Array<String>,
   manifest: BuildManifest.Manifest,
   compileCommands: Array<BuildManifest.CompileCommand>,
+  ranExternSteps: Int,
+  skippedExternSteps: Int,
   recompiledCUnits: Int,
   skippedCUnits: Int,
   recompiledResources: Int,
   skippedResources: Int,
 )
 
-// Handles for the registered `/declbuild/` reactive graph.
 private class Handles(
   config: SKStore.EHandle<SKStore.IID, BuildConfigFile>,
-  rawDescriptors: SKStore.EHandle<SKStore.SID, RawDescriptorFile>,
   fileStats: SKStore.EHandle<SKStore.SID, FileStatFile>,
   files: SKStore.EHandle<SKStore.SID, FileBlobFile>,
-  cDepfiles: SKStore.EHandle<SKStore.SID, DepfilePathsFile>,
   refresh: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
-  descriptors: SKStore.EHandle<SKStore.SID, DescriptorFile>,
-  graph: SKStore.EHandle<SKStore.IID, ModuleGraphFile>,
+  externSpecs: SKStore.EHandle<SKStore.SID, ExternSpecFile>,
+  externDepfiles: SKStore.EHandle<SKStore.SID, DepfilePathsFile>,
+  externJobs: SKStore.EHandle<SKStore.SID, ExternJobFile>,
+  externOutputs: SKStore.EHandle<SKStore.SID, ExternOutputFile>,
   directIncludes: SKStore.LHandle<SKStore.SID, ScanResultFile>,
   cSpecs: SKStore.EHandle<SKStore.SID, CUnitSpecFile>,
+  cDepfiles: SKStore.EHandle<SKStore.SID, DepfilePathsFile>,
   cHeaders: SKStore.EHandle<SKStore.SID, CUnitHeadersFile>,
   cJobs: SKStore.EHandle<SKStore.SID, CCompileJobFile>,
   cObjects: SKStore.EHandle<SKStore.SID, CompiledObjFile>,
@@ -238,11 +221,6 @@ private class Handles(
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
-        RawDescriptorFile::type,
-        dirName("rawDescriptors"),
-      ),
-      SKStore.EHandle(
-        SKStore.SID::keyType,
         FileStatFile::type,
         dirName("fileStats"),
       ),
@@ -253,23 +231,28 @@ private class Handles(
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
-        DepfilePathsFile::type,
-        dirName("cDepfiles"),
-      ),
-      SKStore.EHandle(
-        SKStore.SID::keyType,
         SKStore.IntFile::type,
         dirName("refresh"),
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
-        DescriptorFile::type,
-        dirName("descriptors"),
+        ExternSpecFile::type,
+        dirName("extern/specs"),
       ),
       SKStore.EHandle(
-        SKStore.IID::keyType,
-        ModuleGraphFile::type,
-        dirName("graph"),
+        SKStore.SID::keyType,
+        DepfilePathsFile::type,
+        dirName("extern/depfiles"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        ExternJobFile::type,
+        dirName("extern/jobs"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        ExternOutputFile::type,
+        dirName("extern/outputs"),
       ),
       SKStore.LHandle(
         SKStore.SID::keyType,
@@ -280,6 +263,11 @@ private class Handles(
         SKStore.SID::keyType,
         CUnitSpecFile::type,
         dirName("c/specs"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        DepfilePathsFile::type,
+        dirName("c/depfiles"),
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
@@ -331,12 +319,6 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     n.config.dirName,
     Array[],
   );
-  rawDescriptors = context.mkdir(
-    SKStore.SID::keyType,
-    RawDescriptorFile::type,
-    n.rawDescriptors.dirName,
-    Array[],
-  );
   fileStats = context.mkdir(
     SKStore.SID::keyType,
     FileStatFile::type,
@@ -349,58 +331,123 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     n.files.dirName,
     Array[],
   );
-  cDepfiles = context.mkdir(
-    SKStore.SID::keyType,
-    DepfilePathsFile::type,
-    n.cDepfiles.dirName,
-    Array[],
-  );
   refresh = context.mkdir(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     n.refresh.dirName,
     Array[],
   );
-
-  // 1. Parse each build.toml independently.
-  descriptors = rawDescriptors.map(
+  externSpecs = context.mkdir(
     SKStore.SID::keyType,
-    DescriptorFile::type,
+    ExternSpecFile::type,
+    n.externSpecs.dirName,
+    Array[],
+  );
+  externDepfiles = context.mkdir(
+    SKStore.SID::keyType,
+    DepfilePathsFile::type,
+    n.externDepfiles.dirName,
+    Array[],
+  );
+  cSpecs = context.mkdir(
+    SKStore.SID::keyType,
+    CUnitSpecFile::type,
+    n.cSpecs.dirName,
+    Array[],
+  );
+  cDepfiles = context.mkdir(
+    SKStore.SID::keyType,
+    DepfilePathsFile::type,
+    n.cDepfiles.dirName,
+    Array[],
+  );
+  resSpecs = context.mkdir(
+    SKStore.SID::keyType,
+    ResourceSpecFile::type,
+    n.resSpecs.dirName,
+    Array[],
+  );
+
+  // Phase A: External build steps (`[[extern]]`)
+  externJobs = externSpecs.map(
+    SKStore.SID::keyType,
+    ExternJobFile::type,
     context,
-    n.descriptors.dirName,
-    (_ctx, writer, key, values) ~> {
-      raw = values.first;
+    n.externJobs.dirName,
+    (ctx, writer, key, values) ~> {
+      spec = values.first;
+      step = spec.step;
+      cfg = config.get(ctx, SKStore.IID(0));
+      refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
+
+      // Union declared `inputs` and previously recorded `.d` depfile paths.
+      allInputs = mutable Vector<String>[];
+      seen = mutable UnorderedSet<String>[];
+      for (inp in step.inputs) {
+        norm = Path.normalize(inp);
+        if (seen.maybeInsert(norm)) allInputs.push(norm)
+      };
+      externDepfiles.maybeGet(ctx, key).each(df ->
+        for (dp in df.paths) {
+          norm = Path.normalize(dp);
+          if (seen.maybeInsert(norm)) allInputs.push(norm)
+        }
+      );
+      allInputs.sort();
+
+      hashItems = mutable Vector<String>[
+        cfg.toolchainHash,
+        step.name,
+        step.cwd,
+      ];
+      hashItems.extend(step.command);
+      for ((ek, ev) in spec.envValues) hashItems.push(`env:${ek}=${ev}`);
+      for (inp in allInputs) {
+        files.maybeGet(ctx, SKStore.SID(inp)) match {
+        | Some(fb) -> hashItems.push(`in:${inp}:${fb.contentHash}`)
+        | None() ->
+          if (FileSystem.exists(inp)) {
+            hashItems.push(`in:${inp}:${BuildManifest.hashFileOnDisk(inp)}`)
+          } else {
+            hashItems.push(`in-missing:${inp}`)
+          }
+        }
+      };
+      inputHash = BuildManifest.hashTaggedList("extern", hashItems.toArray());
+      stampDir = Path.join(cfg.objDir, "extern");
+      stampBase = `${BuildResources.symbolName(
+        step.name,
+      )}_${BuildManifest.shortHash(`${step.moduleName}:${step.name}`)}`;
+      stampPath = Path.normalize(Path.join(stampDir, `${stampBase}.stamp`));
+
       writer.set(
         key,
-        DescriptorFile(BuildDescriptor.parse(raw.content, raw.path)),
+        ExternJobFile(
+          step,
+          inputHash,
+          stampPath,
+          cfg.verbose,
+          refreshRev,
+          step.alwaysRun,
+        ),
       )
     },
   );
 
-  // 2. Build topological ModuleGraph + transitive export-includes.
-  graph = config.map(
-    SKStore.IID::keyType,
-    ModuleGraphFile::type,
+  externOutputs = externJobs.parallelMap(
+    SKStore.SID::keyType,
+    ExternOutputFile::type,
     context,
-    n.graph.dirName,
-    (ctx, writer, key, values) ~> {
-      cfg = values.first;
-      descs = mutable Vector<BuildDescriptor.ModuleDescriptor>[];
-      for ((_, dFiles) in descriptors.items(ctx)) {
-        for (df in dFiles) descs.push(df.value)
-      };
-      if (descs.isEmpty()) return void;
-      g = BuildGraph.ModuleGraph::build(descs.toArray(), cfg.targetTriple){
-        root => cfg.rootModule,
-      };
-      writer.set(key, ModuleGraphFile(g.ordered, g.byName))
+    n.externOutputs.dirName,
+    (_reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      writer.set(key, executeExternJob(values[0]))
     },
+    None(),
+    kCompileWorkers,
   );
 
-  // 3. Lazy memoized lexical header scanner over /declbuild/files/.
-  // Unchanged headers are never re-scanned; editing a header body without
-  // changing its #include/#define lines produces an equal ScanResultFile and
-  // cuts off downstream header-graph recomputation automatically!
+  // Phase B: Lazy memoized lexical header scanner + C/C++ compilation
   directIncludes = SKStore.LHandle::create(
     SKStore.SID::keyType,
     ScanResultFile::type,
@@ -415,84 +462,21 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
   );
 
-  // 4. Per-translation-unit C/C++ specs derived from graph + config.
-  cSpecs = graph.map(
-    SKStore.SID::keyType,
-    CUnitSpecFile::type,
-    context,
-    n.cSpecs.dirName,
-    (ctx, writer, _key, values) ~> {
-      g = values.first;
-      cfg = config.get(ctx, SKStore.IID(0));
-      envLookup = (varName: String) -> cfg.sdkEnv.maybeGet(varName);
-      for (rm in g.ordered) {
-        desc = rm.descriptor;
-        for (unit in desc.activeCUnits(cfg.targetTriple)) {
-          ownIncludeDirs = unit.include.map(desc.resolvePath);
-          combined = mutable Vector<String>[];
-          seen = mutable UnorderedSet<String>[];
-          for (d in ownIncludeDirs) {
-            if (seen.maybeInsert(d)) combined.push(d)
-          };
-          for (d in rm.inheritedIncludeDirs) {
-            if (seen.maybeInsert(d)) combined.push(d)
-          };
-          expanded = cfg.profiles.expandCUnit(
-            unit,
-            cfg.targetTriple,
-            combined.toArray(),
-          ){
-            release => cfg.release,
-            optLevel => cfg.optLevel,
-            debugInfo => cfg.debugInfo,
-            envLookup,
-          };
-          (pkgCflags, pkgLibs) = resolvePkgConfig(unit.pkgConfig);
-          linkArgs = expanded.linkArgs.concat(pkgLibs);
-          cFiles = BuildGraph.expandPatternsOnDisk(
-            desc.baseDir,
-            unit.sources,
-            unit.exclude,
-          );
-          for (srcPath in cFiles) {
-            unitKey = SKStore.SID(`${desc.name}:${unit.name}:${srcPath}`);
-            writer.set(
-              unitKey,
-              CUnitSpecFile(
-                desc.name,
-                unit.name,
-                desc.baseDir,
-                srcPath,
-                expanded.compiler,
-                expanded.flags,
-                pkgCflags,
-                expanded.defines,
-                expanded.includeDirs,
-                ownIncludeDirs,
-                linkArgs,
-                rm.generatedIncludeOwners,
-              ),
-            )
-          }
-        }
-      }
-    },
-  );
-
-  // 5. Reactive transitive header resolution per C unit using directIncludes
-  // (LHandle) + cDepfiles (-MMD -MF hybrid union).
   cHeaders = cSpecs.map(
     SKStore.SID::keyType,
     CUnitHeadersFile::type,
     context,
     n.cHeaders.dirName,
     (ctx, writer, key, values) ~> {
-      spec = values.first;
+      unit = values.first.unit;
+      // Establish SKStore edges on any extern steps this C unit depends on.
+      for (extName in unit.dependsOnExtern) {
+        _ = externOutputs.maybeGet(ctx, SKStore.SID(`ext:${extName}`))
+      };
       missingFiles = mutable Vector<String>[];
       missingFileSet = mutable UnorderedSet<String>[];
-      unitDefinesMap = BuildHeaderScan.parseDefinesMap(spec.defines);
+      unitDefinesMap = BuildHeaderScan.parseDefinesMap(unit.defines);
 
-      // Walk transitively using SKStore-tracked reads on `directIncludes`.
       visited = mutable UnorderedSet<String>[];
       headers = mutable Vector<String>[];
       headerSet = mutable UnorderedSet<String>[];
@@ -507,13 +491,13 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
         | BuildHeaderScan.Quoted(rel) ->
           localCand = Path.normalize(Path.join(Path.dirname(curFile), rel));
           if (FileSystem.exists(localCand)) return Some(localCand);
-          for (dir in spec.includeDirs) {
+          for (dir in unit.includeDirs) {
             cand = Path.normalize(Path.join(dir, rel));
             if (FileSystem.exists(cand)) return Some(cand)
           };
           None()
         | BuildHeaderScan.Angled(rel) ->
-          for (dir in spec.includeDirs) {
+          for (dir in unit.includeDirs) {
             cand = Path.normalize(Path.join(dir, rel));
             if (FileSystem.exists(cand)) return Some(cand)
           };
@@ -522,8 +506,8 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
         }
       };
 
-      worklist = mutable Vector<String>[spec.srcPath];
-      _ = visited.maybeInsert(spec.srcPath);
+      worklist = mutable Vector<String>[unit.source];
+      _ = visited.maybeInsert(unit.source);
       accumMacros = mutable Map<String, String>[];
 
       idx = 0;
@@ -545,12 +529,16 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
         for (inc in scan.includes) {
           effectiveKind: ?BuildHeaderScan.IncludeKind = inc.kind match {
           | BuildHeaderScan.Macro(expr) ->
-            expandMacro(expr, unitDefinesMap, accumMacros) match {
+            BuildHeaderScan.expandMacroInclude(
+              expr,
+              unitDefinesMap,
+              accumMacros,
+            ) match {
             | s @ Some _ -> s
             | None() ->
               warnings.push(
                 BuildHeaderScan.MacroWarning(
-                  spec.moduleName,
+                  unit.moduleName,
                   curFile,
                   inc.line,
                   expr,
@@ -558,7 +546,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
               );
               if (!overApproximated) {
                 !overApproximated = true;
-                for (incDir in spec.ownIncludeDirs) {
+                for (incDir in unit.ownIncludeDirs) {
                   for (hdr in BuildHeaderScan.listHeadersOnDisk(incDir)) {
                     normHdr = Path.normalize(hdr);
                     if (headerSet.maybeInsert(normHdr)) headers.push(normHdr);
@@ -583,7 +571,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       cDepfiles.maybeGet(ctx, key).each(df ->
         for (dp in df.paths) {
           norm = Path.normalize(dp);
-          if (norm != spec.srcPath && headerSet.maybeInsert(norm)) {
+          if (norm != unit.source && headerSet.maybeInsert(norm)) {
             headers.push(norm);
             if (files.maybeGet(ctx, SKStore.SID(norm)).isNone()) {
               if (FileSystem.exists(norm) && missingFileSet.maybeInsert(norm)) {
@@ -607,36 +595,31 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
   );
 
-  // 6. Content-hashed C compile jobs (reads only its own source + its own
-  // effective headers from /declbuild/files/, so editing header H invalidates
-  // ONLY the C units that include H!).
   cJobs = cSpecs.map(
     SKStore.SID::keyType,
     CCompileJobFile::type,
     context,
     n.cJobs.dirName,
     (ctx, writer, key, values) ~> {
-      spec = values.first;
+      unit = values.first.unit;
       cfg = config.get(ctx, SKStore.IID(0));
       hdrFile = cHeaders.get(ctx, key);
       refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
 
-      srcBlob = files.maybeGet(ctx, SKStore.SID(spec.srcPath));
-      srcHash = srcBlob match {
+      srcHash = files.maybeGet(ctx, SKStore.SID(unit.source)) match {
       | Some(b) -> b.contentHash
-      | None() -> BuildManifest.hashFileOnDisk(spec.srcPath)
+      | None() -> BuildManifest.hashFileOnDisk(unit.source)
       };
 
       hashItems = mutable Vector<String>[
         cfg.toolchainHash,
-        spec.compiler,
-        spec.srcPath,
+        unit.compiler,
+        unit.source,
         srcHash,
       ];
-      hashItems.extend(spec.flags);
-      hashItems.extend(spec.pkgCflags);
-      if (cfg.pic && !spec.flags.contains("-fPIC")) hashItems.push("-fPIC");
-      hashItems.extend(spec.defines);
+      hashItems.extend(unit.flags);
+      if (cfg.pic && !unit.flags.contains("-fPIC")) hashItems.push("-fPIC");
+      hashItems.extend(unit.defines);
       for (h in hdrFile.headers) {
         files.maybeGet(ctx, SKStore.SID(h)) match {
         | Some(hb) -> hashItems.push(`hdr:${h}:${hb.contentHash}`)
@@ -650,36 +633,37 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       };
       inputHash = BuildManifest.hashTaggedList("c-unit", hashItems.toArray());
 
+      // Stable object path keyed by unit identity + shortHash(source path):
+      // avoids orphan `.o` accumulation and basename collisions.
       cObjDir = Path.join(cfg.objDir, "c");
       objBase = BuildResources.symbolName(
-        `${spec.moduleName}_${spec.unitName}_${Path.basename(
-          spec.srcPath,
-        )}_${inputHash.stripPrefix("blake3:").take(8)}`,
+        `${unit.moduleName}_${unit.unitName}_${Path.basename(
+          unit.source,
+        )}_${BuildManifest.shortHash(unit.source)}`,
       );
       objPath = Path.normalize(Path.join(cObjDir, `${objBase}.o`));
       depPath = Path.normalize(Path.join(cObjDir, `${objBase}.d`));
 
-      argv = mutable Vector<String>[spec.compiler];
-      argv.extend(spec.flags);
-      argv.extend(spec.pkgCflags);
-      if (cfg.pic && !spec.flags.contains("-fPIC")) argv.push("-fPIC");
-      for (def in spec.defines) argv.push(`-D${def}`);
-      for (incDir in spec.includeDirs) argv.push(`-I${incDir}`);
+      argv = mutable Vector<String>[unit.compiler];
+      argv.extend(unit.flags);
+      if (cfg.pic && !unit.flags.contains("-fPIC")) argv.push("-fPIC");
+      for (def in unit.defines) argv.push(`-D${def}`);
+      for (incDir in unit.includeDirs) argv.push(`-I${incDir}`);
       argv.push("-MMD");
       argv.push("-MF");
       argv.push(depPath);
       argv.push("-c");
-      argv.push(spec.srcPath);
+      argv.push(unit.source);
       argv.push("-o");
       argv.push(objPath);
 
       writer.set(
         key,
         CCompileJobFile(
-          spec.moduleName,
-          spec.unitName,
-          spec.baseDir,
-          spec.srcPath,
+          unit.moduleName,
+          unit.unitName,
+          unit.baseDir,
+          unit.source,
           inputHash,
           objPath,
           depPath,
@@ -693,7 +677,6 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
   );
 
-  // 7. Parallel incremental C/C++ compilation (recompiles ONLY dirty jobs!).
   cObjects = cJobs.parallelMap(
     SKStore.SID::keyType,
     CompiledObjFile::type,
@@ -707,55 +690,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     kCompileWorkers,
   );
 
-  // 8. Resource & wasm-version specs derived from graph + config.
-  resSpecs = graph.map(
-    SKStore.SID::keyType,
-    ResourceSpecFile::type,
-    context,
-    n.resSpecs.dirName,
-    (ctx, writer, _key, values) ~> {
-      g = values.first;
-      cfg = config.get(ctx, SKStore.IID(0));
-      for (rm in g.ordered) {
-        desc = rm.descriptor;
-        normBase = Path.normalize(desc.baseDir);
-        prefix = if (normBase.endsWith("/")) normBase else normBase + "/";
-        for (resDesc in desc.activeResources(cfg.targetTriple)) {
-          for (absRes in BuildGraph.expandPatternsOnDisk(
-            desc.baseDir,
-            resDesc.files,
-            Array[],
-          )) {
-            relRes = if (absRes.startsWith(prefix)) {
-              absRes.stripPrefix(prefix)
-            } else {
-              Path.basename(absRes)
-            };
-            sym = BuildResources.symbolName(relRes);
-            rKey = SKStore.SID(`res:${desc.name}:${relRes}`);
-            writer.set(
-              rKey,
-              ResourceSpecFile(desc.name, ResBinaryFile(absRes, relRes, sym)),
-            )
-          }
-        };
-        for (t in desc.activeTargets(cfg.targetTriple)) {
-          t.wasmVersionSymbol.each(sym -> {
-            vKey = SKStore.SID(`ver:${desc.name}:${sym}`);
-            writer.set(
-              vKey,
-              ResourceSpecFile(
-                desc.name,
-                ResWasmVersion(sym, `${cfg.toolchainHash}:${desc.name}:${sym}`),
-              ),
-            )
-          })
-        }
-      }
-    },
-  );
-
-  // 9. Content-hashed resource jobs (tracks each resource in /declbuild/files/).
+  // Phase C: Binary resources + deterministic wasm version symbols
   resJobs = resSpecs.map(
     SKStore.SID::keyType,
     ResourceJobFile::type,
@@ -767,21 +702,21 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
       resObjDir = Path.join(cfg.objDir, "resources");
 
-      (sym, seedHash) = spec.kind match {
-      | ResBinaryFile(absPath, _, s) ->
+      (sym, seedHash, stableId) = spec.kind match {
+      | ResBinaryFile(absPath, relPath, s) ->
         h = files.maybeGet(ctx, SKStore.SID(absPath)) match {
         | Some(b) -> b.contentHash
         | None() -> BuildManifest.hashFileOnDisk(absPath)
         };
-        (s, h)
-      | ResWasmVersion(s, seed) -> (s, seed)
+        (s, h, `${spec.moduleName}:res:${relPath}`)
+      | ResWasmVersion(s, seed) -> (s, seed, `${spec.moduleName}:ver:${s}`)
       };
       inputHash = BuildManifest.hashTaggedList(
         "resource",
         Array[cfg.toolchainHash, sym, seedHash, cfg.targetTriple],
       );
       base = BuildResources.symbolName(
-        `${spec.moduleName}_${sym}_${inputHash.stripPrefix("blake3:").take(8)}`,
+        `${spec.moduleName}_${sym}_${BuildManifest.shortHash(stableId)}`,
       );
       llPath = Path.normalize(Path.join(resObjDir, `${base}.ll`));
       objPath = Path.normalize(Path.join(resObjDir, `${base}.o`));
@@ -800,7 +735,6 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
   );
 
-  // 10. Parallel incremental resource compilation (LLVM IR -> .o).
   resObjects = resJobs.parallelMap(
     SKStore.SID::keyType,
     CompiledResourceFile::type,
@@ -817,15 +751,16 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
   context.setPersistent(kGraphRegisteredKey, SKStore.BoolFile(true));
   Handles(
     config,
-    rawDescriptors,
     fileStats,
     files,
-    cDepfiles,
     refresh,
-    descriptors,
-    graph,
+    externSpecs,
+    externDepfiles,
+    externJobs,
+    externOutputs,
     directIncludes,
     cSpecs,
+    cDepfiles,
     cHeaders,
     cJobs,
     cObjects,
@@ -836,8 +771,86 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
 }
 
 // ---------------------------------------------------------------------------
-// Worker functions (pure I/O, run inside SKStore.parallelMap threads)
+// Worker functions (run inside SKStore.parallelMap threads)
 // ---------------------------------------------------------------------------
+
+private fun allExternOutputsExist(step: BuildPlan.ExternStep): Bool {
+  step.outputs.all(FileSystem.exists) &&
+    step.linkLibs.all(FileSystem.exists) &&
+    step.generatedHeaders.all(FileSystem.exists) &&
+    step.generatedSources.all(FileSystem.exists)
+}
+
+private fun executeExternJob(job: ExternJobFile): ExternOutputFile {
+  step = job.step;
+  canSkip =
+    !job.alwaysRun &&
+    allExternOutputsExist(step) &&
+    FileSystem.exists(job.stampPath) &&
+    FileSystem.readTextFile(job.stampPath) == job.inputHash;
+  if (!canSkip) {
+    if (job.verbose) {
+      print_error(
+        `[declbuild/extern:${step.name}] (${step.cwd}) ${step.command.join(
+          " ",
+        )}`,
+      )
+    };
+    stderrBuf = mutable Vector<String>[];
+    p = System.popen{
+      args => step.command,
+      cwd => Some(step.cwd),
+      stderr => s -> stderrBuf.push(s),
+    } match {
+    | Success(proc) -> proc
+    | Failure(err) ->
+      throw Error(
+        `Failed to spawn extern step '${step.name}' (${
+          step.moduleName
+        }): ${err.getMessage()}`,
+      )
+    };
+    if (!p.success()) {
+      throw Error(
+        `Extern step '${step.name}' (${
+          step.moduleName
+        }) exited with code ${p.exitcode()}:\n${stderrBuf.join("")}`,
+      )
+    };
+    for (outPath in step.outputs) {
+      if (!FileSystem.exists(outPath)) {
+        throw Error(
+          `Extern step '${step.name}' (${
+            step.moduleName
+          }) did not produce declared output '${outPath}'`,
+        )
+      }
+    };
+    FileSystem.writeTextFile(job.stampPath, job.inputHash)
+  };
+
+  depPaths = step.depfile match {
+  | Some(df) if (FileSystem.exists(df)) ->
+    BuildDepfile.parse(FileSystem.readTextFile(df)).map(p ->
+      if (Path.isAbsolute(p)) Path.normalize(p) else {
+        Path.normalize(Path.join(step.cwd, p))
+      }
+    )
+  | _ -> Array[]
+  };
+  linkLibs = step.linkLibs.map(lib -> (lib, BuildManifest.hashFileOnDisk(lib)));
+  ExternOutputFile(
+    step.name,
+    step.moduleName,
+    job.inputHash,
+    depPaths,
+    linkLibs,
+    step.linkArgs,
+    step.generatedHeaders,
+    step.generatedSources,
+    job.refreshRev,
+  )
+}
 
 private fun executeCCompileJob(job: CCompileJobFile): CompiledObjFile {
   stampPath = `${job.objPath}.stamp`;
@@ -1036,102 +1049,12 @@ private fun syncFile(
   }
 }
 
-private fun expandMacro(
-  expr: String,
-  knownDefines: readonly Map<String, String>,
-  localMacros: readonly Map<String, String>,
-): ?BuildHeaderScan.IncludeKind {
-  cur = expr.trim();
-  for (_ in Range(0, 8)) {
-    nextOpt = knownDefines.maybeGet(cur) match {
-    | s @ Some _ -> s
-    | None() -> localMacros.maybeGet(cur)
-    };
-    nextOpt match {
-    | None() -> return None()
-    | Some(expanded) ->
-      trimmed = expanded.trim();
-      if (
-        trimmed.startsWith("\"") &&
-        trimmed.endsWith("\"") &&
-        trimmed.length() > 2
-      ) {
-        return Some(
-          BuildHeaderScan.Quoted(trimmed.stripPrefix("\"").stripSuffix("\"")),
-        )
-      };
-      if (
-        trimmed.startsWith("<") &&
-        trimmed.endsWith(">") &&
-        trimmed.length() > 2
-      ) {
-        return Some(
-          BuildHeaderScan.Angled(trimmed.stripPrefix("<").stripSuffix(">")),
-        )
-      };
-      !cur = trimmed
-    }
-  };
-  None()
-}
-
 private fun detectCompilerVersion(compiler: String): String {
   p = System.subprocess(Array[compiler, "--version"]) match {
   | Success(proc) if (proc.success()) -> proc
   | _ -> return `${compiler} (unknown)`
   };
   p.stdout.split("\n").maybeFirst().default(compiler).trim()
-}
-
-private fun resolvePkgConfig(
-  libs: Array<String>,
-): (Array<String>, Array<String>) {
-  if (libs.isEmpty()) return (Array[], Array[]);
-  cflags = mutable Vector<String>[];
-  ldlibs = mutable Vector<String>[];
-  pC = System.subprocess(
-    Array["pkg-config", "--cflags"].concat(libs),
-  ).fromSuccess();
-  if (!pC.success()) {
-    throw Error(
-      `pkg-config --cflags failed for ${libs.join(" ")}: ${pC.stderr}`,
-    )
-  };
-  for (tok in pC.stdout.trim().split(" ")) {
-    if (!tok.isEmpty()) cflags.push(tok)
-  };
-  pL = System.subprocess(
-    Array["pkg-config", "--libs"].concat(libs),
-  ).fromSuccess();
-  if (!pL.success()) {
-    throw Error(`pkg-config --libs failed for ${libs.join(" ")}: ${pL.stderr}`)
-  };
-  for (tok in pL.stdout.trim().split(" ")) {
-    if (!tok.isEmpty()) ldlibs.push(tok)
-  };
-  (cflags.toArray(), ldlibs.toArray())
-}
-
-private fun detectGitCommitHash(baseDir: String): String {
-  p = System.subprocess(
-    Array["git", "-C", baseDir, "rev-parse", "--short", "HEAD"],
-  ) match {
-  | Success(proc) if (proc.success()) -> proc.stdout.trim()
-  | _ -> "unknown"
-  };
-  p
-}
-
-private fun collectSdkEnv(
-  profiles: BuildProfiles.Profiles,
-): Map<String, String> {
-  out = mutable Map<String, String>[];
-  for (_ => sdk in profiles.sdks) {
-    sdk.env.each(varName ->
-      Environ.varOpt(varName).each(val -> out.set(varName, val))
-    )
-  };
-  out.chill()
 }
 
 private fun bumpRefresh(
@@ -1143,96 +1066,70 @@ private fun bumpRefresh(
   refresh.writeArray(context, key, Array[SKStore.IntFile(next)])
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
-// Runs the reactive SKStore declarative build graph inside `context` (skc's
-// single `state.db`). Accepts descriptor file paths so even build.toml parsing
-// is incremental in SKStore.
-fun runFromPaths(
+private fun syncSpecsDir<V: SKStore.File>(
   context: mutable SKStore.Context,
-  descriptorPaths: Array<String>,
-  profiles: BuildProfiles.Profiles,
-  options: BuildOptions,
-): BuildPlan {
-  rawInputs = descriptorPaths.map(p -> {
-    norm = Path.normalize(p);
-    (norm, FileSystem.readTextFile(norm))
-  });
-  runRaw(context, rawInputs, profiles, options)
+  dir: SKStore.EHandle<SKStore.SID, V>,
+  entries: Array<(SKStore.SID, V)>,
+): void {
+  active = mutable UnorderedSet<String>[];
+  for ((k, v) in entries) {
+    _ = active.maybeInsert(k.value);
+    dir.writeArray(context, k, Array[v])
+  };
+  stale = mutable Vector<SKStore.SID>[];
+  for ((k, _) in dir.items(context)) {
+    if (!active.contains(k.value)) stale.push(k)
+  };
+  for (k in stale) dir.writeArray(context, k, Array[])
 }
 
-// Convenience overload accepting already-parsed descriptors (used by tests).
-fun run(
+private fun updateDeclBuild(
   context: mutable SKStore.Context,
-  descriptors: Array<BuildDescriptor.ModuleDescriptor>,
-  profiles: BuildProfiles.Profiles,
-  options: BuildOptions,
-): BuildPlan {
-  rawInputs = descriptors.map(d ->
-    (d.descriptorPath, FileSystem.readTextFile(d.descriptorPath))
-  );
-  runRaw(context, rawInputs, profiles, options)
+  eligible: SKStore.DirName ~> Bool,
+): void {
+  _ = context.updateUntilBoundary(_ ~> false, _ ~> false, eligible)
 }
 
-private fun runRaw(
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+// Primary entry point: executes a flat `BuildPlan.Plan` inside `context`.
+fun runPlan(
   context: mutable SKStore.Context,
-  rawDescriptors: Array<(String, String)>,
-  profiles: BuildProfiles.Profiles,
+  plan: BuildPlan.Plan,
   options: BuildOptions,
-): BuildPlan {
+): BuildResult {
   now = Time.time();
   h = ensureGraph(context);
 
-  // Ensure output directories exist before parallelMap workers write objects.
+  BuildManifest.ensureDir(Path.join(options.objDir, "extern"));
   BuildManifest.ensureDir(Path.join(options.objDir, "c"));
   BuildManifest.ensureDir(Path.join(options.objDir, "resources"));
 
-  startTick = context.getTick();
-
-  // 1. Write config input (SKStore cuts off if unchanged!).
+  // 1. Write config input (SKStore cuts off when unchanged).
   ccVersion = detectCompilerVersion("clang");
   toolchainHash = BuildManifest.hashTaggedList(
     "toolchain",
     Array[options.skcVersion, ccVersion, options.targetTriple],
   );
-  cfg = BuildConfigFile(
-    options.targetTriple,
-    options.objDir,
-    options.rootModule,
-    options.release,
-    options.optLevel,
-    options.debugInfo,
-    options.pic,
-    options.verbose,
-    options.skcVersion,
-    ccVersion,
-    toolchainHash,
-    profiles,
-    collectSdkEnv(profiles),
+  h.config.writeArray(
+    context,
+    SKStore.IID(0),
+    Array[
+      BuildConfigFile(
+        options.targetTriple,
+        options.objDir,
+        options.pic,
+        options.verbose,
+        options.skcVersion,
+        ccVersion,
+        toolchainHash,
+      ),
+    ],
   );
-  h.config.writeArray(context, SKStore.IID(0), Array[cfg]);
 
-  // 2. Sync rawDescriptors (remove any descriptor no longer passed).
-  activeDescKeys = mutable UnorderedSet<String>[];
-  for ((path, content) in rawDescriptors) {
-    norm = Path.normalize(path);
-    _ = activeDescKeys.maybeInsert(norm);
-    h.rawDescriptors.writeArray(
-      context,
-      SKStore.SID(norm),
-      Array[RawDescriptorFile(norm, content)],
-    )
-  };
-  staleDescKeys = mutable Vector<SKStore.SID>[];
-  for ((k, _) in h.rawDescriptors.items(context)) {
-    if (!activeDescKeys.contains(k.value)) staleDescKeys.push(k)
-  };
-  for (k in staleDescKeys) h.rawDescriptors.writeArray(context, k, Array[]);
-
-  // 3. Re-stat all files already tracked in /declbuild/files/ (O(stat) for
-  // unchanged files; re-reads only files whose size/mtime changed or is racy).
+  // 2. Re-stat every file already tracked in /declbuild/files/.
   trackedFiles = mutable Vector<(String, Bool)>[];
   for ((k, blobs) in h.files.items(context)) {
     for (b in blobs) trackedFiles.push((k.value, b.text.isSome()))
@@ -1241,87 +1138,145 @@ private fun runRaw(
     _ = syncFile(context, h, path, keepText, now)
   };
 
-  // 4. Refresh any previously compiled object whose on-disk .o disappeared.
+  // -------------------------------------------------------------------------
+  // Phase A: External steps (`[[extern]]`)
+  // -------------------------------------------------------------------------
+  extEntries = mutable Vector<(SKStore.SID, ExternSpecFile)>[];
+  for (step in plan.externSteps) {
+    extKey = SKStore.SID(`ext:${step.name}`);
+    envPairs = step.envInputs.sorted().map(name ->
+      (name, Environ.varOpt(name).default(""))
+    );
+    extEntries.push((extKey, ExternSpecFile(step, envPairs)));
+    for (inp in step.inputs) {
+      if (FileSystem.exists(inp)) {
+        _ = syncFile(context, h, inp, false, now)
+      }
+    };
+    if (step.alwaysRun || !allExternOutputsExist(step)) {
+      bumpRefresh(context, h.refresh, extKey)
+    }
+  };
+  syncSpecsDir(context, h.externSpecs, extEntries.toArray());
+
+  extStartTick = context.getTick();
+  updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/extern/")
+  );
+  (extReset, extChanged) = context
+    .unsafeGetEagerDir(h.externOutputs.dirName)
+    .getChangesAfter(extStartTick);
+  totalExt = h.externOutputs.size(context);
+  ranExt = if (extReset) totalExt else extChanged.size();
+  skippedExt = max(0, totalExt - ranExt);
+
+  // Persist fresh extern depfiles (`.d`) and sync generated headers/sources/libs
+  // into /declbuild/files/ (unchanged outputs cut off downstream!).
+  extDepUpdated = false;
+  for ((k, outs) in h.externOutputs.items(context)) {
+    for (o in outs) {
+      prev = h.externDepfiles.unsafeMaybeGet(context, k);
+      depChanged = prev match {
+      | Some(p) -> p.paths != o.depfilePaths
+      | None() -> !o.depfilePaths.isEmpty()
+      };
+      if (depChanged) {
+        h.externDepfiles.writeArray(
+          context,
+          k,
+          Array[DepfilePathsFile(o.depfilePaths)],
+        );
+        !extDepUpdated = true
+      };
+      for (dp in o.depfilePaths) {
+        if (FileSystem.exists(dp)) _ = syncFile(context, h, dp, false, now)
+      };
+      for (gh in o.generatedHeaders) {
+        if (FileSystem.exists(gh)) _ = syncFile(context, h, gh, true, now)
+      };
+      for (gs in o.generatedSources) {
+        if (FileSystem.exists(gs)) _ = syncFile(context, h, gs, false, now)
+      }
+    }
+  };
+  if (extDepUpdated) {
+    // Recompute extern/jobs with the newly discovered `.d` inputs, refresh the
+    // on-disk stamp so draining extern/outputs skips re-running the command,
+    // and leave /declbuild/extern/ completely drained (no held arrows!).
+    updateDeclBuild(context, dirName ~> {
+      s = dirName.toString();
+      s.startsWith("/declbuild/extern/") &&
+        !s.startsWith("/declbuild/extern/outputs/")
+    });
+    for ((_, jobs) in h.externJobs.items(context)) {
+      for (job in jobs) {
+        if (!job.alwaysRun && allExternOutputsExist(job.step)) {
+          FileSystem.writeTextFile(job.stampPath, job.inputHash)
+        }
+      }
+    };
+    updateDeclBuild(context, dirName ~>
+      dirName.toString().startsWith("/declbuild/extern/")
+    )
+  };
+
+  // -------------------------------------------------------------------------
+  // Phase B: C/C++ units (`[[c]]`)
+  // -------------------------------------------------------------------------
+  cEntries = mutable Vector<(SKStore.SID, CUnitSpecFile)>[];
+  for (unit in plan.cUnits) {
+    cKey = SKStore.SID(`${unit.moduleName}:${unit.unitName}:${unit.source}`);
+    cEntries.push((cKey, CUnitSpecFile(unit)));
+    _ = syncFile(context, h, unit.source, true, now)
+  };
+  syncSpecsDir(context, h.cSpecs, cEntries.toArray());
+
+  // Refresh any previously compiled C object whose on-disk `.o` disappeared.
   for ((k, objs) in h.cObjects.items(context)) {
     for (o in objs) {
       if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
     }
   };
-  for ((k, objs) in h.resObjects.items(context)) {
-    for (o in objs) {
-      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
-    }
-  };
 
-  // 5. Phase 1 update: compute graph, specs, and header scan (holding only
-  // object compilation arrows) so any newly discovered C sources, headers, and
-  // binary resources can be synced into /declbuild/files/ before compilation.
-  updateDeclBuildPhase(context, dirName ~> {
+  // Phase B.1: resolve headers & discover any newly added header files on disk.
+  updateDeclBuild(context, dirName ~> {
     s = dirName.toString();
-    s.startsWith("/declbuild/") &&
-      !s.startsWith("/declbuild/c/objects/") &&
-      !s.startsWith("/declbuild/res/objects/")
+    (s.startsWith("/declbuild/directIncludes/") ||
+      s.startsWith("/declbuild/c/headers/") ||
+      s.startsWith("/declbuild/c/jobs/"))
   });
-
-  // Sync any C sources, newly discovered headers, and binary resources that
-  // were not yet in /declbuild/files/.
-  syncedNew = false;
-  for ((_, specs) in h.cSpecs.items(context)) {
-    for (spec in specs) {
-      if (syncFile(context, h, spec.srcPath, true, now)) !syncedNew = true
-    }
-  };
   for ((_, hdrs) in h.cHeaders.items(context)) {
     for (hf in hdrs) {
-      for (u in hf.untrackedHeaders) {
-        if (syncFile(context, h, u, true, now)) !syncedNew = true
+      for (u in hf.missingFiles) {
+        _ = syncFile(context, h, u, true, now)
       };
       for (hp in hf.headers) {
         if (
           h.files.unsafeMaybeGet(context, SKStore.SID(hp)).isNone() &&
           FileSystem.exists(hp)
         ) {
-          if (syncFile(context, h, hp, true, now)) !syncedNew = true
+          _ = syncFile(context, h, hp, true, now)
         }
       }
     }
   };
-  for ((_, rspecs) in h.resSpecs.items(context)) {
-    for (rs in rspecs) {
-      rs.kind match {
-      | ResBinaryFile(absPath, _, _) ->
-        if (syncFile(context, h, absPath, false, now)) !syncedNew = true
-      | ResWasmVersion _ -> void
-      }
-    }
-  };
 
-  // 6. Full /declbuild/ update: runs parallelMap ONLY for dirty C units and
-  // dirty resources!
-  compileTick = context.getTick();
-  updateDeclBuildPhase(context, dirName ~>
-    dirName.toString().startsWith("/declbuild/")
-  );
-
-  // Count how many C units and resources actually recomputed in this run.
+  // Phase B.2: run parallelMap ONLY for dirty C units!
+  cCompileTick = context.getTick();
+  updateDeclBuild(context, dirName ~> {
+    s = dirName.toString();
+    s.startsWith("/declbuild/directIncludes/") || s.startsWith("/declbuild/c/")
+  });
   (cReset, cChanged) = context
     .unsafeGetEagerDir(h.cObjects.dirName)
-    .getChangesAfter(if (syncedNew) compileTick else startTick);
+    .getChangesAfter(cCompileTick);
   totalC = h.cObjects.size(context);
   recompiledC = if (cReset) totalC else cChanged.size();
   skippedC = max(0, totalC - recompiledC);
 
-  (rReset, rChanged) = context
-    .unsafeGetEagerDir(h.resObjects.dirName)
-    .getChangesAfter(if (syncedNew) compileTick else startTick);
-  totalRes = h.resObjects.size(context);
-  recompiledRes = if (rReset) totalRes else rChanged.size();
-  skippedRes = max(0, totalRes - recompiledRes);
-
-  // 7. Persist newly produced -MMD -MF depfile paths into /declbuild/cDepfiles/
-  // and ensure any macro-resolved headers from .d are tracked in /declbuild/files/
-  // for subsequent incremental builds.
-  depUpdated = false;
+  // Persist fresh `-MMD -MF` depfiles into /declbuild/c/depfiles/ WITHOUT
+  // re-triggering c/objects (no double compile on cold builds!).
+  cDepUpdated = false;
   for ((k, objs) in h.cObjects.items(context)) {
     for (o in objs) {
       prev = h.cDepfiles.unsafeMaybeGet(context, k);
@@ -1335,7 +1290,7 @@ private fun runRaw(
           k,
           Array[DepfilePathsFile(o.depfilePaths)],
         );
-        !depUpdated = true
+        !cDepUpdated = true
       };
       for (dp in o.depfilePaths) {
         if (
@@ -1347,111 +1302,206 @@ private fun runRaw(
       }
     }
   };
-  if (depUpdated) {
-    // Drain updated depfile metadata into c/headers without re-running objects
-    // whose inputHash did not change (stamp-guarded).
-    updateDeclBuildPhase(context, dirName ~>
-      dirName.toString().startsWith("/declbuild/")
-    )
+  if (cDepUpdated) {
+    // Recompute c/headers + c/jobs with the newly discovered `-MMD -MF`
+    // headers, update the on-disk `.stamp` so draining c/objects skips
+    // re-running clang, and leave /declbuild/c/ completely drained.
+    updateDeclBuild(context, dirName ~> {
+      s = dirName.toString();
+      s.startsWith("/declbuild/directIncludes/") ||
+        s.startsWith("/declbuild/c/headers/") ||
+        s.startsWith("/declbuild/c/jobs/")
+    });
+    for ((_, jobs) in h.cJobs.items(context)) {
+      for (job in jobs) {
+        if (FileSystem.exists(job.objPath)) {
+          FileSystem.writeTextFile(`${job.objPath}.stamp`, job.inputHash)
+        }
+      }
+    };
+    updateDeclBuild(context, dirName ~> {
+      s = dirName.toString();
+      s.startsWith("/declbuild/directIncludes/") ||
+        s.startsWith("/declbuild/c/")
+    })
   };
 
-  // 8. Assemble BuildPlan (Skip inputs, preambles, objects, linkArgs, manifest).
-  graphFile = h.graph.unsafeGet(context, SKStore.IID(0));
-  skipModules = mutable Vector<ModuleSkipInputs>[];
-  allPreambles = mutable Vector<String>[];
-  allObjects = mutable Vector<String>[];
-  allLinkArgs = mutable Vector<String>[];
-  linkArgSeen = mutable UnorderedSet<String>[];
-  allWarnings = mutable Vector<String>[];
-  allCompileCommands = mutable Vector<BuildManifest.CompileCommand>[];
-  moduleManifests = mutable Vector<BuildManifest.ModuleManifest>[];
-  moduleHashes = mutable Map<String, String>[];
-
-  // Index compiled C objects and resources by module name.
+  // -------------------------------------------------------------------------
+  // Phase C: Binary resources + content-hashed wasm version symbols
+  // -------------------------------------------------------------------------
+  // Index compiled C objects and extern outputs by module to compute accurate
+  // module content hashes for wasm-version-symbol.
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
   for ((_, objs) in h.cObjects.items(context)) {
     for (o in objs) {
       cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
     }
   };
+  extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
+  for ((_, outs) in h.externOutputs.items(context)) {
+    for (o in outs) {
+      extOutsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+    }
+  };
+
+  resEntries = mutable Vector<(SKStore.SID, ResourceSpecFile)>[];
+  for (res in plan.resources) {
+    rKey = SKStore.SID(`res:${res.moduleName}:${res.relPath}`);
+    resEntries.push(
+      (
+        rKey,
+        ResourceSpecFile(
+          res.moduleName,
+          ResBinaryFile(res.absPath, res.relPath, res.symbol),
+        ),
+      ),
+    );
+    _ = syncFile(context, h, res.absPath, false, now)
+  };
+  for (m in plan.modules) {
+    m.wasmVersionSymbol.each(sym -> {
+      // Derive version seed from actual Skip sources + preambles + C objects +
+      // extern outputs of this module so any content edit bumps the version!
+      seedParts = mutable Vector<String>[toolchainHash, m.name, sym];
+      for (sf in m.skipSources.sorted()) {
+        if (FileSystem.exists(sf)) {
+          _ = syncFile(context, h, sf, false, now);
+          h.files.unsafeMaybeGet(context, SKStore.SID(sf)).each(b ->
+            seedParts.push(`sk:${sf}:${b.contentHash}`)
+          )
+        }
+      };
+      for (pre in m.preambles.sorted()) {
+        if (FileSystem.exists(pre)) {
+          _ = syncFile(context, h, pre, false, now);
+          h.files.unsafeMaybeGet(context, SKStore.SID(pre)).each(b ->
+            seedParts.push(`pre:${pre}:${b.contentHash}`)
+          )
+        }
+      };
+      cObjsByMod.maybeGet(m.name).each(objs ->
+        for (o in objs.sortedBy(x ~> x.srcPath)) {
+          seedParts.push(`c:${o.srcPath}:${o.objHash}`)
+        }
+      );
+      extOutsByMod.maybeGet(m.name).each(outs ->
+        for (o in outs.sortedBy(x ~> x.name)) {
+          for ((lp, lh) in o.linkLibs) seedParts.push(`ext:${lp}:${lh}`)
+        }
+      );
+      seedHash = BuildManifest.hashTaggedList("wasm-ver", seedParts.toArray());
+      vKey = SKStore.SID(`ver:${m.name}:${sym}`);
+      resEntries.push(
+        (vKey, ResourceSpecFile(m.name, ResWasmVersion(sym, seedHash))),
+      )
+    })
+  };
+  syncSpecsDir(context, h.resSpecs, resEntries.toArray());
+
+  for ((k, objs) in h.resObjects.items(context)) {
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+
+  resCompileTick = context.getTick();
+  updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/")
+  );
+  (rReset, rChanged) = context
+    .unsafeGetEagerDir(h.resObjects.dirName)
+    .getChangesAfter(resCompileTick);
+  totalRes = h.resObjects.size(context);
+  recompiledRes = if (rReset) totalRes else rChanged.size();
+  skippedRes = max(0, totalRes - recompiledRes);
+
+  // -------------------------------------------------------------------------
+  // Assemble deterministic BuildResult & Manifest
+  // -------------------------------------------------------------------------
   resObjsByMod = mutable Map<String, mutable Vector<CompiledResourceFile>>[];
   for ((_, objs) in h.resObjects.items(context)) {
     for (o in objs) {
       resObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
     }
   };
-  cSpecsByMod = mutable Map<String, mutable Vector<CUnitSpecFile>>[];
-  for ((_, specs) in h.cSpecs.items(context)) {
-    for (s in specs) {
-      cSpecsByMod.getOrAdd(s.moduleName, () -> mutable Vector[]).push(s)
-    }
-  };
 
-  for (rm in graphFile.ordered) {
-    desc = rm.descriptor;
+  skipModules = mutable Vector<ModuleSkipInputs>[];
+  allPreambles = mutable Vector<String>[];
+  allObjects = mutable Vector<String>[];
+  allObjectHashes = mutable Vector<(String, String)>[];
+  allLinkArgs = mutable Vector<String>[];
+  allWarnings = mutable Vector<String>[];
+  allCompileCommands = mutable Vector<BuildManifest.CompileCommand>[];
+  moduleManifests = mutable Vector<BuildManifest.ModuleManifest>[];
+  moduleHashes = mutable Map<String, String>[];
+
+  for (m in plan.modules) {
     modHashInputs = mutable Vector<String>[toolchainHash];
-    for (dep in desc.deps) {
-      modHashInputs.push(`dep:${dep}:${moduleHashes[dep]}`)
+    for (dep in m.deps) {
+      moduleHashes.maybeGet(dep).each(dh ->
+        modHashInputs.push(`dep:${dep}:${dh}`)
+      )
     };
-
-    skipPatterns = mutable Vector<String>[];
-    skipPatterns.extend(desc.sources);
-    for (t in desc.activeTargets(options.targetTriple)) {
-      skipPatterns.extend(t.extraSources);
-      for (pre in t.preambles) {
-        absPre = desc.resolvePath(pre);
-        allPreambles.push(absPre);
-        modHashInputs.push(`preamble:${absPre}`)
-      };
-      for (arg in profiles.expandLinkGroups(t.linkGroups)) {
-        if (linkArgSeen.maybeInsert(arg)) allLinkArgs.push(arg);
-        modHashInputs.push(`link:${arg}`)
-      }
+    for (pre in m.preambles) {
+      allPreambles.push(pre);
+      modHashInputs.push(`pre:${pre}`)
     };
-    skipFiles = BuildGraph.expandPatternsOnDisk(
-      desc.baseDir,
-      skipPatterns.toArray(),
-      Array[],
-    );
-    for (sf in skipFiles) modHashInputs.push(`sk:${sf}`);
+    allLinkArgs.extend(m.linkArgs);
 
-    envMap = desc.env.vars.clone();
-    if (desc.env.gitCommitHash) {
-      envMap.set("GIT_COMMIT_HASH", detectGitCommitHash(desc.baseDir))
-    };
-    for (k => v in envMap) modHashInputs.push(`env:${k}=${v}`);
-    skipModules.push(
-      ModuleSkipInputs(desc.name, desc.baseDir, skipFiles, envMap.chill()),
-    );
-
-    cSpecsByMod.maybeGet(desc.name).each(specs ->
-      for (s in specs) {
-        for (la in s.linkArgs) {
-          allLinkArgs.push(la)
-        }
-      }
-    );
+    modSkip = mutable Vector<String>[];
+    modSkip.extend(m.skipSources);
 
     modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
     modHeaders = mutable Vector<String>[];
     modHeaderSet = mutable UnorderedSet<String>[];
-    cObjsByMod.maybeGet(desc.name).each(objs ->
-      for (o in objs) {
-        allObjects.push(o.objPath);
-        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
-        allCompileCommands.push(o.compileCommand);
-        allWarnings.extend(o.warnings);
-        for (hp in o.headers) {
-          if (modHeaderSet.maybeInsert(hp)) modHeaders.push(hp)
+
+    // Extern outputs belonging to this module.
+    extOutsByMod.maybeGet(m.name).each(outs ->
+      for (o in outs.sortedBy(x ~> x.name)) {
+        allLinkArgs.extend(o.linkArgs);
+        for (gs in o.generatedSources) modSkip.push(gs);
+        for (gh in o.generatedHeaders) {
+          if (modHeaderSet.maybeInsert(gh)) modHeaders.push(gh)
         };
-        modHashInputs.push(`cobj:${o.srcPath}:${o.objHash}`)
+        for ((libPath, libHash) in o.linkLibs) {
+          allObjects.push(libPath);
+          allObjectHashes.push((libPath, libHash));
+          modArtifacts.push(BuildManifest.ArtifactEntry(libPath, libHash));
+          modHashInputs.push(`ext:${libPath}:${libHash}`)
+        }
       }
     );
 
-    modResources = mutable Vector<String>[];
-    resObjsByMod.maybeGet(desc.name).each(objs ->
-      for (o in objs) {
+    modSkip.sort();
+    skipModules.push(
+      ModuleSkipInputs(m.name, m.baseDir, modSkip.toArray(), m.env),
+    );
+    for (sf in modSkip) modHashInputs.push(`sk:${sf}`);
+
+    // C objects belonging to this module (sorted deterministically by srcPath).
+    cObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
         allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        allCompileCommands.push(o.compileCommand);
+        for (w in o.warnings) {
+          print_error(`warning: ${w}\n`);
+          allWarnings.push(w)
+        };
+        for (hp in o.headers) {
+          if (modHeaderSet.maybeInsert(hp)) modHeaders.push(hp)
+        };
+        modHashInputs.push(`c:${o.srcPath}:${o.objHash}`)
+      }
+    );
+
+    // Resource objects belonging to this module (sorted deterministically).
+    modResources = mutable Vector<String>[];
+    resObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.objPath)) {
+        allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
         modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
         o.relPath.each(rel -> modResources.push(rel));
         modHashInputs.push(`res:${o.objPath}:${o.objHash}`)
@@ -1459,23 +1509,26 @@ private fun runRaw(
     );
 
     modHash = BuildManifest.hashTaggedList(
-      `module:${desc.name}`,
+      `module:${m.name}`,
       modHashInputs.toArray(),
     );
-    moduleHashes.set(desc.name, modHash);
+    moduleHashes.set(m.name, modHash);
     modHeaders.sort();
     modResources.sort();
     moduleManifests.push(
       BuildManifest.ModuleManifest(
-        desc.name,
+        m.name,
         modHash,
-        desc.deps,
+        m.deps,
         modArtifacts.toArray(),
         modHeaders.toArray(),
         modResources.toArray(),
       ),
     )
   };
+
+  // Append per-C-unit linkArgs (e.g. SDKs / pkg-config) deterministically.
+  for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
 
   toolchainInfo = BuildManifest.ToolchainInfo(
     options.skcVersion,
@@ -1490,13 +1543,16 @@ private fun runRaw(
     allWarnings.toArray(),
   );
 
-  BuildPlan(
+  BuildResult(
     skipModules.toArray(),
     allPreambles.toArray(),
     allObjects.toArray(),
+    allObjectHashes.toArray(),
     allLinkArgs.toArray(),
     manifest,
     allCompileCommands.toArray(),
+    ranExt,
+    skippedExt,
     recompiledC,
     skippedC,
     recompiledRes,
@@ -1504,11 +1560,21 @@ private fun runRaw(
   )
 }
 
-private fun updateDeclBuildPhase(
+// Convenience wrapper: resolves `--module build.toml` + `--profiles` into a
+// flat `BuildPlan.Plan` and executes it via `runPlan`.
+fun runFromPaths(
   context: mutable SKStore.Context,
-  eligible: SKStore.DirName ~> Bool,
-): void {
-  _ = context.updateUntilBoundary(_ ~> false, _ ~> false, eligible)
+  descriptorPaths: Array<String>,
+  profiles: BuildProfiles.Profiles,
+  options: BuildOptions,
+): BuildResult {
+  plan = BuildPlan.fromModules(descriptorPaths, profiles, options.targetTriple){
+    rootModule => options.rootModule,
+    release => options.release,
+    optLevel => options.optLevel,
+    debugInfo => options.debugInfo,
+  };
+  runPlan(context, plan, options)
 }
 
 module end;

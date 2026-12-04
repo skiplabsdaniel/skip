@@ -149,6 +149,11 @@ fun main(): void {
       ),
     )
     .arg(
+      Cli.Arg::string("plan").about(
+        "Flat resolved declarative build plan (plan.toml).",
+      ),
+    )
+    .arg(
       Cli.Arg::string("module")
         .repeatable()
         .about("Declarative module descriptor (build.toml)."),
@@ -262,6 +267,15 @@ fun main(): void {
   };
   // After the context initialization: --init starts from an empty context,
   // --data reopens the persisted one.
+  if (
+    !config.incrementalBackend &&
+    (config.buildPlan.isSome() || !config.buildModules.isEmpty())
+  ) {
+    print_error(
+      "--plan and --module require the reactive incremental backend; drop --no-incremental-backend.\n",
+    );
+    skipExit(2)
+  };
   if (config.incrementalBackend) {
     batchManifest match {
     | Some(manifest) ->

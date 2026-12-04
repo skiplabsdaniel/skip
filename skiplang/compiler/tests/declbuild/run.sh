@@ -183,4 +183,65 @@ if "$SKC" --sysroot "$SYSROOT" --module "$TMP/bad.toml" -o "$TMP/out/bad" 2>"$TM
 fi
 grep -q "raw compiler flag '-O3'" "$TMP/out/bad.err"
 
-echo "ALL 6 DECLBUILD E2E CHECKS PASSED"
+echo "7) End-to-end --plan plan.toml with [[extern]] shared library (.so) + depfile..."
+mkdir -p "$TMP/ext/src" "$TMP/ext/out" "$TMP/papp/src"
+cat > "$TMP/ext/src/val.txt" << 'EOF'
+77
+EOF
+cat > "$TMP/ext/build_so.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+val=$(head -n 1 src/val.txt)
+cat > out/extlib.c <<CEOF
+#include <stdint.h>
+int64_t ext_so_value(void) { return ${val}; }
+CEOF
+clang -shared -fPIC out/extlib.c -o out/libextdemo.so
+printf 'out/libextdemo.so: src/val.txt\n' > out/libextdemo.d
+EOF
+chmod +x "$TMP/ext/build_so.sh"
+
+cat > "$TMP/papp/src/Main.sk" << 'EOF'
+@cpp_extern("ext_so_value")
+@no_alloc
+native fun extSoValue(): Int;
+
+fun main(): void {
+  print_string(`so=${extSoValue()}`)
+}
+EOF
+
+cat > "$TMP/plan.toml" << EOF
+[[module]]
+name = "papp"
+base-dir = "$TMP/papp"
+skip-sources = ["$TMP/papp/src/Main.sk"]
+
+[[extern]]
+name = "ext-so"
+module = "papp"
+cwd = "$TMP/ext"
+command = ["bash", "$TMP/ext/build_so.sh"]
+inputs = ["$TMP/ext/build_so.sh"]
+outputs = ["$TMP/ext/out/libextdemo.so"]
+depfile = "$TMP/ext/out/libextdemo.d"
+link-libs = ["$TMP/ext/out/libextdemo.so"]
+link-args = ["-Wl,-rpath,$TMP/ext/out"]
+EOF
+
+"$SKC" --init "$TMP/out/plan.db" --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp"
+test "$("$TMP/out/papp")" = "so=77"
+
+# Edit depfile-only input src/val.txt -> extern reruns, .so updates, binary relinks!
+printf '88\n' > "$TMP/ext/src/val.txt"
+"$SKC" --data "$TMP/out/plan.db" --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp"
+test "$("$TMP/out/papp")" = "so=88"
+
+echo "8) Negative test: --no-incremental-backend --plan is rejected..."
+if "$SKC" --no-incremental-backend --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -o "$TMP/out/papp2" 2>"$TMP/out/noinc.err"; then
+  echo "FAIL: expected --no-incremental-backend --plan to fail" >&2
+  exit 1
+fi
+grep -q "require the reactive incremental backend" "$TMP/out/noinc.err"
+
+echo "ALL 8 DECLBUILD E2E CHECKS PASSED"
