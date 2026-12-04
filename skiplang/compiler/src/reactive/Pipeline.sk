@@ -486,64 +486,10 @@ fun compile(
   // Run declarative --plan or --module build graph (extern steps, C/C++,
   // header scan, resources) inside the same SKStore Context (one state.db,
   // zero per-module .sklib).
-  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
-  planOpt: ?BuildRunner.BuildResult = if (hasDeclBuild) {
-    try {
-      objDir = `${config.output}.declbuild`;
-      opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
-        release => config.release,
-        optLevel => config.optLevel,
-        debugInfo => config.debugInfo,
-        pic => config.emit == "cdylib",
-        verbose => config.verbose,
-        skcVersion => #env ("SKARGO_PKG_VERSION"),
-      };
-      res = runCompilerPhase("next/declbuild", () ->
-        config.buildPlan match {
-        | Some(planPath) ->
-          BuildRunner.runPlan(context, BuildPlan.parseFile(planPath), opts)
-        | None() ->
-          profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
-          BuildRunner.runFromPaths(context, config.buildModules, profiles, opts)
-        }
-      );
-      trace("declbuild");
-      Some(res)
-    } catch {
-    | err @ BuildPlan.Error _ ->
-      throw SkipError.CompileFailureException{
-        message => `${err.getMessage()}\n`,
-      }
-    | err @ BuildDescriptor.Error _ ->
-      throw SkipError.CompileFailureException{
-        message => `${err.getMessage()}\n`,
-      }
-    | err @ BuildProfiles.Error _ ->
-      throw SkipError.CompileFailureException{
-        message => `${err.getMessage()}\n`,
-      }
-    | err @ BuildGraph.Error _ ->
-      throw SkipError.CompileFailureException{
-        message => `${err.getMessage()}\n`,
-      }
-    | err @ BuildRunner.Error _ ->
-      throw SkipError.CompileFailureException{
-        message => `${err.getMessage()}\n`,
-      }
-    | exn -> throw exn
-    }
-  } else {
-    None()
-  };
-  effectiveConfig = planOpt match {
-  | None() -> config
-  | Some(plan) ->
-    config with {
-      preambles => config.preambles.concat(plan.preambles),
-      static_libraries => config.static_libraries.concat(plan.objectFiles),
-      link_args => config.link_args.concat(plan.linkArgs),
-    }
-  };
+  (effectiveConfig, planOpt) = runCompilerPhase("next/declbuild", () ->
+    BuildRunner.prepareCompile(context, config)
+  );
+  if (planOpt.isSome()) trace("declbuild");
   declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
   declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
   // As getOrInitializeBackend: package environment directories may be new.
@@ -617,17 +563,7 @@ fun compile(
     trace("link")
   };
   // Emit atomic manifests only after a fully successful build.
-  planOpt.each(plan -> {
-    effectiveConfig.manifestPath.each(path ->
-      BuildManifest.writeAtomic(path, plan.manifest.toJson())
-    );
-    effectiveConfig.compileCommandsPath.each(path ->
-      BuildManifest.writeAtomic(
-        path,
-        BuildManifest.compileCommandsToJson(plan.compileCommands),
-      )
-    )
-  })
+  BuildRunner.writeManifests(effectiveConfig, planOpt)
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice

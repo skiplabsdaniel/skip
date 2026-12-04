@@ -267,15 +267,6 @@ fun main(): void {
   };
   // After the context initialization: --init starts from an empty context,
   // --data reopens the persisted one.
-  if (
-    !config.incrementalBackend &&
-    (config.buildPlan.isSome() || !config.buildModules.isEmpty())
-  ) {
-    print_error(
-      "--plan and --module require the reactive incremental backend; drop --no-incremental-backend.\n",
-    );
-    skipExit(2)
-  };
   if (config.incrementalBackend) {
     batchManifest match {
     | Some(manifest) ->

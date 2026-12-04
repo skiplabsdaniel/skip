@@ -1577,4 +1577,64 @@ fun runFromPaths(
   runPlan(context, plan, options)
 }
 
+// Shared driver helper used by ReactivePipeline, compile.sk
+// (--no-incremental-backend), and ReleaseBuild.sk (--one-shot).
+fun prepareCompile(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): (Config.Config, ?BuildResult) {
+  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
+  if (!hasDeclBuild) return (config, None());
+  res = try {
+    objDir = `${config.output}.declbuild`;
+    opts = BuildOptions(config.target, objDir, config.buildRoot){
+      release => config.release,
+      optLevel => config.optLevel,
+      debugInfo => config.debugInfo,
+      pic => config.emit == "cdylib",
+      verbose => config.verbose,
+      skcVersion => #env ("SKARGO_PKG_VERSION"),
+    };
+    config.buildPlan match {
+    | Some(planPath) -> runPlan(context, BuildPlan.parseFile(planPath), opts)
+    | None() ->
+      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
+      runFromPaths(context, config.buildModules, profiles, opts)
+    }
+  } catch {
+  | err @ BuildPlan.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildDescriptor.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildProfiles.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildGraph.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | exn -> throw exn
+  };
+  effectiveConfig = config with {
+    preambles => config.preambles.concat(res.preambles),
+    static_libraries => config.static_libraries.concat(res.objectFiles),
+    link_args => config.link_args.concat(res.linkArgs),
+  };
+  (effectiveConfig, Some(res))
+}
+
+// Emits atomic external.info and compile_commands.json after a successful build.
+fun writeManifests(config: Config.Config, planOpt: ?BuildResult): void {
+  planOpt.each(plan -> {
+    config.manifestPath.each(path ->
+      BuildManifest.writeAtomic(path, plan.manifest.toJson())
+    );
+    config.compileCommandsPath.each(path ->
+      BuildManifest.writeAtomic(
+        path,
+        BuildManifest.compileCommandsToJson(plan.compileCommands),
+      )
+    )
+  })
+}
+
 module end;

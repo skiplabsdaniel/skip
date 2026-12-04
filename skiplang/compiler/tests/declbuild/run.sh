@@ -237,11 +237,10 @@ printf '88\n' > "$TMP/ext/src/val.txt"
 "$SKC" --data "$TMP/out/plan.db" --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp"
 test "$("$TMP/out/papp")" = "so=88"
 
-echo "8) Negative test: --no-incremental-backend --plan is rejected..."
-if "$SKC" --no-incremental-backend --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -o "$TMP/out/papp2" 2>"$TMP/out/noinc.err"; then
-  echo "FAIL: expected --no-incremental-backend --plan to fail" >&2
-  exit 1
-fi
-grep -q "require the reactive incremental backend" "$TMP/out/noinc.err"
+echo "8) --no-incremental-backend and --one-shot also work with --plan..."
+"$SKC" --no-incremental-backend --init "$TMP/out/seq.db" --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp_seq"
+test "$("$TMP/out/papp_seq")" = "so=88"
+"$SKC" --one-shot --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp_oneshot"
+test "$("$TMP/out/papp_oneshot")" = "so=88"
 
 echo "ALL 8 DECLBUILD E2E CHECKS PASSED"
