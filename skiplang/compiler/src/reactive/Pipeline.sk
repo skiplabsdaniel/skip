@@ -485,7 +485,6 @@ fun compile(
   // the same SKStore Context (one state.db, zero per-module .sklib).
   planOpt: ?BuildRunner.BuildPlan = if (!config.buildModules.isEmpty()) {
     try {
-      descriptors = config.buildModules.map(BuildDescriptor.parseFile);
       profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
       objDir = `${config.output}.declbuild`;
       opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
@@ -497,7 +496,7 @@ fun compile(
         skcVersion => #env ("SKARGO_PKG_VERSION"),
       };
       plan = runCompilerPhase("next/declbuild", () ->
-        BuildRunner.run(context, descriptors, profiles, opts)
+        BuildRunner.runFromPaths(context, config.buildModules, profiles, opts)
       );
       trace("declbuild");
       Some(plan)

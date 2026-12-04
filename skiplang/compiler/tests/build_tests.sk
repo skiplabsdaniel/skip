@@ -540,10 +540,15 @@ export-include = ["inc"]
 `,
   );
 
-  // App module with a C source including helper.h + a binary resource.
+  // App module with two C sources (only calc.c includes helper.h; other.c is
+  // independent) + a binary resource.
   FileSystem.writeTextFile(
     Path.join(appDir, "src/calc.c"),
     "#include \"helper.h\"\nint calc_value(void) { return HELPER_VAL + 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/other.c"),
+    "int other_value(void) { return 7; }\n",
   );
   FileSystem.writeTextFile(Path.join(appDir, "res/data.bin"), "HELLO");
   FileSystem.writeTextFile(
@@ -564,9 +569,9 @@ files = ["res/data.bin"]
 `,
   );
 
-  descs = Array[
-    BuildDescriptor.parseFile(Path.join(depDir, "build.toml")),
-    BuildDescriptor.parseFile(Path.join(appDir, "build.toml")),
+  descPaths = Array[
+    Path.join(depDir, "build.toml"),
+    Path.join(appDir, "build.toml"),
   ];
   profiles = BuildProfiles.Profiles::builtins();
   target = System.subprocess(Array["llvm-config", "--host-target"])
@@ -576,14 +581,14 @@ files = ["res/data.bin"]
 
   ctx = SKStore.Context::mcreate{};
 
-  // 1st run (cold): compiles 1 C unit + 1 resource.
-  plan1 = BuildRunner.run(ctx, descs, profiles, opts);
-  T.expectEq(plan1.recompiledCUnits, 1);
+  // 1st run (cold): compiles 2 C units + 1 resource in parallel via SKStore.
+  plan1 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan1.recompiledCUnits, 2);
   T.expectEq(plan1.skippedCUnits, 0);
   T.expectEq(plan1.recompiledResources, 1);
   T.expectEq(plan1.skippedResources, 0);
-  T.expectEq(plan1.objectFiles.size(), 2);
-  T.expectEq(plan1.compileCommands.size(), 1);
+  T.expectEq(plan1.objectFiles.size(), 3);
+  T.expectEq(plan1.compileCommands.size(), 2);
   T.expectTrue(
     plan1.manifest.modules.any(m ->
       m.name == "app" && m.headers.contains(Path.join(depDir, "inc/helper.h"))
@@ -601,24 +606,64 @@ files = ["res/data.bin"]
   T.expectTrue(FileSystem.exists(manifestPath));
   T.expectTrue(FileSystem.exists(ccPath));
 
-  // 2nd run (no changes): skips BOTH the C unit and the resource (0 rebuilds!).
-  plan2 = BuildRunner.run(ctx, descs, profiles, opts);
+  // 2nd run (no changes): SKStore skips ALL C units and resources (0 rebuilds!).
+  plan2 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
   T.expectEq(plan2.recompiledCUnits, 0);
-  T.expectEq(plan2.skippedCUnits, 1);
+  T.expectEq(plan2.skippedCUnits, 2);
   T.expectEq(plan2.recompiledResources, 0);
   T.expectEq(plan2.skippedResources, 1);
 
-  // 3rd run (edit exported transitive header in `dep`): rebuilds C unit ONLY,
-  // skips unchanged resource!
+  // 3rd run (edit exported header body in `dep`): SKStore invalidates ONLY
+  // calc.c (other.c and the resource stay untouched!).
   FileSystem.writeTextFile(
     Path.join(depDir, "inc/helper.h"),
     "#define HELPER_VAL 99\n",
   );
-  plan3 = BuildRunner.run(ctx, descs, profiles, opts);
+  plan3 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
   T.expectEq(plan3.recompiledCUnits, 1);
-  T.expectEq(plan3.skippedCUnits, 0);
+  T.expectEq(plan3.skippedCUnits, 1);
   T.expectEq(plan3.recompiledResources, 0);
   T.expectEq(plan3.skippedResources, 1);
+
+  // 4th run (add brand-new transitive header `nested.h` via helper.h):
+  // SKStore discovers and tracks nested.h automatically.
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/nested.h"),
+    "#define NESTED_ADD 5\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#include \"nested.h\"\n#define HELPER_VAL (99 + NESTED_ADD)\n",
+  );
+  plan4 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan4.recompiledCUnits, 1);
+  T.expectEq(plan4.skippedCUnits, 1);
+  T.expectEq(plan4.recompiledResources, 0);
+  T.expectEq(plan4.skippedResources, 1);
+  T.expectTrue(
+    plan4.manifest.modules.any(m ->
+      m.name == "app" && m.headers.contains(Path.join(depDir, "inc/nested.h"))
+    ),
+  );
+
+  // 5th run (edit the newly discovered transitive header nested.h):
+  // SKStore invalidates ONLY calc.c!
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/nested.h"),
+    "#define NESTED_ADD 10\n",
+  );
+  plan5 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan5.recompiledCUnits, 1);
+  T.expectEq(plan5.skippedCUnits, 1);
+  T.expectEq(plan5.recompiledResources, 0);
+  T.expectEq(plan5.skippedResources, 1);
+
+  // 6th run (delete one compiled .o on disk): refresh invalidates ONLY that .o!
+  removedObj = plan5.objectFiles[0];
+  _ = System.subprocess(Array["rm", "-f", removedObj]);
+  plan6 = BuildRunner.runFromPaths(ctx, descPaths, profiles, opts);
+  T.expectEq(plan6.recompiledCUnits + plan6.recompiledResources, 1);
+  T.expectTrue(FileSystem.exists(removedObj));
 
   // Clean up scratch directory.
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
