@@ -450,6 +450,180 @@ fun testHeaderScanTransitiveCyclesMacrosAndHybridUnion(): void {
   T.expectTrue(merged.contains("/repo/mod/inc/cfg.h"))
 }
 
+fun testResourceLlvmIrAndManifestJson(): void {
+  T.expectEq(
+    BuildResources.symbolName("resources/textures/steel.rgba"),
+    "resources_textures_steel_rgba",
+  );
+  T.expectEq(BuildResources.symbolName("0_lead.bin"), "_0_lead_bin");
+  ir = BuildResources.emitResourceLlvmIr(
+    "res_demo",
+    Array[UInt8::truncate(65), UInt8::truncate(0), UInt8::truncate(255)],
+    "aarch64-unknown-linux-gnu",
+  );
+  T.expectTrue(ir.contains("@res_demo = constant [3 x i8] c\"A\\00\\FF\""));
+  T.expectTrue(ir.contains("@res_demo_len = constant i32 3"));
+
+  verIr1 = BuildResources.emitVersionSymbolLlvmIr(
+    "SKIP_get_version",
+    "blake3:abc123",
+    "wasm32-unknown-unknown",
+  );
+  verIr2 = BuildResources.emitVersionSymbolLlvmIr(
+    "SKIP_get_version",
+    "blake3:abc123",
+    "wasm32-unknown-unknown",
+  );
+  T.expectEq(verIr1, verIr2);
+  T.expectTrue(verIr1.contains("define i32 @SKIP_get_version()"));
+
+  manifest = BuildManifest.Manifest(
+    BuildManifest.ToolchainInfo(
+      "0.11.0",
+      "clang",
+      "clang 20",
+      "aarch64-unknown-linux-gnu",
+      "blake3:tc",
+    ),
+    Array[
+      BuildManifest.ModuleManifest(
+        "foo",
+        "blake3:m1",
+        Array["bar"],
+        Array[BuildManifest.ArtifactEntry("/out/foo.o", "blake3:a1")],
+        Array["/repo/foo/inc/a.h"],
+        Array["res/icon.bin"],
+      ),
+    ],
+    Array["foo: main.c:12: unresolved macro include 'M'"],
+  );
+  json = manifest.toJson();
+  T.expectTrue(json.contains("\"toolchain\""));
+  T.expectTrue(json.contains("\"foo\""));
+  T.expectTrue(json.contains("\"warnings\""));
+  ccJson = BuildManifest.compileCommandsToJson(
+    Array[
+      BuildManifest.CompileCommand(
+        "/repo/foo",
+        "/repo/foo/src/a.c",
+        "/out/a.o",
+        Array["clang", "-c", "/repo/foo/src/a.c", "-o", "/out/a.o"],
+      ),
+    ],
+  );
+  T.expectTrue(ccJson.contains("\"arguments\""))
+}
+
+fun testRunnerIncrementalCAndResourceBuild(): void {
+  tmpRoot = `/tmp/opencode/skc_declbuild_test_${Time.time_ns()}`;
+  depDir = Path.join(tmpRoot, "dep");
+  appDir = Path.join(tmpRoot, "app");
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(Path.join(depDir, "inc"));
+  BuildManifest.ensureDir(Path.join(appDir, "src"));
+  BuildManifest.ensureDir(Path.join(appDir, "res"));
+
+  // Dependency module exporting a header.
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#define HELPER_VAL 41\n",
+  );
+  FileSystem.writeTextFile(
+    Path.join(depDir, "build.toml"),
+    `[module]
+name = "dep"
+
+[[c]]
+name = "dep_headers"
+target = "native"
+export-include = ["inc"]
+`,
+  );
+
+  // App module with a C source including helper.h + a binary resource.
+  FileSystem.writeTextFile(
+    Path.join(appDir, "src/calc.c"),
+    "#include \"helper.h\"\nint calc_value(void) { return HELPER_VAL + 1; }\n",
+  );
+  FileSystem.writeTextFile(Path.join(appDir, "res/data.bin"), "HELLO");
+  FileSystem.writeTextFile(
+    Path.join(appDir, "build.toml"),
+    `[module]
+name = "app"
+deps = ["dep"]
+
+[[c]]
+name = "app_c"
+target = "native"
+sources = ["src/**/*.c"]
+flags = ["recommended-c", "pic"]
+
+[[resource]]
+target = "native"
+files = ["res/data.bin"]
+`,
+  );
+
+  descs = Array[
+    BuildDescriptor.parseFile(Path.join(depDir, "build.toml")),
+    BuildDescriptor.parseFile(Path.join(appDir, "build.toml")),
+  ];
+  profiles = BuildProfiles.Profiles::builtins();
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  opts = BuildRunner.BuildOptions(target, objDir, Some("app")){pic => true};
+
+  ctx = SKStore.Context::mcreate{};
+
+  // 1st run (cold): compiles 1 C unit + 1 resource.
+  plan1 = BuildRunner.run(ctx, descs, profiles, opts);
+  T.expectEq(plan1.recompiledCUnits, 1);
+  T.expectEq(plan1.skippedCUnits, 0);
+  T.expectEq(plan1.recompiledResources, 1);
+  T.expectEq(plan1.skippedResources, 0);
+  T.expectEq(plan1.objectFiles.size(), 2);
+  T.expectEq(plan1.compileCommands.size(), 1);
+  T.expectTrue(
+    plan1.manifest.modules.any(m ->
+      m.name == "app" && m.headers.contains(Path.join(depDir, "inc/helper.h"))
+    ),
+  );
+
+  // Write atomic manifests and check they exist on disk.
+  manifestPath = Path.join(tmpRoot, "external.info");
+  ccPath = Path.join(tmpRoot, "compile_commands.json");
+  BuildManifest.writeAtomic(manifestPath, plan1.manifest.toJson());
+  BuildManifest.writeAtomic(
+    ccPath,
+    BuildManifest.compileCommandsToJson(plan1.compileCommands),
+  );
+  T.expectTrue(FileSystem.exists(manifestPath));
+  T.expectTrue(FileSystem.exists(ccPath));
+
+  // 2nd run (no changes): skips BOTH the C unit and the resource (0 rebuilds!).
+  plan2 = BuildRunner.run(ctx, descs, profiles, opts);
+  T.expectEq(plan2.recompiledCUnits, 0);
+  T.expectEq(plan2.skippedCUnits, 1);
+  T.expectEq(plan2.recompiledResources, 0);
+  T.expectEq(plan2.skippedResources, 1);
+
+  // 3rd run (edit exported transitive header in `dep`): rebuilds C unit ONLY,
+  // skips unchanged resource!
+  FileSystem.writeTextFile(
+    Path.join(depDir, "inc/helper.h"),
+    "#define HELPER_VAL 99\n",
+  );
+  plan3 = BuildRunner.run(ctx, descs, profiles, opts);
+  T.expectEq(plan3.recompiledCUnits, 1);
+  T.expectEq(plan3.skippedCUnits, 0);
+  T.expectEq(plan3.recompiledResources, 0);
+  T.expectEq(plan3.skippedResources, 1);
+
+  // Clean up scratch directory.
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -474,6 +648,14 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "header_scan_transitive_cycles_macros_and_hybrid_union",
         func => () ~> testHeaderScanTransitiveCyclesMacrosAndHybridUnion(),
+      },
+      T.Test{
+        name => "resource_llvm_ir_and_manifest_json",
+        func => () ~> testResourceLlvmIrAndManifestJson(),
+      },
+      T.Test{
+        name => "runner_incremental_c_and_resource_build",
+        func => () ~> testRunnerIncrementalCAndResourceBuild(),
       },
     ],
   )

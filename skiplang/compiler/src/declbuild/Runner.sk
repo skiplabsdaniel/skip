@@ -1,0 +1,679 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Incremental declarative build runner backed directly by skc's single SKStore
+// Context (`state.db`). No secondary build DB and no per-module `.sklib`.
+
+module BuildRunner;
+
+class Error(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+// SKStore directory names inside skc's single state.db.
+const kFileHashDirName: SKStore.DirName = SKStore.DirName::create(
+  "/declbuild/fileHashes/",
+);
+const kCCacheDirName: SKStore.DirName = SKStore.DirName::create(
+  "/declbuild/cCache/",
+);
+const kResCacheDirName: SKStore.DirName = SKStore.DirName::create(
+  "/declbuild/resCache/",
+);
+
+class CachedFileHash(
+  size: Int,
+  recordedMtime: Int,
+  contentHash: String,
+) extends SKStore.File
+
+class CachedCUnit(
+  inputHash: String,
+  objPath: String,
+  objHash: String,
+  depfilePaths: Array<String>,
+  warnings: Array<String>,
+) extends SKStore.File
+
+class CachedResource(
+  inputHash: String,
+  objPath: String,
+  objHash: String,
+) extends SKStore.File
+
+class BuildOptions(
+  targetTriple: String,
+  objDir: String,
+  rootModule: ?String = None(),
+){
+  release: Bool = false,
+  optLevel: Int = 0,
+  debugInfo: Bool = false,
+  pic: Bool = false,
+  verbose: Bool = false,
+  skcVersion: String = "0.11.0",
+}
+
+class ModuleSkipInputs(
+  moduleName: String,
+  baseDir: String,
+  skipFiles: Array<String>,
+  envVars: Map<String, String>,
+) uses Equality
+
+class BuildPlan(
+  skipModules: Array<ModuleSkipInputs>,
+  preambles: Array<String>,
+  objectFiles: Array<String>,
+  linkArgs: Array<String>,
+  manifest: BuildManifest.Manifest,
+  compileCommands: Array<BuildManifest.CompileCommand>,
+  recompiledCUnits: Int,
+  skippedCUnits: Int,
+  recompiledResources: Int,
+  skippedResources: Int,
+)
+
+private fun ensureDirHandle<V: SKStore.File>(
+  context: mutable SKStore.Context,
+  dirName: SKStore.DirName,
+  valType: SKStore.File ~> V,
+): SKStore.EHandle<SKStore.SID, V> {
+  if (context.unsafeMaybeGetEagerDir(dirName).isNone()) {
+    context.mkdir(SKStore.SID::keyType, valType, dirName, Array[])
+  } else {
+    SKStore.EHandle(SKStore.SID::keyType, valType, dirName)
+  }
+}
+
+const kRacyMtime: Int = -1;
+const kRacyMtimeWindow: Int = 2;
+
+private fun recordedMtime(mtime: Int, now: Int): Int {
+  if (mtime >= now - kRacyMtimeWindow) kRacyMtime else mtime
+}
+
+private fun fileContentHash(
+  context: mutable SKStore.Context,
+  fileHashes: SKStore.EHandle<SKStore.SID, CachedFileHash>,
+  path: String,
+  now: Int,
+): String {
+  norm = Path.normalize(path);
+  key = SKStore.SID(norm);
+  stOpt = FileSystem.stat(norm);
+  stOpt match {
+  | Some(st) ->
+    recMtime = recordedMtime(st.mtime, now);
+    fileHashes.unsafeMaybeGet(context, key) match {
+    | Some(
+      cached,
+    ) if (
+      cached.size == st.size &&
+      cached.recordedMtime == recMtime &&
+      recMtime != kRacyMtime
+    ) ->
+      return cached.contentHash
+    | _ -> void
+    };
+    digest = BuildManifest.hashFileOnDisk(norm);
+    fileHashes.writeArray(
+      context,
+      key,
+      Array[CachedFileHash(st.size, recMtime, digest)],
+    );
+    digest
+  | None() -> throw Error(`Declared input file does not exist: ${norm}`)
+  }
+}
+
+private fun detectCompilerVersion(compiler: String): String {
+  p = System.subprocess(Array[compiler, "--version"]) match {
+  | Success(proc) if (proc.success()) -> proc
+  | _ -> return `${compiler} (unknown)`
+  };
+  p.stdout.split("\n").maybeFirst().default(compiler).trim()
+}
+
+private fun resolvePkgConfig(
+  libs: Array<String>,
+): (Array<String>, Array<String>) {
+  if (libs.isEmpty()) return (Array[], Array[]);
+  cflags = mutable Vector<String>[];
+  ldlibs = mutable Vector<String>[];
+  pC = System.subprocess(
+    Array["pkg-config", "--cflags"].concat(libs),
+  ).fromSuccess();
+  if (!pC.success()) {
+    throw Error(
+      `pkg-config --cflags failed for ${libs.join(" ")}: ${pC.stderr}`,
+    )
+  };
+  for (tok in pC.stdout.trim().split(" ")) {
+    if (!tok.isEmpty()) cflags.push(tok)
+  };
+  pL = System.subprocess(
+    Array["pkg-config", "--libs"].concat(libs),
+  ).fromSuccess();
+  if (!pL.success()) {
+    throw Error(`pkg-config --libs failed for ${libs.join(" ")}: ${pL.stderr}`)
+  };
+  for (tok in pL.stdout.trim().split(" ")) {
+    if (!tok.isEmpty()) ldlibs.push(tok)
+  };
+  (cflags.toArray(), ldlibs.toArray())
+}
+
+private fun detectGitCommitHash(baseDir: String): String {
+  p = System.subprocess(
+    Array["git", "-C", baseDir, "rev-parse", "--short", "HEAD"],
+  ) match {
+  | Success(proc) if (proc.success()) -> proc.stdout.trim()
+  | _ -> "unknown"
+  };
+  p
+}
+
+private fun sanitizeKey(s: String): String {
+  BuildResources.symbolName(s)
+}
+
+// Executes the declarative build plan inside `context` (skc's single state.db):
+// resolves modules, scans headers, incrementally compiles changed C/C++ and
+// resource objects, and returns everything skc needs to compile Skip + link.
+fun run(
+  context: mutable SKStore.Context,
+  descriptors: Array<BuildDescriptor.ModuleDescriptor>,
+  profiles: BuildProfiles.Profiles,
+  options: BuildOptions,
+): BuildPlan {
+  now = Time.time();
+  fileHashes = ensureDirHandle(context, kFileHashDirName, CachedFileHash::type);
+  cCache = ensureDirHandle(context, kCCacheDirName, CachedCUnit::type);
+  resCache = ensureDirHandle(context, kResCacheDirName, CachedResource::type);
+
+  graph = BuildGraph.ModuleGraph::build(descriptors, options.targetTriple){
+    root => options.rootModule,
+  };
+
+  ccVersion = detectCompilerVersion("clang");
+  toolchainHash = BuildManifest.hashTaggedList(
+    "toolchain",
+    Array[options.skcVersion, ccVersion, options.targetTriple],
+  );
+  toolchainInfo = BuildManifest.ToolchainInfo(
+    options.skcVersion,
+    "clang",
+    ccVersion,
+    options.targetTriple,
+    toolchainHash,
+  );
+
+  cObjDir = Path.join(options.objDir, "c");
+  resObjDir = Path.join(options.objDir, "resources");
+  BuildManifest.ensureDir(cObjDir);
+  BuildManifest.ensureDir(resObjDir);
+
+  skipModules = mutable Vector<ModuleSkipInputs>[];
+  allPreambles = mutable Vector<String>[];
+  allObjects = mutable Vector<String>[];
+  allLinkArgs = mutable Vector<String>[];
+  allWarnings = mutable Vector<String>[];
+  allCompileCommands = mutable Vector<BuildManifest.CompileCommand>[];
+  moduleManifests = mutable Vector<BuildManifest.ModuleManifest>[];
+  moduleHashes = mutable Map<String, String>[];
+
+  scanCache = mutable UnorderedMap<String, BuildHeaderScan.ScanResult>[];
+  recompiledC = 0;
+  skippedC = 0;
+  recompiledRes = 0;
+  skippedRes = 0;
+
+  for (rm in graph.ordered) {
+    desc = rm.descriptor;
+    modHashInputs = mutable Vector<String>[toolchainHash];
+    for (dep in desc.deps) {
+      modHashInputs.push(`dep:${dep}:${moduleHashes[dep]}`)
+    };
+
+    // 1. Collect Skip sources (base + active target extra-sources).
+    skipPatterns = mutable Vector<String>[];
+    skipPatterns.extend(desc.sources);
+    activeTargets = desc.activeTargets(options.targetTriple);
+    for (t in activeTargets) {
+      skipPatterns.extend(t.extraSources);
+      for (pre in t.preambles) {
+        absPre = desc.resolvePath(pre);
+        allPreambles.push(absPre);
+        modHashInputs.push(
+          `preamble:${absPre}:${fileContentHash(
+            context,
+            fileHashes,
+            absPre,
+            now,
+          )}`,
+        )
+      };
+      for (arg in profiles.expandLinkGroups(t.linkGroups)) {
+        allLinkArgs.push(arg);
+        modHashInputs.push(`link:${arg}`)
+      }
+    };
+    skipFiles = BuildGraph.expandPatternsOnDisk(
+      desc.baseDir,
+      skipPatterns.toArray(),
+      Array[],
+    );
+    for (sf in skipFiles) {
+      modHashInputs.push(
+        `sk:${sf}:${fileContentHash(context, fileHashes, sf, now)}`,
+      )
+    };
+
+    // Per-module env vars (including deterministic git-commit-hash when requested).
+    envMap = desc.env.vars.clone();
+    if (desc.env.gitCommitHash) {
+      envMap.set("GIT_COMMIT_HASH", detectGitCommitHash(desc.baseDir))
+    };
+    for (k => v in envMap) modHashInputs.push(`env:${k}=${v}`);
+    skipModules.push(
+      ModuleSkipInputs(desc.name, desc.baseDir, skipFiles, envMap.chill()),
+    );
+
+    // 2. Compile active C/C++ units incrementally with header traversal + -MMD.
+    modArtifacts = mutable Vector<BuildManifest.ArtifactEntry>[];
+    modHeaders = mutable Vector<String>[];
+    modHeaderSet = mutable UnorderedSet<String>[];
+
+    for (unit in desc.activeCUnits(options.targetTriple)) {
+      ownIncludeDirs = unit.include.map(desc.resolvePath);
+      combinedIncludeDirs = mutable Vector<String>[];
+      incSeen = mutable UnorderedSet<String>[];
+      for (d in ownIncludeDirs) {
+        if (incSeen.maybeInsert(d)) combinedIncludeDirs.push(d)
+      };
+      for (d in rm.inheritedIncludeDirs) {
+        if (incSeen.maybeInsert(d)) combinedIncludeDirs.push(d)
+      };
+      expanded = profiles.expandCUnit(
+        unit,
+        options.targetTriple,
+        combinedIncludeDirs.toArray(),
+      ){
+        release => options.release,
+        optLevel => options.optLevel,
+        debugInfo => options.debugInfo,
+      };
+      (pkgCflags, pkgLibs) = resolvePkgConfig(unit.pkgConfig);
+      allLinkArgs.extend(expanded.linkArgs);
+      allLinkArgs.extend(pkgLibs);
+
+      unitDefinesMap = BuildHeaderScan.parseDefinesMap(expanded.defines);
+      cFiles = BuildGraph.expandPatternsOnDisk(
+        desc.baseDir,
+        unit.sources,
+        unit.exclude,
+      );
+
+      for (srcPath in cFiles) {
+        srcHash = fileContentHash(context, fileHashes, srcPath, now);
+        cacheKeyStr = `${desc.name}:${unit.name}:${srcPath}`;
+        cacheKey = SKStore.SID(cacheKeyStr);
+        prevOpt = cCache.unsafeMaybeGet(context, cacheKey);
+
+        resolved = BuildHeaderScan.resolveTransitive(
+          desc.name,
+          srcPath,
+          expanded.includeDirs,
+          ownIncludeDirs,
+          unitDefinesMap,
+          rm.generatedIncludeOwners,
+          FileSystem.exists,
+          FileSystem.readTextFile,
+          BuildHeaderScan.listHeadersOnDisk,
+          scanCache,
+        );
+        prevDepPaths = prevOpt.map(c -> c.depfilePaths).default(Array[]);
+        effectiveHeaders = BuildHeaderScan.mergeWithDepfile(
+          resolved,
+          prevDepPaths,
+          srcPath,
+        );
+        for (h in effectiveHeaders) {
+          if (modHeaderSet.maybeInsert(h)) modHeaders.push(h)
+        };
+
+        // Compute deterministic per-translation-unit content hash.
+        unitHashItems = mutable Vector<String>[
+          toolchainHash,
+          expanded.compiler,
+          srcPath,
+          srcHash,
+        ];
+        unitHashItems.extend(expanded.flags);
+        unitHashItems.extend(pkgCflags);
+        unitHashItems.extend(expanded.defines);
+        for (h in effectiveHeaders) {
+          if (FileSystem.exists(h)) {
+            unitHashItems.push(
+              `hdr:${h}:${fileContentHash(context, fileHashes, h, now)}`,
+            )
+          } else {
+            unitHashItems.push(`hdr-missing:${h}`)
+          }
+        };
+        inputHash = BuildManifest.hashTaggedList(
+          "c-unit",
+          unitHashItems.toArray(),
+        );
+
+        objBase = sanitizeKey(
+          `${desc.name}_${unit.name}_${Path.basename(srcPath)}_${inputHash
+            .stripPrefix("blake3:")
+            .take(8)}`,
+        );
+        objPath = Path.normalize(Path.join(cObjDir, `${objBase}.o`));
+        depPath = Path.normalize(Path.join(cObjDir, `${objBase}.d`));
+
+        argv = mutable Vector<String>[expanded.compiler];
+        argv.extend(expanded.flags);
+        argv.extend(pkgCflags);
+        if (options.pic && !expanded.flags.contains("-fPIC")) {
+          argv.push("-fPIC")
+        };
+        for (def in expanded.defines) argv.push(`-D${def}`);
+        for (incDir in expanded.includeDirs) argv.push(`-I${incDir}`);
+        argv.push("-MMD");
+        argv.push("-MF");
+        argv.push(depPath);
+        argv.push("-c");
+        argv.push(srcPath);
+        argv.push("-o");
+        argv.push(objPath);
+        argvArr = argv.toArray();
+        allCompileCommands.push(
+          BuildManifest.CompileCommand(desc.baseDir, srcPath, objPath, argvArr),
+        );
+
+        warnStrings = resolved.warnings.map(w -> w.toString());
+        allWarnings.extend(warnStrings);
+
+        isHit = prevOpt match {
+        | Some(
+          prev,
+        ) if (
+          prev.inputHash == inputHash &&
+          prev.objPath == objPath &&
+          FileSystem.exists(objPath)
+        ) ->
+          true
+        | _ -> false
+        };
+
+        (finalObjPath, finalObjHash) = if (isHit) {
+          !skippedC = skippedC + 1;
+          prev = prevOpt.fromSome();
+          (prev.objPath, prev.objHash)
+        } else {
+          !recompiledC = recompiledC + 1;
+          if (options.verbose) {
+            print_error(`[declbuild] ${argvArr.join(" ")}`)
+          };
+          p = System.subprocess(argvArr).fromSuccess();
+          if (!p.success()) {
+            throw Error(
+              `Failed to compile C/C++ unit '${srcPath}' (${desc.name}):\n${
+                p.stderr
+              }`,
+            )
+          };
+          newDeps = if (FileSystem.exists(depPath)) {
+            BuildDepfile.parse(FileSystem.readTextFile(depPath))
+          } else {
+            Array[]
+          };
+          objHash = BuildManifest.hashFileOnDisk(objPath);
+          cCache.writeArray(
+            context,
+            cacheKey,
+            Array[
+              CachedCUnit(inputHash, objPath, objHash, newDeps, warnStrings),
+            ],
+          );
+          (objPath, objHash)
+        };
+
+        allObjects.push(finalObjPath);
+        modArtifacts.push(
+          BuildManifest.ArtifactEntry(finalObjPath, finalObjHash),
+        );
+        modHashInputs.push(`cobj:${srcPath}:${finalObjHash}`)
+      }
+    };
+
+    // 3. Embed binary resources directly via LLVM IR -> .o (incremental).
+    modResources = mutable Vector<String>[];
+    for (resDesc in desc.activeResources(options.targetTriple)) {
+      resFiles = BuildGraph.expandPatternsOnDisk(
+        desc.baseDir,
+        resDesc.files,
+        Array[],
+      );
+      for (absRes in resFiles) {
+        normBase = Path.normalize(desc.baseDir);
+        prefix = if (normBase.endsWith("/")) normBase else normBase + "/";
+        relRes = if (absRes.startsWith(prefix)) {
+          absRes.stripPrefix(prefix)
+        } else {
+          Path.basename(absRes)
+        };
+        modResources.push(relRes);
+        sym = BuildResources.symbolName(relRes);
+        resContentHash = fileContentHash(context, fileHashes, absRes, now);
+        resInputHash = BuildManifest.hashTaggedList(
+          "resource",
+          Array[toolchainHash, sym, resContentHash, options.targetTriple],
+        );
+        resKey = SKStore.SID(`${desc.name}:${relRes}`);
+        prevRes = resCache.unsafeMaybeGet(context, resKey);
+        resObjPath = Path.normalize(
+          Path.join(
+            resObjDir,
+            `${sanitizeKey(`${desc.name}_${sym}`)}_${resInputHash
+              .stripPrefix("blake3:")
+              .take(8)}.o`,
+          ),
+        );
+
+        resHit = prevRes match {
+        | Some(
+          prev,
+        ) if (
+          prev.inputHash == resInputHash &&
+          prev.objPath == resObjPath &&
+          FileSystem.exists(resObjPath)
+        ) ->
+          true
+        | _ -> false
+        };
+
+        (finalResObj, finalResHash) = if (resHit) {
+          !skippedRes = skippedRes + 1;
+          prev = prevRes.fromSome();
+          (prev.objPath, prev.objHash)
+        } else {
+          !recompiledRes = recompiledRes + 1;
+          llPath = Path.normalize(
+            Path.join(
+              resObjDir,
+              `${sanitizeKey(`${desc.name}_${sym}`)}_${resInputHash
+                .stripPrefix("blake3:")
+                .take(8)}.ll`,
+            ),
+          );
+          irText = BuildResources.emitResourceLlvmIr(
+            sym,
+            BuildManifest.readBytesOnDisk(absRes),
+            options.targetTriple,
+          );
+          FileSystem.writeTextFile(llPath, irText);
+          clangArgs = Array[
+            "clang",
+            `--target=${options.targetTriple}`,
+            "-Wno-override-module",
+            "-c",
+            llPath,
+            "-o",
+            resObjPath,
+          ];
+          p = System.subprocess(clangArgs).fromSuccess();
+          if (!p.success()) {
+            throw Error(
+              `Failed to compile resource '${absRes}' (${desc.name}):\n${
+                p.stderr
+              }`,
+            )
+          };
+          objHash = BuildManifest.hashFileOnDisk(resObjPath);
+          resCache.writeArray(
+            context,
+            resKey,
+            Array[CachedResource(resInputHash, resObjPath, objHash)],
+          );
+          (resObjPath, objHash)
+        };
+
+        allObjects.push(finalResObj);
+        modArtifacts.push(
+          BuildManifest.ArtifactEntry(finalResObj, finalResHash),
+        );
+        modHashInputs.push(`res:${relRes}:${finalResHash}`)
+      }
+    };
+
+    // 4. Deterministic wasm version symbol if requested (replaces Time.time_ms()).
+    modHash = BuildManifest.hashTaggedList(
+      `module:${desc.name}`,
+      modHashInputs.toArray(),
+    );
+    for (t in activeTargets) {
+      t.wasmVersionSymbol.each(sym -> {
+        verKey = SKStore.SID(`${desc.name}:wasm-version:${sym}`);
+        verInputHash = BuildManifest.hashTaggedList(
+          "wasm-version",
+          Array[toolchainHash, sym, modHash],
+        );
+        verObjPath = Path.normalize(
+          Path.join(
+            resObjDir,
+            `${sanitizeKey(`${desc.name}_${sym}`)}_${verInputHash
+              .stripPrefix("blake3:")
+              .take(8)}.o`,
+          ),
+        );
+        prevVer = resCache.unsafeMaybeGet(context, verKey);
+        verHit = prevVer match {
+        | Some(
+          prev,
+        ) if (
+          prev.inputHash == verInputHash &&
+          prev.objPath == verObjPath &&
+          FileSystem.exists(verObjPath)
+        ) ->
+          true
+        | _ -> false
+        };
+        (finalVerObj, finalVerHash) = if (verHit) {
+          !skippedRes = skippedRes + 1;
+          prev = prevVer.fromSome();
+          (prev.objPath, prev.objHash)
+        } else {
+          !recompiledRes = recompiledRes + 1;
+          llPath = Path.normalize(
+            Path.join(
+              resObjDir,
+              `${sanitizeKey(`${desc.name}_${sym}`)}_${verInputHash
+                .stripPrefix("blake3:")
+                .take(8)}.ll`,
+            ),
+          );
+          irText = BuildResources.emitVersionSymbolLlvmIr(
+            sym,
+            modHash,
+            options.targetTriple,
+          );
+          FileSystem.writeTextFile(llPath, irText);
+          clangArgs = Array[
+            "clang",
+            `--target=${options.targetTriple}`,
+            "-Wno-override-module",
+            "-c",
+            llPath,
+            "-o",
+            verObjPath,
+          ];
+          p = System.subprocess(clangArgs).fromSuccess();
+          if (!p.success()) {
+            throw Error(
+              `Failed to compile version symbol '${sym}' (${desc.name}):\n${
+                p.stderr
+              }`,
+            )
+          };
+          objHash = BuildManifest.hashFileOnDisk(verObjPath);
+          resCache.writeArray(
+            context,
+            verKey,
+            Array[CachedResource(verInputHash, verObjPath, objHash)],
+          );
+          (verObjPath, objHash)
+        };
+        allObjects.push(finalVerObj);
+        modArtifacts.push(
+          BuildManifest.ArtifactEntry(finalVerObj, finalVerHash),
+        )
+      })
+    };
+
+    moduleHashes.set(desc.name, modHash);
+    modHeaders.sort();
+    modResources.sort();
+    moduleManifests.push(
+      BuildManifest.ModuleManifest(
+        desc.name,
+        modHash,
+        desc.deps,
+        modArtifacts.toArray(),
+        modHeaders.toArray(),
+        modResources.toArray(),
+      ),
+    )
+  };
+
+  manifest = BuildManifest.Manifest(
+    toolchainInfo,
+    moduleManifests.toArray(),
+    allWarnings.toArray(),
+  );
+
+  BuildPlan(
+    skipModules.toArray(),
+    allPreambles.toArray(),
+    allObjects.toArray(),
+    allLinkArgs.toArray(),
+    manifest,
+    allCompileCommands.toArray(),
+    recompiledC,
+    skippedC,
+    recompiledRes,
+    skippedRes,
+  )
+}
+
+module end;
