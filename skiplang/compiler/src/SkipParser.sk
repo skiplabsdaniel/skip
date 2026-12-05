@@ -3531,7 +3531,9 @@ mutable class SkipParser{
       } else {
         identifier
       }
-    | TokenKind.TYPE_IDENTIFIER() -> this.parseTypeNameExpression()
+    | TokenKind.MACRO_TYPE_IDENTIFIER()
+    | TokenKind.TYPE_IDENTIFIER() ->
+      this.parseTypeNameExpression()
     | TokenKind.TRUE() -> this.parseLiteral()
     | TokenKind.FALSE() -> this.parseLiteral()
     | TokenKind.STRING_LITERAL() -> this.parseLiteral()
@@ -4990,6 +4992,7 @@ mutable class SkipParser{
     | TokenKind.PERIOD()
     | TokenKind.NONTYPE_IDENTIFIER()
     | TokenKind.TYPE_IDENTIFIER()
+    | TokenKind.MACRO_TYPE_IDENTIFIER()
     | TokenKind.MACRO_NONTYPE_IDENTIFIER()
     | TokenKind.TRUE()
     | TokenKind.FALSE()
