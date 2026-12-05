@@ -38,6 +38,17 @@ declare void @__cxa_end_catch()
 ; uses 4-byte minimum alignment, so returned pointers are align 4 (not align 8).
 declare noalias align 4 ptr @SKIP_Obstack_alloc(i32) allocsize(0) memory(inaccessiblemem: readwrite) nofree
 declare noalias align 4 ptr @SKIP_Obstack_calloc(i32) allocsize(0) memory(inaccessiblemem: readwrite) nofree
+declare noalias align 4 ptr @SKIP_gc_alloc_scan(i32) allocsize(0)
+declare noalias align 4 ptr @SKIP_gc_alloc_noscan(i32) allocsize(0)
+declare noalias align 4 ptr @SKIP_gc_calloc_scan(i32) allocsize(0)
+declare noalias align 4 ptr @SKIP_gc_calloc_noscan(i32) allocsize(0)
+declare void @SKIP_gc_push_frame(ptr, i32) nounwind willreturn
+declare void @SKIP_gc_pop_frame(ptr) nounwind willreturn
+declare ptr @SKIP_gc_get_frame() nounwind willreturn
+declare void @SKIP_gc_restore_frame(ptr) nounwind willreturn
+declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
+declare void @SKIP_gc_enable() nounwind willreturn
+declare void @SKIP_gc_collect()
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void

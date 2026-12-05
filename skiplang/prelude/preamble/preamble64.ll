@@ -47,6 +47,17 @@ define void @SKIP_awaitableThrow(ptr, ptr) {
 
 declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
 declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
+declare noalias align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_scan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_noscan(i64) allocsize(0)
+declare void @SKIP_gc_push_frame(ptr, i32) nounwind willreturn
+declare void @SKIP_gc_pop_frame(ptr) nounwind willreturn
+declare ptr @SKIP_gc_get_frame() nounwind willreturn
+declare void @SKIP_gc_restore_frame(ptr) nounwind willreturn
+declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
+declare void @SKIP_gc_enable() nounwind willreturn
+declare void @SKIP_gc_collect()
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void
@@ -107,6 +118,7 @@ declare void @SKIP_saveExn(ptr) nounwind willreturn memory(write, argmem: none) 
 
 define void @SKIP_etry(ptr %f.0, ptr %onError.1) unnamed_addr uwtable personality ptr @__gxx_personality_v0 {
 b0.entry:
+  %gcframe.saved = call ptr @SKIP_gc_get_frame()
   %r20 = getelementptr inbounds i8, ptr %f.0, i64 -8
   %r2 = load ptr, ptr %r20, align 8
   %r22 = getelementptr inbounds i8, ptr %r2, i64 0
@@ -122,6 +134,7 @@ b1.rawcatch_5:
 no_catch.30:
   resume { ptr, i32 } %excpair.25
 catch.29:
+  call void @SKIP_gc_restore_frame(ptr %gcframe.saved)
   %r31 = extractvalue { ptr, i32 } %excpair.25, 0
   %cpp_exc.32 = tail call ptr @__cxa_begin_catch(ptr %r31) nounwind
   %exc_field_addr1.33 = getelementptr inbounds i8, ptr %cpp_exc.32, i64 8
