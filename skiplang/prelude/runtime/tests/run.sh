@@ -126,6 +126,11 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/blobs-dedup"
 "$runtime_test_dir/blobs-dedup"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_segments_reclaim.c" \
+  -o "$runtime_test_dir/segments-reclaim"
+"$runtime_test_dir/segments-reclaim"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \

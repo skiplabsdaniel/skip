@@ -35,7 +35,7 @@ int main(void) {
   sk_create_mapping(NULL, DEFAULT_CAPACITY);
   if (ginfo->end <= ginfo->head ||
       (size_t)(ginfo->end - ginfo->head) <
-          DEFAULT_CAPACITY - 2 * sizeof(file_mapping_t))
+          DEFAULT_CAPACITY - 2 * SK_SEG_SIZE)
     return 6;
 
   // File-backed heap: the VA mapping spans the full capacity up front, while
@@ -161,6 +161,10 @@ int main(void) {
   strcat(lock_path, ".lock");
   unlink(lock_path);
 #endif
+  char blobs_path[sizeof(dir) + 12];
+  strcpy(blobs_path, path);
+  strcat(blobs_path, ".blobs");
+  unlink(blobs_path);
   unlink(path);
   rmdir(dir);
 

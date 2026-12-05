@@ -376,10 +376,6 @@ Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,
                                 Contexts resolved_contexts, uint32_t sync);
 uint32_t SKIP_has_fork_context(Contexts, Fork);
 
-#ifdef SKIP64
-void sk_add_ftable(void* ptr, size_t size);
-void* sk_get_ftable(size_t size);
-#endif
 void sk_global_lock();
 void sk_global_unlock();
 void sk_incr_ref_count(void*);
