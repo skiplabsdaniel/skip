@@ -39,9 +39,12 @@
 #ifdef __APPLE__
 // macOS refuses fixed mappings below 0x7000000000 with EPERM.
 #define BOTTOM_ADDR ((void*)0x0000010000000000)
+#define BLOBS_BOTTOM_ADDR ((void*)0x0000020000000000)
 #else
 #define BOTTOM_ADDR ((void*)0x0000001000000000)
+#define BLOBS_BOTTOM_ADDR ((void*)0x0000010000000000)
 #endif
+#define BLOBS_INITIAL_CAPACITY (1024L * 1024L * 4L)
 #define FTABLE_SIZE 512
 _Static_assert(SK_ALLOC_SLOT_COUNT <= FTABLE_SIZE,
                "persistent free table too small");
@@ -64,6 +67,7 @@ size_t* capacity = NULL;
 // smaller) and grows via ftruncate on demand; ginfo->end tracks the current
 // file-backed limit.
 static int sk_data_fd = -1;
+static int sk_blobs_fd = -1;
 
 /*****************************************************************************/
 /* Gensym. */
@@ -102,6 +106,21 @@ typedef struct ginfo {
 } ginfo_t;
 
 ginfo_t* ginfo = NULL;
+
+typedef struct binfo {
+  void* ftable[FTABLE_SIZE];
+  char* head;
+  char* end;
+  size_t total_palloc_size;
+  char** str_tab;
+  size_t str_tab_cap;
+  size_t str_tab_len;
+  size_t str_tab_bytes;
+} binfo_t;
+
+static binfo_t* binfo = NULL;
+static char* blobs_base = NULL;
+static size_t* blobs_capacity = NULL;
 
 /*****************************************************************************/
 /* Global locking. */
@@ -594,15 +613,18 @@ void sk_commit(Contexts new_root, uint32_t sync) {
     return;
   }
 
-  // First flush the allocated prefix [BOTTOM_ADDR, ginfo->head) so all newly
-  // written persistent objects and metadata hit disk before the root pointer
-  // is updated, without scanning unused pages in [ginfo->head, ginfo->end).
-  // Then update ginfo->contexts and flush only through it.
+  // First flush the allocated prefixes in both the binary blob mapping and
+  // the pointer graph mapping so all newly written persistent objects hit disk
+  // before the root pointer is updated.
   size_t used_len = (size_t)(ginfo->head - (char*)BOTTOM_ADDR);
   size_t root_len =
       (size_t)((char*)(&ginfo->contexts + 1) - (char*)BOTTOM_ADDR);
   __sync_synchronize();
   if (sync) {
+    if (binfo != NULL && blobs_base != NULL) {
+      size_t blobs_used = (size_t)(binfo->head - blobs_base);
+      msync(blobs_base, blobs_used, MS_SYNC);
+    }
     msync(BOTTOM_ADDR, used_len, MS_SYNC);
   }
   sk_contexts_set_unsafe(new_root);
@@ -623,15 +645,25 @@ typedef struct file_mapping file_mapping_t;
 // derives it from the linked contents, so it is stable when the same inputs
 // are rebuilt (e.g. in a fresh checkout) and changes with any change to code,
 // runtime, layouts, flags or toolchain (#1606).
-#define SK_MAPPING_MAGIC 0x31504d4e504b53ULL  // "SKPNMP1" (little-endian)
+#define SK_MAPPING_MAGIC 0x32504d4e504b53ULL  // "SKPNMP2" (little-endian)
+#define SK_BLOBS_MAGIC 0x31424c42504b53ULL    // "SKPBLB1" (little-endian)
 #define SK_BUILD_ID_MAX 64
 
 typedef struct {
   uint64_t magic;
   file_mapping_t* bottom_addr;
+  uint64_t db_nonce;
   uint32_t build_id_size;
   unsigned char build_id[SK_BUILD_ID_MAX];
 } file_mapping_header_t;
+
+typedef struct blob_mapping {
+  uint64_t magic;
+  uint64_t db_nonce;
+  void* bottom_addr;
+  size_t capacity;
+  binfo_t binfo_data;
+} blob_mapping_t;
 
 struct file_mapping {
   file_mapping_header_t header;
@@ -792,6 +824,157 @@ static int sk_grow_mapping(size_t size) {
   return 1;
 }
 
+static uint64_t sk_generate_nonce(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  uint64_t x = ((uint64_t)tv.tv_sec << 20) ^ (uint64_t)tv.tv_usec ^
+               ((uint64_t)getpid() << 32) ^ (uintptr_t)&tv;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  return x == 0 ? 1 : x;
+}
+
+static char* sk_blobs_path(const char* fileName) {
+  size_t len = strlen(fileName);
+  char* out = (char*)malloc(len + 7);
+  if (out == NULL) {
+    fprintf(stderr, "Error: out of memory allocating blobs path\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  memcpy(out, fileName, len);
+  memcpy(out + len, ".blobs", 7);
+  return out;
+}
+
+static int sk_grow_blob_mapping(size_t size) {
+  if (ginfo->fileName == NULL || binfo == NULL || sk_blobs_fd < 0) return 0;
+  char* base = blobs_base;
+  size_t cap = *blobs_capacity;
+  size_t current = (size_t)(binfo->end - base);
+  if (current >= cap) return 0;
+  size_t used = (size_t)(binfo->head - base);
+  if (size >= SIZE_MAX - used) return 0;
+  size_t needed = used + size + 1;
+  if (needed > cap) return 0;
+  size_t target = (current <= cap / 2) ? current * 2 : cap;
+  if (target < needed) target = needed;
+  if (target > cap) target = cap;
+  if (ftruncate(sk_blobs_fd, (off_t)target + 1) != 0) {
+    perror("ERROR: could not grow persistent blobs mapping");
+    exit(ERROR_FILE_IO);
+  }
+  binfo->end = base + target;
+  return 1;
+}
+
+static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
+                                   uint64_t nonce) {
+  blob_mapping_t* bmap;
+  int bfd = -1;
+  int prot = PROT_READ | PROT_WRITE;
+  size_t initial =
+      icapacity < BLOBS_INITIAL_CAPACITY ? icapacity : BLOBS_INITIAL_CAPACITY;
+  if (fileName == NULL) {
+    initial = icapacity;
+    bmap = (blob_mapping_t*)mmap(NULL, initial, prot,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                                 -1, 0);
+  } else {
+    char* bpath = sk_blobs_path(fileName);
+    bfd = open(bpath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    free(bpath);
+    if (bfd == -1) {
+      perror("ERROR: could not create persistent blobs mapping");
+      exit(ERROR_FILE_IO);
+    }
+    if (ftruncate(bfd, (off_t)initial + 1) != 0) {
+      perror("ERROR: could not size persistent blobs mapping");
+      exit(ERROR_FILE_IO);
+    }
+    bmap = (blob_mapping_t*)mmap(BLOBS_BOTTOM_ADDR, icapacity, prot,
+                                 MAP_SHARED | MAP_FIXED, bfd, 0);
+  }
+  if (bmap == MAP_FAILED) {
+    perror("ERROR (BLOBS MAP FAILED)");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (sk_blobs_fd >= 0) {
+    close(sk_blobs_fd);
+  }
+  sk_blobs_fd = bfd;
+
+  bmap->magic = SK_BLOBS_MAGIC;
+  bmap->db_nonce = nonce;
+  bmap->bottom_addr = bmap;
+  bmap->capacity = icapacity;
+
+  binfo = &bmap->binfo_data;
+  blobs_base = (char*)bmap;
+  blobs_capacity = &bmap->capacity;
+  memset(binfo, 0, sizeof(*binfo));
+
+  char* head = (char*)(bmap + 1);
+  head = (char*)(((uintptr_t)head + (uintptr_t)15) & ~((uintptr_t)15));
+  char* end = (char*)bmap + initial;
+  if (head >= end) {
+    fprintf(stderr, "Could not initialize blobs memory\n");
+    exit(ERROR_MAPPING_MEMORY);
+  }
+  binfo->head = head;
+  binfo->end = end;
+}
+
+static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
+                                 int first_user) {
+  char* bpath = sk_blobs_path(fileName);
+  int bfd = open(bpath, O_RDWR | O_CLOEXEC, 0600);
+  if (bfd == -1) {
+    fprintf(stderr,
+            "Error: could not open persistent blobs file %s (delete %s and "
+            "rerun with --init)\n",
+            bpath, fileName);
+    free(bpath);
+    exit(ERROR_MAPPING_VERSION);
+  }
+  blob_mapping_t bmeta;
+  ssize_t bytes = read(bfd, &bmeta, sizeof(bmeta));
+  off_t raw_size = lseek(bfd, 0, SEEK_END);
+  if (bytes != (ssize_t)sizeof(bmeta) || bmeta.magic != SK_BLOBS_MAGIC ||
+      bmeta.db_nonce != expected_nonce || raw_size <= 1 ||
+      (size_t)(raw_size - 1) < sizeof(bmeta)) {
+    fprintf(stderr,
+            "Error: mismatched or truncated blobs file %s; delete %s and "
+            "rerun with --init\n",
+            bpath, fileName);
+    free(bpath);
+    close(bfd);
+    exit(ERROR_MAPPING_VERSION);
+  }
+  free(bpath);
+  size_t fsize = (size_t)(raw_size - 1);
+  size_t map_size = bmeta.capacity > fsize ? bmeta.capacity : fsize;
+  blob_mapping_t* bmap =
+      (blob_mapping_t*)mmap(bmeta.bottom_addr, map_size, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, bfd, 0);
+  if (bmap == MAP_FAILED) {
+    perror("ERROR (BLOBS MAP FAILED)");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (sk_blobs_fd >= 0) {
+    close(sk_blobs_fd);
+  }
+  sk_blobs_fd = bfd;
+  binfo = &bmap->binfo_data;
+  blobs_base = (char*)bmap;
+  blobs_capacity = &bmap->capacity;
+  if (first_user && binfo->end < (char*)bmap + fsize) {
+    binfo->end = (char*)bmap + fsize;
+  }
+}
+
 /*****************************************************************************/
 /* Creates a new file mapping. */
 /*****************************************************************************/
@@ -848,6 +1031,9 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
 
   mapping->header = identity;
   mapping->header.bottom_addr = mapping;
+  uint64_t nonce = sk_generate_nonce();
+  mapping->header.db_nonce = nonce;
+  sk_create_blob_mapping(fileName, icapacity, nonce);
 
   gmutex_attr = &mapping->gmutex_attr;
   gmutex = &mapping->gmutex;
@@ -976,6 +1162,7 @@ void sk_load_mapping(char* fileName) {
   gid = &mapping->gid;
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
+  sk_load_blob_mapping(fileName, meta.header.db_nonce, first_user);
   if (first_user) {
     sk_global_lock_init();
     if (ginfo->end < (char*)mapping + fsize) {
@@ -994,8 +1181,13 @@ void sk_load_mapping(char* fileName) {
 
 int obstack_intervals_contains(void*);
 
+static int sk_is_blob_ptr(void* ptr) {
+  return binfo != NULL && (char*)binfo <= (char*)ptr && (char*)ptr < binfo->end;
+}
+
 int sk_is_static(void* ptr) {
-  return !((char*)ginfo <= (char*)ptr && (char*)ptr < ginfo->end);
+  int in_graph = ((char*)ginfo <= (char*)ptr && (char*)ptr < ginfo->end);
+  return !(in_graph || sk_is_blob_ptr(ptr));
 }
 
 /*****************************************************************************/
@@ -1113,7 +1305,35 @@ void SKIP_memory_init(int argc, char** argv) {
 /*****************************************************************************/
 
 void SKIP_print_persistent_size() {
-  printf("%ld\n", ginfo->total_palloc_size);
+  size_t total =
+      ginfo->total_palloc_size + (binfo != NULL ? binfo->total_palloc_size : 0);
+  printf("%ld\n", total);
+}
+
+static void* sk_palloc_blob_raw(size_t size, size_t* out_slot_size) {
+  slot_t slot = sk_slot_of_size(size);
+  size = sk_size_of_slot(slot);
+  if (out_slot_size != NULL) *out_slot_size = size;
+  void** ptr = binfo->ftable[slot];
+  if (ptr != NULL) {
+    binfo->ftable[slot] = *ptr;
+    return ptr;
+  }
+  if (binfo->head + size >= binfo->end) {
+    if (!sk_grow_blob_mapping(size) || binfo->head + size >= binfo->end) {
+      fprintf(stderr, "Error: out of persistent blobs memory.\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+  }
+  void* result = binfo->head;
+  binfo->head += size;
+  return result;
+}
+
+static void sk_pfree_blob_raw(void* chunk, size_t size) {
+  slot_t slot = sk_slot_of_size(size);
+  *(void**)chunk = binfo->ftable[slot];
+  binfo->ftable[slot] = chunk;
 }
 
 void* sk_palloc(size_t size) {
@@ -1136,12 +1356,137 @@ void* sk_palloc(size_t size) {
   return result;
 }
 
+void* sk_palloc_noscan(size_t size) {
+  sk_check_has_lock();
+  if (binfo == NULL) return sk_palloc(size);
+  size_t slot_sz = 0;
+  void* ptr = sk_palloc_blob_raw(size, &slot_sz);
+  binfo->total_palloc_size += slot_sz;
+  return ptr;
+}
+
 void sk_pfree_size(void* chunk, size_t size) {
   sk_check_has_lock();
   slot_t slot = sk_slot_of_size(size);
   size = sk_size_of_slot(slot);
+  if (sk_is_blob_ptr(chunk)) {
+    binfo->total_palloc_size -= size;
+    *(void**)chunk = binfo->ftable[slot];
+    binfo->ftable[slot] = chunk;
+    return;
+  }
   ginfo->total_palloc_size -= size;
   sk_add_ftable(chunk, slot);
+}
+
+/*****************************************************************************/
+/* Persistent string interning table (lives in state.db.blobs). */
+/*****************************************************************************/
+
+static size_t sk_str_tab_hash(uint32_t hash, uint32_t size) {
+  return (size_t)hash ^ ((size_t)size * 2654435761u);
+}
+
+static void sk_str_tab_grow(void) {
+  size_t old_cap = binfo->str_tab_cap;
+  char** old_tab = binfo->str_tab;
+  size_t old_bytes = binfo->str_tab_bytes;
+  size_t new_cap = old_cap == 0 ? 16384u : old_cap * 2;
+  size_t new_bytes = 0;
+  char** new_tab =
+      (char**)sk_palloc_blob_raw(new_cap * sizeof(char*), &new_bytes);
+  memset(new_tab, 0, new_cap * sizeof(char*));
+  size_t mask = new_cap - 1;
+  for (size_t i = 0; i < old_cap; i++) {
+    char* entry = old_tab[i];
+    if (entry == NULL) continue;
+    sk_string_t* es = get_sk_string(entry);
+    size_t idx = sk_str_tab_hash(es->hash, es->size) & mask;
+    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+    new_tab[idx] = entry;
+  }
+  binfo->str_tab = new_tab;
+  binfo->str_tab_cap = new_cap;
+  binfo->str_tab_bytes = new_bytes;
+  if (old_tab != NULL) {
+    sk_pfree_blob_raw(old_tab, old_bytes);
+  }
+}
+
+char* sk_intern_string_palloc(char* obj) {
+  sk_check_has_lock();
+  sk_string_t* s = get_sk_string(obj);
+  uint32_t hash = s->hash;
+  uint32_t size = s->size;
+
+  if (binfo != NULL) {
+    if (binfo->str_tab == NULL ||
+        (binfo->str_tab_len + 1) * 10 >= binfo->str_tab_cap * 7) {
+      sk_str_tab_grow();
+    }
+    size_t mask = binfo->str_tab_cap - 1;
+    size_t idx = sk_str_tab_hash(hash, size) & mask;
+    while (binfo->str_tab[idx] != NULL) {
+      char* entry = binfo->str_tab[idx];
+      sk_string_t* es = get_sk_string(entry);
+      if (es->hash == hash && es->size == size &&
+          (size == 0 || memcmp(entry, obj, size) == 0)) {
+        // 64-bit string refcount sits at (uintptr_t*)entry - 2.
+        uintptr_t* rc = (uintptr_t*)entry - 2;
+        *rc = *rc + 1;
+        return entry;
+      }
+      idx = (idx + 1) & mask;
+    }
+
+    size_t memsize = (size_t)size + 1 + sk_string_header_size;
+    char* mem = (char*)sk_palloc_noscan(memsize + sizeof(uintptr_t));
+    *(uintptr_t*)mem = 1;
+    mem += sizeof(uintptr_t);
+    memcpy(mem, obj - sk_string_header_size, memsize);
+    char* res = mem + sk_string_header_size;
+    binfo->str_tab[idx] = res;
+    binfo->str_tab_len++;
+    return res;
+  }
+
+  size_t memsize = (size_t)size + 1 + sk_string_header_size;
+  char* mem = (char*)sk_palloc(memsize + sizeof(uintptr_t));
+  *(uintptr_t*)mem = 1;
+  mem += sizeof(uintptr_t);
+  memcpy(mem, obj - sk_string_header_size, memsize);
+  return mem + sk_string_header_size;
+}
+
+void sk_unintern_string(char* obj) {
+  sk_check_has_lock();
+  if (binfo == NULL || binfo->str_tab == NULL || !sk_is_blob_ptr(obj)) return;
+  sk_string_t* s = get_sk_string(obj);
+  size_t mask = binfo->str_tab_cap - 1;
+  size_t idx = sk_str_tab_hash(s->hash, s->size) & mask;
+  while (binfo->str_tab[idx] != NULL) {
+    if (binfo->str_tab[idx] == obj) {
+      // Backward-shift deletion (Knuth Algorithm R): zero tombstones.
+      size_t hole = idx;
+      size_t next = (hole + 1) & mask;
+      while (binfo->str_tab[next] != NULL) {
+        char* cand = binfo->str_tab[next];
+        sk_string_t* cs = get_sk_string(cand);
+        size_t home = sk_str_tab_hash(cs->hash, cs->size) & mask;
+        // Move cand to hole iff home is cyclically <= hole < next.
+        if ((hole < next && (home <= hole || home > next)) ||
+            (hole > next && (home <= hole && home > next))) {
+          binfo->str_tab[hole] = cand;
+          hole = next;
+        }
+        next = (next + 1) & mask;
+      }
+      binfo->str_tab[hole] = NULL;
+      binfo->str_tab_len--;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
 }
 
 /*****************************************************************************/
@@ -1190,6 +1535,10 @@ typedef struct {
   size_t visited_bytes;
   uintptr_t base;
   uintptr_t head;
+  uint8_t* b_visited;
+  size_t b_visited_bytes;
+  uintptr_t b_base;
+  uintptr_t b_head;
   sk_pstats_t total;
   sk_str_dedup_entry_t* dedup;
   size_t dedup_cap;
@@ -1251,17 +1600,34 @@ static void sk_pstats_record_string_dedup(char* obj, uint32_t hash,
 
 static int sk_pstats_is_persistent(void* ptr) {
   uintptr_t p = (uintptr_t)ptr;
-  return p >= g_pstats.base && p < g_pstats.head;
+  if (p >= g_pstats.base && p < g_pstats.head) return 1;
+  if (g_pstats.b_visited != NULL && p >= g_pstats.b_base && p < g_pstats.b_head)
+    return 1;
+  return 0;
 }
 
 static int sk_pstats_mark(void* ptr) {
-  size_t bit = ((uintptr_t)ptr - g_pstats.base) >> 3;
-  size_t byte = bit >> 3;
-  uint8_t mask = (uint8_t)(1u << (bit & 7));
-  if (byte >= g_pstats.visited_bytes) return 0;
-  if (g_pstats.visited[byte] & mask) return 0;
-  g_pstats.visited[byte] |= mask;
-  return 1;
+  uintptr_t p = (uintptr_t)ptr;
+  if (p >= g_pstats.base && p < g_pstats.head) {
+    size_t bit = (p - g_pstats.base) >> 3;
+    size_t byte = bit >> 3;
+    uint8_t mask = (uint8_t)(1u << (bit & 7));
+    if (byte >= g_pstats.visited_bytes) return 0;
+    if (g_pstats.visited[byte] & mask) return 0;
+    g_pstats.visited[byte] |= mask;
+    return 1;
+  }
+  if (g_pstats.b_visited != NULL && p >= g_pstats.b_base &&
+      p < g_pstats.b_head) {
+    size_t bit = (p - g_pstats.b_base) >> 3;
+    size_t byte = bit >> 3;
+    uint8_t mask = (uint8_t)(1u << (bit & 7));
+    if (byte >= g_pstats.b_visited_bytes) return 0;
+    if (g_pstats.b_visited[byte] & mask) return 0;
+    g_pstats.b_visited[byte] |= mask;
+    return 1;
+  }
+  return 0;
 }
 
 static void sk_pstats_add(sk_pstats_t* dst, const sk_pstats_t* src) {
@@ -1433,6 +1799,15 @@ void SKIP_palloc_stats_begin(void) {
   uintptr_t head = (uintptr_t)ginfo->head;
   size_t span = head > base ? (head - base) : 0;
 
+  uintptr_t b_base = 0;
+  uintptr_t b_head = 0;
+  size_t bspan = 0;
+  if (binfo != NULL) {
+    b_base = (uintptr_t)binfo;
+    b_head = (uintptr_t)binfo->head;
+    bspan = b_head > b_base ? (b_head - b_base) : 0;
+  }
+
   uint64_t free_bytes = 0;
   uint64_t free_chunks = 0;
   typedef struct {
@@ -1468,6 +1843,34 @@ void SKIP_palloc_stats_begin(void) {
   if (root_contexts != NULL && !sk_is_static(root_contexts)) {
     sk_incr_ref_count(root_contexts);
   }
+  uint64_t bfree_bytes = 0;
+  uint64_t bfree_chunks = 0;
+  uint64_t b_bumped = 0;
+  uint64_t b_mapped = 0;
+  uint64_t b_palloc = 0;
+  size_t b_str_tab_len = 0;
+  size_t b_str_tab_cap = 0;
+  size_t b_str_tab_bytes = 0;
+  int has_binfo = binfo != NULL;
+  if (has_binfo) {
+    for (size_t slot = 0; slot < SK_ALLOC_SLOT_COUNT; slot++) {
+      void* cur = binfo->ftable[slot];
+      if (cur == NULL) continue;
+      uint64_t cnt = 0;
+      while (cur != NULL) {
+        cnt++;
+        cur = *(void**)cur;
+      }
+      bfree_bytes += cnt * (uint64_t)sk_size_of_slot(slot);
+      bfree_chunks += cnt;
+    }
+    b_bumped = (uint64_t)(binfo->head - blobs_base);
+    b_mapped = (uint64_t)(binfo->end - blobs_base);
+    b_palloc = (uint64_t)binfo->total_palloc_size;
+    b_str_tab_len = binfo->str_tab_len;
+    b_str_tab_cap = binfo->str_tab_cap;
+    b_str_tab_bytes = binfo->str_tab_bytes;
+  }
   if (acquired) {
     sk_global_unlock();
   }
@@ -1479,13 +1882,29 @@ void SKIP_palloc_stats_begin(void) {
   g_pstats.head = head;
   g_pstats.visited_bytes = (span >> 6) + 1;
   g_pstats.visited = (uint8_t*)calloc(g_pstats.visited_bytes, 1);
+  if (has_binfo) {
+    g_pstats.b_base = b_base;
+    g_pstats.b_head = b_head;
+    g_pstats.b_visited_bytes = (bspan >> 6) + 1;
+    g_pstats.b_visited = (uint8_t*)calloc(g_pstats.b_visited_bytes, 1);
+  }
   g_pstats.root_contexts = root_contexts;
-  g_pstats.total_palloc = total_palloc;
+  g_pstats.total_palloc = total_palloc + b_palloc;
   fprintf(stderr,
           "##BREAKDOWN_HEAP## bumped=%" PRIu64 " mapped_end=%" PRIu64
           " total_palloc=%" PRIu64 " ftable_free=%" PRIu64
           " ftable_chunks=%" PRIu64 "\n",
           (uint64_t)span, mapped_end, total_palloc, free_bytes, free_chunks);
+  if (has_binfo) {
+    fprintf(stderr,
+            "##BREAKDOWN_BLOBS## bumped=%" PRIu64 " mapped_end=%" PRIu64
+            " total_palloc=%" PRIu64
+            " str_tab_len=%zu str_tab_cap=%zu"
+            " str_tab_bytes=%zu ftable_free=%" PRIu64 " ftable_chunks=%" PRIu64
+            "\n",
+            b_bumped, b_mapped, b_palloc, b_str_tab_len, b_str_tab_cap,
+            b_str_tab_bytes, bfree_bytes, bfree_chunks);
+  }
   for (size_t k = 0; k < 12 && top[k].bytes > 0; k++) {
     fprintf(stderr,
             "##BREAKDOWN_FREESLOT## slot=%zu chunk_sz=%zu count=%" PRIu64
@@ -1503,7 +1922,7 @@ void SKIP_palloc_stats_walk(void* root, char* label) {
 void SKIP_palloc_stats_end(void) {
   if (ginfo == NULL || !sk_pstats_owner) return;
   void* root_contexts = g_pstats.root_contexts;
-  uint64_t total_palloc = g_pstats.total_palloc;
+  uint64_t expected_palloc = g_pstats.total_palloc;
   if (root_contexts != NULL) {
     sk_pstats_walk_internal(root_contexts, "@gcontexts_other",
                             strlen("@gcontexts_other"));
@@ -1526,7 +1945,7 @@ void SKIP_palloc_stats_end(void) {
           " sc_arr=%" PRIu64 " (cnt=%" PRIu64
           ")"
           " sc_obj=%" PRIu64 " (cnt=%" PRIu64 ")\n",
-          walked, total_palloc, payload, scan, noscan, t->str_palloc,
+          walked, expected_palloc, payload, scan, noscan, t->str_palloc,
           t->str_cnt, t->str_payload, t->ns_arr_palloc, t->ns_arr_cnt,
           t->ns_arr_payload, t->ns_obj_palloc, t->ns_obj_cnt, t->sc_arr_palloc,
           t->sc_arr_cnt, t->sc_obj_palloc, t->sc_obj_cnt);
@@ -1545,6 +1964,7 @@ void SKIP_palloc_stats_end(void) {
             t->ns_arr_bkt_cnt[i], t->ns_arr_bkt_palloc[i]);
   }
   free(g_pstats.visited);
+  free(g_pstats.b_visited);
   free(g_pstats.dedup);
   memset(&g_pstats, 0, sizeof(g_pstats));
   sk_pstats_owner = 0;

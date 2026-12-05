@@ -121,6 +121,11 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -o "$runtime_test_dir/mapping-identity"
 "$runtime_test_dir/mapping-identity"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_blobs_and_dedup.c" \
+  -o "$runtime_test_dir/blobs-dedup"
+"$runtime_test_dir/blobs-dedup"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
