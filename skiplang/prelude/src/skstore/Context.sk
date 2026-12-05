@@ -2419,6 +2419,23 @@ mutable class Context private {
     this.depsWithPending().retentionCounts()
   }
 
+  readonly fun dumpPersistentBreakdown(): void {
+    pallocStatsBegin();
+    dirs = this.listDirs().collect(Array).sortedBy(d ~>
+      d.getDirName().toString()
+    );
+    for (dir in dirs) {
+      pallocStatsWalk(PallocBreakdownDir(dir), dir.getDirName().toString())
+    };
+    pallocStatsWalk(PallocBreakdownDeps(this.deps), "@deps");
+    pallocStatsWalk(
+      PallocBreakdownPersistents(this.persistents),
+      "@persistents",
+    );
+    pallocStatsWalk(PallocBreakdownContext(this.clone()), "@context_other");
+    pallocStatsEnd()
+  }
+
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
     this.dirs.getChangesAfter(start)
   }
@@ -2895,6 +2912,29 @@ native fun obstackAllocatedBytes(): Int;
 @cpp_extern("SKIP_print_persistent_size")
 @no_alloc
 native fun printPersistentSize(): void;
+
+private base class PallocBreakdownRoot {
+  children =
+  | PallocBreakdownContext(ctx: Context)
+  | PallocBreakdownDir(dir: Dir)
+  | PallocBreakdownDeps(deps: Deps)
+  | PallocBreakdownPersistents(p: SortedMap<String, File>)
+}
+
+@debug
+@cpp_extern("SKIP_palloc_stats_begin")
+@no_alloc
+native fun pallocStatsBegin(): void;
+
+@debug
+@cpp_extern("SKIP_palloc_stats_walk")
+@no_alloc
+native fun pallocStatsWalk(root: PallocBreakdownRoot, label: String): void;
+
+@debug
+@cpp_extern("SKIP_palloc_stats_end")
+@no_alloc
+native fun pallocStatsEnd(): void;
 
 fun gContextInit(context: Context, fork: ?String = None()): void {
   invariant(fork.isNone(), "Init can only be used to init main context");

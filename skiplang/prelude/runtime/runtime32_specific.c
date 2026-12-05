@@ -152,6 +152,18 @@ void SKIP_print_persistent_size() {
   // Not implemented
 }
 
+void SKIP_palloc_stats_begin(void) {
+  // Not implemented
+}
+
+void SKIP_palloc_stats_walk(void* /* root */, char* /* label */) {
+  // Not implemented
+}
+
+void SKIP_palloc_stats_end(void) {
+  // Not implemented
+}
+
 uint32_t SKIP_get_persistent_size() {
   return (uint32_t)bump_pointer;
 }

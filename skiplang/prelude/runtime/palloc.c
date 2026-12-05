@@ -1138,3 +1138,364 @@ void sk_pfree_size(void* chunk, size_t size) {
   ginfo->total_palloc_size -= size;
   sk_add_ftable(chunk, slot);
 }
+
+/*****************************************************************************/
+/* Persistent heap breakdown diagnostics (Jalon 0). */
+/*****************************************************************************/
+
+enum {
+  SK_BKT_64 = 0,
+  SK_BKT_256 = 1,
+  SK_BKT_1K = 2,
+  SK_BKT_4K = 3,
+  SK_BKT_64K = 4,
+  SK_BKT_LARGE = 5,
+  SK_BKT_COUNT = 6,
+};
+
+static size_t sk_size_bucket(size_t bytes) {
+  if (bytes <= 64) return SK_BKT_64;
+  if (bytes <= 256) return SK_BKT_256;
+  if (bytes <= 1024) return SK_BKT_1K;
+  if (bytes <= 4096) return SK_BKT_4K;
+  if (bytes <= 65536) return SK_BKT_64K;
+  return SK_BKT_LARGE;
+}
+
+typedef struct {
+  uint64_t str_cnt, str_payload, str_palloc;
+  uint64_t ns_arr_cnt, ns_arr_payload, ns_arr_palloc;
+  uint64_t ns_obj_cnt, ns_obj_payload, ns_obj_palloc;
+  uint64_t sc_arr_cnt, sc_arr_payload, sc_arr_palloc;
+  uint64_t sc_obj_cnt, sc_obj_payload, sc_obj_palloc;
+  uint64_t str_bkt_cnt[SK_BKT_COUNT];
+  uint64_t str_bkt_palloc[SK_BKT_COUNT];
+  uint64_t ns_arr_bkt_cnt[SK_BKT_COUNT];
+  uint64_t ns_arr_bkt_palloc[SK_BKT_COUNT];
+} sk_pstats_t;
+
+typedef struct {
+  char* str;
+  uint32_t hash;
+  uint32_t size;
+} sk_str_dedup_entry_t;
+
+typedef struct {
+  uint8_t* visited;
+  size_t visited_bytes;
+  uintptr_t base;
+  uintptr_t head;
+  sk_pstats_t total;
+  sk_str_dedup_entry_t* dedup;
+  size_t dedup_cap;
+  size_t dedup_len;
+  uint64_t dup_str_cnt;
+  uint64_t dup_str_palloc;
+  uint64_t dup_str_payload;
+} sk_pstats_ctx_t;
+
+static sk_pstats_ctx_t g_pstats = {0};
+
+static void sk_pstats_dedup_grow(void) {
+  size_t new_cap = g_pstats.dedup_cap == 0 ? (1u << 20) : g_pstats.dedup_cap * 2;
+  sk_str_dedup_entry_t* nt =
+      (sk_str_dedup_entry_t*)calloc(new_cap, sizeof(sk_str_dedup_entry_t));
+  if (nt == NULL) return;
+  size_t mask = new_cap - 1;
+  for (size_t i = 0; i < g_pstats.dedup_cap; i++) {
+    sk_str_dedup_entry_t e = g_pstats.dedup[i];
+    if (e.str == NULL) continue;
+    size_t idx = ((size_t)e.hash ^ ((size_t)e.size * 2654435761u)) & mask;
+    while (nt[idx].str != NULL) idx = (idx + 1) & mask;
+    nt[idx] = e;
+  }
+  free(g_pstats.dedup);
+  g_pstats.dedup = nt;
+  g_pstats.dedup_cap = new_cap;
+}
+
+static void sk_pstats_record_string_dedup(char* obj, uint32_t hash,
+                                          uint32_t size, size_t palloc_sz) {
+  if (g_pstats.dedup == NULL || g_pstats.dedup_len * 10 >= g_pstats.dedup_cap * 7) {
+    sk_pstats_dedup_grow();
+    if (g_pstats.dedup == NULL) return;
+  }
+  size_t mask = g_pstats.dedup_cap - 1;
+  size_t idx = ((size_t)hash ^ ((size_t)size * 2654435761u)) & mask;
+  while (g_pstats.dedup[idx].str != NULL) {
+    sk_str_dedup_entry_t* e = &g_pstats.dedup[idx];
+    if (e->hash == hash && e->size == size &&
+        (size == 0 || memcmp(e->str, obj, size) == 0)) {
+      g_pstats.dup_str_cnt++;
+      g_pstats.dup_str_palloc += palloc_sz;
+      g_pstats.dup_str_payload += size;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+  g_pstats.dedup[idx] = (sk_str_dedup_entry_t){obj, hash, size};
+  g_pstats.dedup_len++;
+}
+
+static int sk_pstats_is_persistent(void* ptr) {
+  uintptr_t p = (uintptr_t)ptr;
+  return p >= g_pstats.base && p < g_pstats.head;
+}
+
+static int sk_pstats_mark(void* ptr) {
+  size_t bit = ((uintptr_t)ptr - g_pstats.base) >> 3;
+  size_t byte = bit >> 3;
+  uint8_t mask = (uint8_t)(1u << (bit & 7));
+  if (byte >= g_pstats.visited_bytes) return 0;
+  if (g_pstats.visited[byte] & mask) return 0;
+  g_pstats.visited[byte] |= mask;
+  return 1;
+}
+
+static void sk_pstats_add(sk_pstats_t* dst, const sk_pstats_t* src) {
+  dst->str_cnt += src->str_cnt;
+  dst->str_payload += src->str_payload;
+  dst->str_palloc += src->str_palloc;
+  dst->ns_arr_cnt += src->ns_arr_cnt;
+  dst->ns_arr_payload += src->ns_arr_payload;
+  dst->ns_arr_palloc += src->ns_arr_palloc;
+  dst->ns_obj_cnt += src->ns_obj_cnt;
+  dst->ns_obj_payload += src->ns_obj_payload;
+  dst->ns_obj_palloc += src->ns_obj_palloc;
+  dst->sc_arr_cnt += src->sc_arr_cnt;
+  dst->sc_arr_payload += src->sc_arr_payload;
+  dst->sc_arr_palloc += src->sc_arr_palloc;
+  dst->sc_obj_cnt += src->sc_obj_cnt;
+  dst->sc_obj_payload += src->sc_obj_payload;
+  dst->sc_obj_palloc += src->sc_obj_palloc;
+  for (size_t i = 0; i < SK_BKT_COUNT; i++) {
+    dst->str_bkt_cnt[i] += src->str_bkt_cnt[i];
+    dst->str_bkt_palloc[i] += src->str_bkt_palloc[i];
+    dst->ns_arr_bkt_cnt[i] += src->ns_arr_bkt_cnt[i];
+    dst->ns_arr_bkt_palloc[i] += src->ns_arr_bkt_palloc[i];
+  }
+}
+
+static void sk_pstats_push_children(sk_stack_t* st, char* obj,
+                                    SKIP_gc_type_t* ty, uintptr_t child_depth) {
+  if ((ty->m_refsHintMask & 1) == 0) return;
+  size_t len = skip_object_len(ty, obj);
+  size_t memsize = ty->m_userByteSize * len;
+  const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
+  char* cursor = obj;
+  char* limit = obj + memsize;
+  while (cursor < limit) {
+    size_t remaining = ty->m_userByteSize;
+    size_t slot = 0;
+    while (remaining > 0) {
+      for (size_t bit = 0; bit < mask_bits && remaining > 0; bit++) {
+        if ((ty->m_refMask[slot] >> bit) & 1) {
+          void* child = *(void**)cursor;
+          if (child != NULL) {
+            sk_stack_push(st, (void**)child, (void**)child_depth);
+          }
+        }
+        cursor += sizeof(void*);
+        remaining -= sizeof(void*);
+      }
+      slot++;
+    }
+  }
+}
+
+static void sk_pstats_walk_internal(void* root, const char* label,
+                                    size_t label_len) {
+  if (root == NULL || g_pstats.visited == NULL) return;
+  sk_pstats_t st_local = {0};
+  sk_stack_t stack;
+  sk_stack_init(&stack, STACK_INIT_CAPACITY);
+  sk_stack_push(&stack, (void**)root, (void**)(uintptr_t)0);
+
+  while (stack.head > 0) {
+    sk_value_t item = sk_stack_pop(&stack);
+    char* obj = (char*)item.value;
+    uintptr_t depth = (uintptr_t)item.slot;
+    if (obj == NULL) continue;
+
+    if (!sk_pstats_is_persistent(obj)) {
+      // Allow expanding the transient wrapper (BreakdownRoot / mclone Context)
+      // up to depth 2 to reach persistent sub-objects.
+      if (depth < 2 && !SKIP_is_string(obj)) {
+        SKIP_gc_type_t* ty = get_gc_type(obj);
+        if (ty != NULL && ty != epointer_ty) {
+          sk_pstats_push_children(&stack, obj, ty, depth + 1);
+        }
+      }
+      continue;
+    }
+
+    if (!sk_pstats_mark(obj)) continue;
+
+    if (SKIP_is_string(obj)) {
+      sk_string_t* s = get_sk_string(obj);
+      size_t payload = (size_t)s->size + 1;
+      size_t alloc_sz = payload + sk_string_header_size + sizeof(uintptr_t);
+      size_t palloc_sz = sk_size_of_slot(sk_slot_of_size(alloc_sz));
+      size_t bkt = sk_size_bucket(s->size);
+      st_local.str_cnt++;
+      st_local.str_payload += payload;
+      st_local.str_palloc += palloc_sz;
+      st_local.str_bkt_cnt[bkt]++;
+      st_local.str_bkt_palloc[bkt] += palloc_sz;
+      sk_pstats_record_string_dedup(obj, s->hash, s->size, palloc_sz);
+      continue;
+    }
+
+    SKIP_gc_type_t* ty = get_gc_type(obj);
+    size_t len = skip_object_len(ty, obj);
+    size_t payload = (size_t)ty->m_userByteSize * len;
+    size_t left = uninterned_metadata_byte_size(ty);
+    size_t alloc_sz = payload + left + sizeof(uintptr_t);
+    size_t palloc_sz = sk_size_of_slot(sk_slot_of_size(alloc_sz));
+    int is_arr = ty_is_array(ty);
+    int has_refs = (ty != epointer_ty) && ((ty->m_refsHintMask & 1) != 0);
+
+    if (!has_refs) {
+      if (is_arr) {
+        size_t bkt = sk_size_bucket(payload);
+        st_local.ns_arr_cnt++;
+        st_local.ns_arr_payload += payload;
+        st_local.ns_arr_palloc += palloc_sz;
+        st_local.ns_arr_bkt_cnt[bkt]++;
+        st_local.ns_arr_bkt_palloc[bkt] += palloc_sz;
+      } else {
+        st_local.ns_obj_cnt++;
+        st_local.ns_obj_payload += payload;
+        st_local.ns_obj_palloc += palloc_sz;
+      }
+    } else {
+      if (is_arr) {
+        st_local.sc_arr_cnt++;
+        st_local.sc_arr_payload += payload;
+        st_local.sc_arr_palloc += palloc_sz;
+      } else {
+        st_local.sc_obj_cnt++;
+        st_local.sc_obj_payload += payload;
+        st_local.sc_obj_palloc += palloc_sz;
+      }
+      sk_pstats_push_children(&stack, obj, ty, 2);
+    }
+  }
+  sk_stack_free(&stack);
+
+  sk_pstats_add(&g_pstats.total, &st_local);
+  uint64_t noscan =
+      st_local.str_palloc + st_local.ns_arr_palloc + st_local.ns_obj_palloc;
+  uint64_t scan = st_local.sc_arr_palloc + st_local.sc_obj_palloc;
+  uint64_t sum = noscan + scan;
+  if (sum > 0) {
+    fprintf(stderr,
+            "##BREAKDOWN_DIR## %.*s total=%" PRIu64 " scan=%" PRIu64
+            " noscan=%" PRIu64 " str=%" PRIu64 " ns_arr=%" PRIu64
+            " ns_obj=%" PRIu64 " sc_arr=%" PRIu64 " sc_obj=%" PRIu64
+            " objs=%" PRIu64 "\n",
+            (int)label_len, label, sum, scan, noscan, st_local.str_palloc,
+            st_local.ns_arr_palloc, st_local.ns_obj_palloc,
+            st_local.sc_arr_palloc, st_local.sc_obj_palloc,
+            st_local.str_cnt + st_local.ns_arr_cnt + st_local.ns_obj_cnt +
+                st_local.sc_arr_cnt + st_local.sc_obj_cnt);
+  }
+}
+
+void SKIP_palloc_stats_begin(void) {
+  memset(&g_pstats, 0, sizeof(g_pstats));
+  g_pstats.base = (uintptr_t)ginfo;
+  g_pstats.head = (uintptr_t)ginfo->head;
+  size_t span = g_pstats.head > g_pstats.base ? (g_pstats.head - g_pstats.base) : 0;
+  g_pstats.visited_bytes = (span >> 6) + 1;
+  g_pstats.visited = (uint8_t*)calloc(g_pstats.visited_bytes, 1);
+
+  uint64_t free_bytes = 0;
+  uint64_t free_chunks = 0;
+  typedef struct {
+    size_t slot;
+    size_t sz;
+    uint64_t cnt;
+    uint64_t bytes;
+  } free_slot_t;
+  free_slot_t top[12] = {0};
+  for (size_t slot = 0; slot < SK_ALLOC_SLOT_COUNT; slot++) {
+    void* cur = ginfo->ftable[slot];
+    if (cur == NULL) continue;
+    uint64_t cnt = 0;
+    while (cur != NULL) {
+      cnt++;
+      cur = *(void**)cur;
+    }
+    size_t sz = sk_size_of_slot(slot);
+    uint64_t bytes = cnt * (uint64_t)sz;
+    free_bytes += bytes;
+    free_chunks += cnt;
+    for (size_t k = 0; k < 12; k++) {
+      if (bytes > top[k].bytes) {
+        for (size_t m = 11; m > k; m--) top[m] = top[m - 1];
+        top[k] = (free_slot_t){slot, sz, cnt, bytes};
+        break;
+      }
+    }
+  }
+  fprintf(stderr,
+          "##BREAKDOWN_HEAP## bumped=%" PRIu64 " mapped_end=%" PRIu64
+          " total_palloc=%" PRIu64 " ftable_free=%" PRIu64
+          " ftable_chunks=%" PRIu64 "\n",
+          (uint64_t)span, (uint64_t)(ginfo->end - (char*)ginfo),
+          (uint64_t)ginfo->total_palloc_size, free_bytes, free_chunks);
+  for (size_t k = 0; k < 12 && top[k].bytes > 0; k++) {
+    fprintf(stderr,
+            "##BREAKDOWN_FREESLOT## slot=%zu chunk_sz=%zu count=%" PRIu64
+            " bytes=%" PRIu64 "\n",
+            top[k].slot, top[k].sz, top[k].cnt, top[k].bytes);
+  }
+}
+
+void SKIP_palloc_stats_walk(void* root, char* label) {
+  size_t len = SKIP_String_byteSize(label);
+  sk_pstats_walk_internal(root, label, len);
+}
+
+void SKIP_palloc_stats_end(void) {
+  if (ginfo->contexts != NULL) {
+    sk_pstats_walk_internal(ginfo->contexts, "@gcontexts_other",
+                            strlen("@gcontexts_other"));
+  }
+  const sk_pstats_t* t = &g_pstats.total;
+  uint64_t noscan = t->str_palloc + t->ns_arr_palloc + t->ns_obj_palloc;
+  uint64_t scan = t->sc_arr_palloc + t->sc_obj_palloc;
+  uint64_t walked = noscan + scan;
+  uint64_t payload = t->str_payload + t->ns_arr_payload + t->ns_obj_payload +
+                     t->sc_arr_payload + t->sc_obj_payload;
+  fprintf(stderr,
+          "##BREAKDOWN_TOTAL## walked_palloc=%" PRIu64 " total_palloc=%" PRIu64
+          " payload=%" PRIu64 " scan=%" PRIu64 " noscan=%" PRIu64
+          " str=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64 ")"
+          " ns_arr=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64 ")"
+          " ns_obj=%" PRIu64 " (cnt=%" PRIu64 ")"
+          " sc_arr=%" PRIu64 " (cnt=%" PRIu64 ")"
+          " sc_obj=%" PRIu64 " (cnt=%" PRIu64 ")\n",
+          walked, (uint64_t)ginfo->total_palloc_size, payload, scan, noscan,
+          t->str_palloc, t->str_cnt, t->str_payload, t->ns_arr_palloc,
+          t->ns_arr_cnt, t->ns_arr_payload, t->ns_obj_palloc, t->ns_obj_cnt,
+          t->sc_arr_palloc, t->sc_arr_cnt, t->sc_obj_palloc, t->sc_obj_cnt);
+  fprintf(stderr,
+          "##BREAKDOWN_STR_DEDUP## unique_cnt=%zu dup_cnt=%" PRIu64
+          " dup_palloc=%" PRIu64 " dup_payload=%" PRIu64 "\n",
+          g_pstats.dedup_len, g_pstats.dup_str_cnt, g_pstats.dup_str_palloc,
+          g_pstats.dup_str_payload);
+  static const char* bkt_names[SK_BKT_COUNT] = {
+      "<=64B", "65..256B", "257..1K", "1..4K", "4..64K", ">64K"};
+  for (size_t i = 0; i < SK_BKT_COUNT; i++) {
+    fprintf(stderr,
+            "##BREAKDOWN_BKT## %s str_cnt=%" PRIu64 " str_palloc=%" PRIu64
+            " ns_arr_cnt=%" PRIu64 " ns_arr_palloc=%" PRIu64 "\n",
+            bkt_names[i], t->str_bkt_cnt[i], t->str_bkt_palloc[i],
+            t->ns_arr_bkt_cnt[i], t->ns_arr_bkt_palloc[i]);
+  }
+  free(g_pstats.visited);
+  free(g_pstats.dedup);
+  memset(&g_pstats, 0, sizeof(g_pstats));
+}
