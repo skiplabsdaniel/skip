@@ -1,0 +1,610 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Binary;
+
+const kTagVoid: Int = 0x00;
+const kTagBoolFalse: Int = 0x01;
+const kTagBoolTrue: Int = 0x02;
+const kTagInt: Int = 0x03;
+const kTagFloat: Int = 0x04;
+const kTagString: Int = 0x05;
+const kTagOptionNone: Int = 0x06;
+const kTagOptionSome: Int = 0x07;
+const kTagSequence: Int = 0x08;
+const kTagTuple: Int = 0x09;
+const kTagKeyedSequence: Int = 0x0A;
+const kTagRecord: Int = 0x0B;
+const kTagType: Int = 0x0C;
+const kTagVariant: Int = 0x0D;
+
+base class BinaryError() extends Serialization.SerializationError
+
+class UnexpectedEOFError(position: Int) extends BinaryError {
+  fun getMessage(): String {
+    `Unexpected end of binary input at byte ${this.position}.`
+  }
+  fun toString(): String {
+    `UnexpectedEOFError: ${this.getMessage()}`
+  }
+}
+
+class UnexpectedTagError(
+  position: Int,
+  expected: String,
+  actual: Int,
+) extends BinaryError {
+  fun getMessage(): String {
+    `Expected ${this.expected} tag at byte ${this.position}, found 0x${
+      this.actual
+    }.`
+  }
+  fun toString(): String {
+    `UnexpectedTagError: ${this.getMessage()}`
+  }
+}
+
+class TrailingDataError(position: Int, totalSize: Int) extends BinaryError {
+  fun getMessage(): String {
+    `Unexpected trailing binary data at byte ${this.position} of ${
+      this.totalSize
+    }.`
+  }
+  fun toString(): String {
+    `TrailingDataError: ${this.getMessage()}`
+  }
+}
+
+class VarintOverflowError(position: Int) extends BinaryError {
+  fun getMessage(): String {
+    `Varint overflow at byte ${this.position}.`
+  }
+  fun toString(): String {
+    `VarintOverflowError: ${this.getMessage()}`
+  }
+}
+
+private fun zigzagEncode(n: Int): Int {
+  n.shl(1).xor(n.shr(63))
+}
+
+private fun zigzagDecode(u: Int): Int {
+  u.ushr(1).xor(-(u.and(1)))
+}
+
+private fun writeUvarint(out: mutable Vector<UInt8>, value: Int): void {
+  u = value;
+  loop {
+    byte = u.and(0x7F);
+    !u = u.ushr(7);
+    if (u == 0) {
+      out.push(UInt8::truncate(byte));
+      break void
+    } else {
+      out.push(UInt8::truncate(byte.or(0x80)))
+    }
+  }
+}
+
+private fun writeRawString(out: mutable Vector<UInt8>, s: String): void {
+  utf8 = s.utf8();
+  writeUvarint(out, utf8.size());
+  for (b in utf8) {
+    out.push(b)
+  }
+}
+
+fun serialize<T, S: Serialization.Serializer<T>>(
+  value: T,
+  serializer: S,
+): Result<Array<UInt8>, Serialization.SerializationError> {
+  try {
+    writer = mutable BinaryWriter();
+    serializer.serialize(value, writer);
+    Success(writer.result())
+  } catch {
+  | exn @ Serialization.SerializationError _ -> Failure(exn)
+  | e -> throw e
+  }
+}
+
+fun deserialize<T, S: Serialization.Serializer<T>>(
+  data: readonly Array<UInt8>,
+  serializer: S,
+): Result<T, Serialization.SerializationError> {
+  try {
+    reader = mutable BinaryReader(data);
+    value = serializer.deserialize(reader);
+    if (!reader.isAtEnd()) {
+      throw TrailingDataError(reader.position(), data.size())
+    };
+    Success(value)
+  } catch {
+  | exn @ Serialization.SerializationError _ -> Failure(exn)
+  | e -> throw e
+  }
+}
+
+private mutable class BinaryWriter(
+  private out: mutable Vector<UInt8> = mutable Vector[],
+) extends Serialization.Writer {
+  type T_result = Array<UInt8>;
+
+  mutable fun result(): Array<UInt8> {
+    this.out.toArray()
+  }
+
+  mutable fun writeBool(value: Bool): void {
+    this.out.push(UInt8::truncate(if (value) kTagBoolTrue else kTagBoolFalse))
+  }
+
+  mutable fun writeFloat(value: Float): void {
+    this.out.push(UInt8::truncate(kTagFloat));
+    text = if (value.isNaN()) {
+      "NaN"
+    } else if (value == Float::inf) {
+      "Infinity"
+    } else if (value == -Float::inf) {
+      "-Infinity"
+    } else if (value == 0.0 && value.toBits() < 0) {
+      "-0.0"
+    } else {
+      value.toString()
+    };
+    writeRawString(this.out, text)
+  }
+
+  mutable fun writeInt(value: Int): void {
+    this.out.push(UInt8::truncate(kTagInt));
+    writeUvarint(this.out, zigzagEncode(value))
+  }
+
+  mutable fun writeString(value: String): void {
+    this.out.push(UInt8::truncate(kTagString));
+    writeRawString(this.out, value)
+  }
+
+  mutable fun writeSequence<T, S: Serialization.Serializer<T>>(
+    serializer: S,
+    _sizeHint: Serialization.SizeHint = None(),
+  ): mutable Serialization.SequenceWriter<T> {
+    mutable BinarySequenceWriter(this.out, serializer)
+  }
+
+  mutable fun writeTuple(
+    size: Serialization.Size,
+  ): mutable Serialization.TupleWriter {
+    mutable BinaryTupleWriter(this.out, size)
+  }
+
+  mutable fun writeKeyedSequence<
+    Tk,
+    Sk: Serialization.Serializer<Tk>,
+    Tv,
+    Sv: Serialization.Serializer<Tv>,
+  >(
+    keySerializer: Sk,
+    valueSerializer: Sv,
+    _sizeHint: Serialization.SizeHint = None(),
+  ): mutable Serialization.KeyedSequenceWriter<Tk, Tv> {
+    mutable BinaryKeyedSequenceWriter(this.out, keySerializer, valueSerializer)
+  }
+
+  mutable fun writeRecord(
+    _fieldNames: Array<String>,
+  ): mutable Serialization.RecordWriter {
+    mutable BinaryRecordWriter(this.out)
+  }
+
+  mutable fun writeVoid(): void {
+    this.out.push(UInt8::truncate(kTagVoid))
+  }
+
+  mutable fun writeOption<T, S: Serialization.Serializer<T>>(
+    value: ?T,
+    serializer: S,
+  ): void {
+    value match {
+    | None() -> this.out.push(UInt8::truncate(kTagOptionNone))
+    | Some(v) ->
+      this.out.push(UInt8::truncate(kTagOptionSome));
+      serializer.serialize(v, this)
+    }
+  }
+
+  mutable fun writeType(name: String): void {
+    this.out.push(UInt8::truncate(kTagType));
+    writeRawString(this.out, name)
+  }
+
+  mutable fun writeVariant<T, S: Serialization.Serializer<T>>(
+    childName: String,
+    value: T,
+    serializer: S,
+  ): void {
+    this.out.push(UInt8::truncate(kTagVariant));
+    writeRawString(this.out, childName);
+    serializer.serialize(value, this)
+  }
+}
+
+private mutable class BinarySequenceWriter<T, S: Serialization.Serializer<T>>(
+  private parentOut: mutable Vector<UInt8>,
+  private serializer: S,
+  private subOut: mutable Vector<UInt8> = mutable Vector[],
+  private mutable count: Int = 0,
+) extends Serialization.SequenceWriter<T> {
+  mutable fun writeValue(value: T): void {
+    this.serializer.serialize(value, mutable BinaryWriter(this.subOut));
+    this.!count = this.count + 1
+  }
+
+  mutable fun end(): void {
+    this.parentOut.push(UInt8::truncate(kTagSequence));
+    writeUvarint(this.parentOut, this.count);
+    for (b in this.subOut) {
+      this.parentOut.push(b)
+    }
+  }
+}
+
+private mutable class BinaryTupleWriter(
+  private parentOut: mutable Vector<UInt8>,
+  private expectedSize: Int,
+  private subOut: mutable Vector<UInt8> = mutable Vector[],
+  private mutable count: Int = 0,
+) extends Serialization.TupleWriter {
+  mutable fun writeValue<T, S: Serialization.Serializer<T>>(
+    value: T,
+    serializer: S,
+  ): void {
+    serializer.serialize(value, mutable BinaryWriter(this.subOut));
+    this.!count = this.count + 1
+  }
+
+  mutable fun end(): void {
+    if (this.count != this.expectedSize) {
+      throw Serialization.TupleSizeUnexpectedError(
+        this.expectedSize,
+        this.count,
+      )
+    };
+    this.parentOut.push(UInt8::truncate(kTagTuple));
+    writeUvarint(this.parentOut, this.count);
+    for (b in this.subOut) {
+      this.parentOut.push(b)
+    }
+  }
+}
+
+private mutable class BinaryKeyedSequenceWriter<
+  Tk,
+  Sk: Serialization.Serializer<Tk>,
+  Tv,
+  Sv: Serialization.Serializer<Tv>,
+>(
+  private parentOut: mutable Vector<UInt8>,
+  private keySerializer: Sk,
+  private valueSerializer: Sv,
+  private subOut: mutable Vector<UInt8> = mutable Vector[],
+  private mutable count: Int = 0,
+) extends Serialization.KeyedSequenceWriter<Tk, Tv> {
+  mutable fun writeItem(key: Tk, value: Tv): void {
+    sub = mutable BinaryWriter(this.subOut);
+    this.keySerializer.serialize(key, sub);
+    this.valueSerializer.serialize(value, sub);
+    this.!count = this.count + 1
+  }
+
+  mutable fun end(): void {
+    this.parentOut.push(UInt8::truncate(kTagKeyedSequence));
+    writeUvarint(this.parentOut, this.count);
+    for (b in this.subOut) {
+      this.parentOut.push(b)
+    }
+  }
+}
+
+private mutable class BinaryRecordWriter(
+  private parentOut: mutable Vector<UInt8>,
+  private subOut: mutable Vector<UInt8> = mutable Vector[],
+  private mutable count: Int = 0,
+) extends Serialization.RecordWriter {
+  mutable fun writeItem<T, S: Serialization.Serializer<T>>(
+    fieldName: String,
+    value: T,
+    serializer: S,
+  ): void {
+    writeRawString(this.subOut, fieldName);
+    serializer.serialize(value, mutable BinaryWriter(this.subOut));
+    this.!count = this.count + 1
+  }
+
+  mutable fun end(): void {
+    this.parentOut.push(UInt8::truncate(kTagRecord));
+    writeUvarint(this.parentOut, this.count);
+    for (b in this.subOut) {
+      this.parentOut.push(b)
+    }
+  }
+}
+
+private mutable class BinaryReader(
+  private data: readonly Array<UInt8>,
+  private mutable pos: Int = 0,
+) extends Serialization.Reader {
+  readonly fun position(): Int {
+    this.pos
+  }
+
+  readonly fun isAtEnd(): Bool {
+    this.pos >= this.data.size()
+  }
+
+  mutable fun readByte(): Int {
+    if (this.pos >= this.data.size()) {
+      throw UnexpectedEOFError(this.pos)
+    };
+    b = this.data[this.pos].toInt();
+    this.!pos = this.pos + 1;
+    b
+  }
+
+  mutable fun expectTag(expectedTag: Int, expectedName: String): void {
+    startPos = this.pos;
+    actual = this.readByte();
+    if (actual != expectedTag) {
+      throw UnexpectedTagError(startPos, expectedName, actual)
+    }
+  }
+
+  mutable fun readUvarint(): Int {
+    result = 0;
+    shift = 0;
+    loop {
+      startPos = this.pos;
+      b = this.readByte();
+      if (shift >= 64 || (shift == 63 && b > 1)) {
+        throw VarintOverflowError(startPos)
+      };
+      !result = result.or(b.and(0x7F).shl(shift));
+      if (b.and(0x80) == 0) {
+        break result
+      };
+      !shift = shift + 7
+    }
+  }
+
+  mutable fun readRawString(): String {
+    len = this.readUvarint();
+    if (len < 0 || this.pos + len > this.data.size()) {
+      throw UnexpectedEOFError(this.pos)
+    };
+    start = this.pos;
+    bytes = Array::fillBy(len, i -> this.data[start + i]);
+    this.!pos = start + len;
+    String::fromUtf8(bytes)
+  }
+
+  mutable fun readBool(): Bool {
+    startPos = this.pos;
+    b = this.readByte();
+    if (b == kTagBoolFalse) {
+      false
+    } else if (b == kTagBoolTrue) {
+      true
+    } else {
+      throw UnexpectedTagError(startPos, "Bool", b)
+    }
+  }
+
+  mutable fun readFloat(): Float {
+    this.expectTag(kTagFloat, "Float");
+    text = this.readRawString();
+    text match {
+    | "NaN" -> Float::nan
+    | "Infinity" -> Float::inf
+    | "-Infinity" -> -Float::inf
+    | "-0.0" -> -0.0
+    | _ -> text.toFloat()
+    }
+  }
+
+  mutable fun readInt(): Int {
+    this.expectTag(kTagInt, "Int");
+    zigzagDecode(this.readUvarint())
+  }
+
+  mutable fun readString(): String {
+    this.expectTag(kTagString, "String");
+    this.readRawString()
+  }
+
+  mutable fun readSequence<T, S: Serialization.Serializer<T>>(
+    serializer: S,
+  ): mutable Serialization.SequenceReader<T> {
+    this.expectTag(kTagSequence, "Sequence");
+    count = this.readUvarint();
+    mutable BinarySequenceReader(this, serializer, count)
+  }
+
+  mutable fun readTuple(
+    size: Serialization.Size,
+  ): mutable Serialization.TupleReader {
+    this.expectTag(kTagTuple, "Tuple");
+    actual = this.readUvarint();
+    if (actual != size) {
+      throw Serialization.TupleSizeUnexpectedError(size, actual)
+    };
+    mutable BinaryTupleReader(this, actual)
+  }
+
+  mutable fun readKeyedSequence<
+    Tk,
+    Sk: Serialization.Serializer<Tk>,
+    Tv,
+    Sv: Serialization.Serializer<Tv>,
+  >(
+    keySerializer: Sk,
+    valueSerializer: Sv,
+  ): mutable Serialization.KeyedSequenceReader<Tk, Tv> {
+    this.expectTag(kTagKeyedSequence, "KeyedSequence");
+    count = this.readUvarint();
+    mutable BinaryKeyedSequenceReader(
+      this,
+      keySerializer,
+      valueSerializer,
+      count,
+    )
+  }
+
+  mutable fun readRecord(
+    _fieldNames: Array<String>,
+  ): mutable Serialization.RecordReader {
+    this.expectTag(kTagRecord, "Record");
+    count = this.readUvarint();
+    mutable BinaryRecordReader(this, count)
+  }
+
+  mutable fun readVoid(): void {
+    this.expectTag(kTagVoid, "Void")
+  }
+
+  mutable fun readOption<T, S: Serialization.Serializer<T>>(serializer: S): ?T {
+    startPos = this.pos;
+    b = this.readByte();
+    if (b == kTagOptionNone) {
+      None()
+    } else if (b == kTagOptionSome) {
+      Some(serializer.deserialize(this))
+    } else {
+      throw UnexpectedTagError(startPos, "Option", b)
+    }
+  }
+
+  mutable fun readType(): String {
+    this.expectTag(kTagType, "Type");
+    this.readRawString()
+  }
+
+  mutable fun readVariant(): (
+    String,
+    mutable Serialization.Reader,
+    () -> void,
+  ) {
+    this.expectTag(kTagVariant, "Variant");
+    tag = this.readRawString();
+    (tag, this, () -> void)
+  }
+
+  mutable fun readDynamic<T, V: Serialization.Visitor<T>>(_visitor: V): T {
+    throw Serialization.NotSupportedError("Binary.readDynamic()")
+  }
+}
+
+private mutable class BinarySequenceReader<T, S: Serialization.Serializer<T>>(
+  private reader: mutable BinaryReader,
+  private serializer: S,
+  private mutable remaining: Int,
+) extends Serialization.SequenceReader<T> {
+  mutable fun sizeHint(): Serialization.SizeHint {
+    Some(this.remaining)
+  }
+
+  mutable fun readValue(): ?T {
+    if (this.remaining <= 0) {
+      None()
+    } else {
+      this.!remaining = this.remaining - 1;
+      Some(this.serializer.deserialize(this.reader))
+    }
+  }
+
+  mutable fun end(): void {
+    if (this.remaining != 0) {
+      throw Serialization.CollectionNotDoneError()
+    }
+  }
+}
+
+private mutable class BinaryTupleReader(
+  private reader: mutable BinaryReader,
+  private mutable remaining: Int,
+) extends Serialization.TupleReader {
+  mutable fun readValue<T, S: Serialization.Serializer<T>>(serializer: S): T {
+    if (this.remaining <= 0) {
+      throw Serialization.TupleSizeOutOfBoundsError()
+    };
+    this.!remaining = this.remaining - 1;
+    serializer.deserialize(this.reader)
+  }
+
+  mutable fun end(): void {
+    if (this.remaining != 0) {
+      throw Serialization.CollectionNotDoneError()
+    }
+  }
+}
+
+private mutable class BinaryKeyedSequenceReader<
+  Tk,
+  Sk: Serialization.Serializer<Tk>,
+  Tv,
+  Sv: Serialization.Serializer<Tv>,
+>(
+  private reader: mutable BinaryReader,
+  private keySerializer: Sk,
+  private valueSerializer: Sv,
+  private mutable remaining: Int,
+) extends Serialization.KeyedSequenceReader<Tk, Tv> {
+  mutable fun sizeHint(): Serialization.SizeHint {
+    Some(this.remaining)
+  }
+
+  mutable fun readItem(): ?(Tk, Tv) {
+    if (this.remaining <= 0) {
+      None()
+    } else {
+      this.!remaining = this.remaining - 1;
+      k = this.keySerializer.deserialize(this.reader);
+      v = this.valueSerializer.deserialize(this.reader);
+      Some((k, v))
+    }
+  }
+
+  mutable fun end(): void {
+    if (this.remaining != 0) {
+      throw Serialization.CollectionNotDoneError()
+    }
+  }
+}
+
+private mutable class BinaryRecordReader(
+  private reader: mutable BinaryReader,
+  private mutable remaining: Int,
+) extends Serialization.RecordReader {
+  mutable fun readKey(): ?String {
+    if (this.remaining <= 0) {
+      None()
+    } else {
+      this.!remaining = this.remaining - 1;
+      Some(this.reader.readRawString())
+    }
+  }
+
+  mutable fun readValue<T, S: Serialization.Serializer<T>>(serializer: S): T {
+    serializer.deserialize(this.reader)
+  }
+
+  mutable fun end(): void {
+    if (this.remaining != 0) {
+      throw Serialization.CollectionNotDoneError()
+    }
+  }
+}
+
+module end;
