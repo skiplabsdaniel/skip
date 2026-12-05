@@ -53,7 +53,7 @@ base class NWatch{
   dirNameGetter: readonly Context ~> DirName,
   from: Tick,
   close: () ~> void,
-} extends CmdKind uses Unsafe.Downcastable
+} extends CmdKind
 
 class TNWatch<K: Key, F: File>{
   fn: (Array<(K, Array<F>)>, Tick, Bool) ~> void,
@@ -133,7 +133,7 @@ value class Arrow(parentName: DirName, childName: DirName) uses Orderable
 base class ArrowKey protected {
   parentName: DirName,
   childName: DirName,
-} uses Orderable, Unsafe.Downcastable, Show {
+} uses Orderable, Show {
   fun getKeyString(): String;
 }
 
@@ -155,7 +155,7 @@ class TArrowKey<K: Orderable & Show>{key: K} extends ArrowKey {
     | EQ() -> void
     | neq -> return neq
     };
-    tOther = Unsafe.cast(other, static);
+    tOther = other as TArrowKey<K> _;
     this.key.compare(tOther.key)
   }
 
