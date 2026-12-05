@@ -624,6 +624,7 @@ export default grammar({
         $.concurrent_expression,
         $.foreach_field_macro,
         $.foreach_function_macro,
+        $.foreach_child_macro,
         $.log_macro,
         $.env_macro,
         $.lambda_expression,
@@ -796,6 +797,18 @@ export default grammar({
         $.annotation,
         ",",
         commaSep1(choice($.macro_identifier, $.identifier)),
+        ")",
+        field("body", $._sequence_item),
+      ),
+
+    foreach_child_macro: ($) =>
+      seq(
+        "#forEachChild",
+        "(",
+        field("base", $.qualified_type_name),
+        ",",
+        $.macro_type_identifier,
+        optional(seq(",", $.macro_identifier)),
         ")",
         field("body", $._sequence_item),
       ),
