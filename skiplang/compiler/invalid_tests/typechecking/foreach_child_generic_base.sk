@@ -1,0 +1,8 @@
+base class B<+T>
+class C() extends B<Int>
+
+macro fun bad(): void {
+  #forEachChild(B<Int>, #Child) {
+    _ = typeName<#Child>()
+  }
+}

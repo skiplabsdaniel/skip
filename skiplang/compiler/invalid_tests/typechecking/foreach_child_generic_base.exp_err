@@ -1,0 +1,8 @@
+File "invalid_tests/typechecking/foreach_child_generic_base.sk", line 5, characters 17-22:
+#forEachChild base class cannot have type arguments
+3 |
+4 | macro fun bad(): void {
+5 |   #forEachChild(B<Int>, #Child) {
+  |                 ^^^^^^
+6 |     _ = typeName<#Child>()
+

@@ -64,6 +64,14 @@ module alias A = SkipAst;
 module ChildMap;
 
 const childDirName: SKStore.DirName = SKStore.DirName::create("/childCache/");
+const childDir: SKStore.EHandle<
+  SKStore.SID,
+  SKStore.StringFile,
+> = SKStore.EHandle(
+  SKStore.SID::keyType,
+  SKStore.StringFile::type,
+  childDirName,
+);
 
 fun getChildren(
   context: mutable SKStore.Context,
@@ -1977,6 +1985,14 @@ fun malias_expr_(
   | A.ForEachFunctionMacro(annotation, function, functionName, body) ->
     report_macro_usage(env, pos);
     A.ForEachFunctionMacro(annotation, function, functionName, k(body))
+  | A.ForEachChildMacro(baseClass, child, childName, body) ->
+    report_macro_usage(env, pos);
+    A.ForEachChildMacro(
+      maybe_malias_ty_name(env, baseClass),
+      child,
+      childName,
+      k(body),
+    )
   }
 }
 
@@ -2468,6 +2484,8 @@ fun ext_class_tparams_expr_(
     A.ForEachFieldMacro(field, fieldName, k(body))
   | A.ForEachFunctionMacro(annotation, function, functionName, body) ->
     A.ForEachFunctionMacro(annotation, function, functionName, k(body))
+  | A.ForEachChildMacro(baseClass, child, childName, body) ->
+    A.ForEachChildMacro(baseClass, child, childName, k(body))
   }
 }
 
@@ -3646,6 +3664,13 @@ fun expr_(
       annotation,
       function,
       functionName,
+      expr(context, env, body),
+    )
+  | A.ForEachChildMacro(baseClass, child, childName, body) ->
+    A.ForEachChildMacro(
+      type_name(context, env, baseClass),
+      child,
+      childName,
       expr(context, env, body),
     )
   | A.EnvMacro(varName) -> A.EnvMacro(varName)
