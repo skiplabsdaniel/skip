@@ -412,6 +412,31 @@ void SKIP_throwInvalidSynchronization();
 void SKIP_call_finalize(char*, char*);
 void SKIP_exit(SkipInt);
 void sk_heap_sort(sk_cell_t* arr, size_t n);
+
+typedef struct sk_gc_frame {
+  struct sk_gc_frame* prev;
+  uint32_t count;
+  uint32_t reserved;
+  void* roots[];
+} sk_gc_frame_t;
+
+void SKIP_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
+void SKIP_gc_pop_frame(sk_gc_frame_t* frame);
+sk_gc_frame_t* SKIP_gc_get_frame(void);
+void SKIP_gc_restore_frame(sk_gc_frame_t* frame);
+void SKIP_gc_set_exn_root(void* exn);
+void SKIP_gc_enable(void);
+void SKIP_gc_set_threshold(size_t bytes);
+void SKIP_gc_collect(void);
+uint64_t SKIP_gc_collections(void);
+size_t SKIP_gc_live_bytes(void);
+char* SKIP_gc_alloc_scan(size_t size);
+char* SKIP_gc_alloc_noscan(size_t size);
+void* SKIP_gc_calloc_scan(size_t size);
+void* SKIP_gc_calloc_noscan(size_t size);
+void sk_obstack_set_gc_hook(char* (*hook)(size_t));
+int sk_obstack_in_region(void);
+
 #ifdef SKIP32
 int SKIP_get_version();
 void sk_persistent_write(char* addr, size_t size);

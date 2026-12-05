@@ -131,6 +131,11 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/segments-reclaim"
 "$runtime_test_dir/segments-reclaim"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
+"$runtime_test_dir/gc-heap-stress"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \

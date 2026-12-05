@@ -76,6 +76,16 @@ typedef struct sk_obstack {
 } sk_obstack_t;
 
 static __thread sk_saved_obstack_t init_saved = {NULL, NULL, NULL};
+static __thread uint32_t sk_obstack_region_depth = 0;
+static __thread char* (*sk_obstack_gc_alloc_hook)(size_t) = NULL;
+
+void sk_obstack_set_gc_hook(char* (*hook)(size_t)) {
+  sk_obstack_gc_alloc_hook = hook;
+}
+
+int sk_obstack_in_region(void) {
+  return sk_obstack_region_depth > 0;
+}
 
 size_t sk_page_size(sk_obstack_t* page) {
   return page->size;
@@ -164,6 +174,11 @@ void sk_new_page() {
 }
 
 char* SKIP_Obstack_alloc(size_t size) {
+  if (__builtin_expect(
+          sk_obstack_gc_alloc_hook != NULL && sk_obstack_region_depth == 0,
+          0)) {
+    return sk_obstack_gc_alloc_hook(size);
+  }
   char* result;
   size += 8;
   size = (size + 7) & ~7;
@@ -212,6 +227,7 @@ sk_saved_obstack_t* sk_saved_obstack(sk_obstack_t* page) {
 }
 
 sk_saved_obstack_t* SKIP_new_Obstack() {
+  sk_obstack_region_depth++;
   sk_saved_obstack_t* saved;
   if (head == NULL && page == NULL && end == NULL) {
     saved = &init_saved;
@@ -229,6 +245,9 @@ sk_saved_obstack_t* SKIP_new_Obstack() {
 }
 
 void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
+  if (sk_obstack_region_depth > 0) {
+    sk_obstack_region_depth--;
+  }
   sk_obstack_t* saved_page;
   char* saved_head;
   char* saved_end;
@@ -289,6 +308,9 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
   }
 
   sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+  if (sk_obstack_region_depth > 0) {
+    sk_obstack_region_depth--;
+  }
 
   return result;
 }
