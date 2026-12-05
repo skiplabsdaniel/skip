@@ -146,13 +146,7 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
 }
 
 static char* SKIP_intern_string(char* obj) {
-#ifdef SKIP64
   return sk_intern_string_palloc(obj);
-#else
-  size_t memsize = get_sk_string(obj)->size + 1;
-  char* result = shallow_intern_with(obj, memsize, sk_string_header_size, 0);
-  return result;
-#endif
 }
 
 void* SKIP_intern_shared(void* obj) {

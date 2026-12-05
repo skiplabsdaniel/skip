@@ -414,6 +414,7 @@ void SKIP_exit(SkipInt);
 void sk_heap_sort(sk_cell_t* arr, size_t n);
 #ifdef SKIP32
 int SKIP_get_version();
+void sk_persistent_write(char* addr, size_t size);
 #endif
 
 #endif
