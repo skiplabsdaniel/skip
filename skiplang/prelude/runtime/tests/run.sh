@@ -172,6 +172,14 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
   "$runtime_test_dir/size-classes.o" -o "$runtime_test_dir/size-classes.wasm"
 node "$runtime_test_sources/alloc_size_classes.mjs" "$runtime_test_dir/size-classes.wasm"
 
+clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
+  -Wall -Wextra -Werror -Wno-c2x-extensions -I"$runtime_test_sources/.." -c \
+  "$runtime_test_sources/wasm_segments_and_dedup.c" -o "$runtime_test_dir/wasm-seg-dedup.o"
+"$runtime_test_linker" --no-entry --initial-memory=16777216 \
+  --export=check_wasm_segments_and_dedup \
+  "$runtime_test_dir/wasm-seg-dedup.o" -o "$runtime_test_dir/wasm-seg-dedup.wasm"
+node "$runtime_test_sources/wasm_segments_and_dedup.mjs" "$runtime_test_dir/wasm-seg-dedup.wasm"
+
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/string_to_float.c" \
   -o "$runtime_test_dir/string-to-float.o"
