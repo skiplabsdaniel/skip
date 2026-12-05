@@ -164,6 +164,18 @@ void SKIP_palloc_stats_end(void) {
   // Not implemented
 }
 
+void* sk_palloc_noscan(size_t size) {
+  return sk_palloc(size);
+}
+
+char* sk_intern_string_palloc(char* obj) {
+  return obj;
+}
+
+void sk_unintern_string(char* /* obj */) {
+  // Not implemented
+}
+
 uint32_t SKIP_get_persistent_size() {
   return (uint32_t)bump_pointer;
 }
