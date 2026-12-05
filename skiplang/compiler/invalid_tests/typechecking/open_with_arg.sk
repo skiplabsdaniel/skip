@@ -1,0 +1,2 @@
+@open("arg")
+base class BadOpen

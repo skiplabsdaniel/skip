@@ -382,6 +382,16 @@ fun check_const_private_abstract(con: N.Const_def): void {
 }
 
 fun check_class_rules(cla: N.Class_def): void {
+  annotationsContainParam(cla.annotations, "@open", cla.name.i0) match {
+  | Some(param) ->
+    if (!param.isEmpty()) {
+      SkipError.error(cla.name.i0, "@open does not take arguments")
+    };
+    if (!(cla.kind is A.KBase())) {
+      SkipError.error(cla.name.i0, "@open can only be applied to a base class")
+    }
+  | None() -> void
+  };
   if (
     annotationsContainParam(
       cla.annotations,
@@ -1105,6 +1115,9 @@ fun check_type_alias(
   ta: A.Type_alias_def,
 ): void {
   A.checkAnnotationNames(ta.annotations, ta.name.i0);
+  if (annotationsContainParam(ta.annotations, "@open", ta.name.i0).isSome()) {
+    SkipError.error(ta.name.i0, "@open can only be applied to a base class")
+  };
   env = make_env();
   acc = mutable ClassAcc{};
   env1 = ta.tparams.foldl(type_alias_parameter, env);
@@ -1163,6 +1176,9 @@ fun const_def_with_acc(
   env: Env,
   cst: A.Const_def,
 ): N.Const_def {
+  if (annotationsContainParam(cst.annotations, "@open", cst.name.i0).isSome()) {
+    SkipError.error(cst.name.i0, "@open can only be applied to a base class")
+  };
   !env.in_deferred = cst.deferred_.isSome();
   (from_, source, (localsErrors, value)) = const_val(
     context,

@@ -1,0 +1,6 @@
+File "invalid_tests/typechecking/open_with_arg.sk", line 2, characters 12-18:
+@open does not take arguments
+1 | @open("arg")
+2 | base class BadOpen
+  |            ^^^^^^^
+

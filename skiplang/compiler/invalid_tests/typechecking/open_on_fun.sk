@@ -1,0 +1,4 @@
+@open
+fun bad(): void {
+  void
+}

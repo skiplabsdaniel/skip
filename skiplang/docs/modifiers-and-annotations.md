@@ -545,6 +545,22 @@ allocating.
 makes the function permanently ineligible for inlining, which is why real uses
 pair it with `@no_inline`.
 
+### Class extensibility
+
+**`@open`** (no arguments; valid only on a `base class`) marks a `base class` as
+an open framework extension point that may have zero concrete subclasses in a
+given compilation unit or additional subclasses added by downstream code:
+
+- Pattern matches on an `@open base class` are never exhausted by listing only
+  its currently known concrete children — a wildcard (`_`) or base-class arm
+  (`OpenBase _`) is required.
+- Matching against an `@open base class` (or a closed parent whose children are
+  `@open`) with zero concrete subclasses compiles cleanly without needing a
+  `Dummy*` subclass.
+- Using `@open` on a final `class`, `value class`, `trait`, function, method,
+  constant, or type alias — or passing arguments (`@open("...")`) — is a compile
+  error.
+
 ### Diagnostics and tooling
 
 **`@synonym("name")`** registers an alternate name for a method, used *only* by

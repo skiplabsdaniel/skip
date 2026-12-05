@@ -1,0 +1,7 @@
+File "invalid_tests/typechecking/open_on_fun.sk", line 2, characters 5-7:
+@open can only be applied to a base class
+1 | @open
+2 | fun bad(): void {
+  |     ^^^
+3 |   void
+

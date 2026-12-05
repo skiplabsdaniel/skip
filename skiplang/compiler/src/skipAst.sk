@@ -186,6 +186,7 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@no_inline",
     "@no_return",
     "@no_throw",
+    "@open",
     "@synonym",
     "@wasm_export",
   ].map(name -> (name, name)).collect(Map);
@@ -359,6 +360,11 @@ base class Callable_def{
     this.checkAllocContract();
     this.checkNoDeadContract();
     checkAnnotationNames(this.annotations, this.name.i0);
+    if (
+      annotationsContainParam(this.annotations, "@open", this.name.i0).isSome()
+    ) {
+      SkipError.error(this.name.i0, "@open can only be applied to a base class")
+    }
   }
 }
 

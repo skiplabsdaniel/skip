@@ -1,0 +1,11 @@
+File "invalid_tests/typechecking/open_child_non_exhaustive.sk", line 8, characters 3-3:
+Non-exhaustive pattern match found.
+The following is the structure of a value that won't be matched:
+ | OpenSub _
+ 6 |
+ 7 | fun f(p: Parent): Int {
+ 8 |   p match {
+   |   ^^^^^^^^^
+ 9 |   | ClosedChild() -> 1
+   |   ^^^^^^^^^^^^^^^^^^^^
+
