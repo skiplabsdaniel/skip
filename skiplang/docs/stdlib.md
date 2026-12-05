@@ -182,7 +182,14 @@ fun topKeys(m: Map<String, Int>, minCount: Int): Array<String> {
   - Parse/encode: `JSON.decode(str): JSON.Value`, `val.encode(): String`, `val.print(space = 2)`.
   - Typed accessors: `expectObject`/`Array`/`Int`/`Float`/`String`/`Bool`; `obj.getString(k)` / `obj.maybeGetString(k)`.
   - **Gotcha**: `JSON.Object` throws `InvalidJSONError` on duplicate keys.
-  - Typed serde: `JSON.serialize(v, serializer)` / `JSON.deserialize(s, serializer)` using `T::meta` (`Int::meta`, `String::meta`, `Option::meta`, `Array::meta`, `Map::meta`, etc.).
+  - Typed serde: `JSON.serialize(v, serializer)` / `JSON.deserialize(s, serializer)` using `T::meta` (`Void::meta`, `Bool::meta`, `Int::meta`, `Float::meta`, `String::meta`, `Char::meta`, `Int8`..`Int32::meta`, `UInt8`..`UInt64::meta`, `Option::meta`, `Result::meta`, `Box::meta`, `Array::meta`, `Vector::meta`, `Set::meta`, `Map::meta`, plus `Serialization.BytesSerializer`, `Tuple2Serializer`, `Tuple3Serializer`).
+- **`Binary` (`stdlib/serialization/BinarySerializer.sk`)**:
+  - Compact self-delimited wire format (`Binary.serialize(v, serializer): Result<Array<UInt8>, Serialization.SerializationError>`, `Binary.deserialize(bytes, serializer)`) with zigzag+ULEB128 ints, Ryu floats (preserving `-0.0`, `Infinity`, `NaN`), UTF-8 strings, nested `Option<Option<T>>`, records, tuples, and variants; throws typed `Binary.UnexpectedEOFError` / `UnexpectedTagError` / `TrailingDataError` / `VarintOverflowError`.
+- **Polymorphic & macro-derived `Serialization` (`stdlib/serialization/PolySerializer.sk`)**:
+  - `mutable Serialization.PolyRegistry<Base>` (`mcreate`, `mcreateIndexed` / `mcreateIndexedRegistry<Base: HasTypeName>()`, `register(ser){tag = typeName<T>()}`, `registerAlias{alias, target}`, `build(): PolySerializer<Base>`).
+  - `Serialization.PolySerializer<Base>` (extends `BoxedSerializer<Base>`, implements `Serializer<Base>`): $O(1)$ encode via `HasTypeName` (with `is T _` fallback for non-`HasTypeName` bases), $O(1)$ tag/alias decode, `deserializeAs<Expected>(reader)` and `narrow<Expected>()` (no `Unsafe.unsafeCast`), typed errors (`DuplicateTagError`, `DuplicateTypeError`, `UnregisteredTypeError`, `UnknownTagError`, `TypeMismatchError`, `UnknownAliasTargetError`).
+  - `Serialization.LazySerializer<T>(() ~> ...)` for recursive hierarchies (pair with a top-level `const` serializer for $O(1)$ recursive dispatch).
+  - `Serialization.Serializable` (auto-derives `serializeTo` via `#forEachField`) & `Serialization.Serde` + `Serialization.SerdeSerializer(MyClass)` + `Serialization.readRecord0`..`readRecord4` helpers; pairs cleanly with `#forEachChild(Base, #Child)` + `#forEachFunction` for hybrid auto-registration.
 - **Testing in prelude (`stdlib/testing/`)**: `Assert.sk` (`assertEqual`, `assertTrue`, `assertThrows`, …) and `QuickCheck` (`QuickCheck.assert(gen, prop)`). Prefer `sktest` (`@test`, `SKTest.expectEq`) for package test suites — see [tooling-and-ffi.md](tooling-and-ffi.md).
 
 ---
