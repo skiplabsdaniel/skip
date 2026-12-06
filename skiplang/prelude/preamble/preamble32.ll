@@ -49,6 +49,7 @@ declare void @SKIP_gc_restore_frame(ptr) nounwind willreturn
 declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
 declare void @SKIP_gc_enable() nounwind willreturn
 declare void @SKIP_gc_collect()
+declare void @SKIP_gc_collect_minor()
 declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
 declare void @SKIP_gc_write_barrier_slow(ptr, ptr) nounwind willreturn
 declare noalias align 4 ptr @SKIP_gc_alloc_scan_slow(i32) allocsize(0)

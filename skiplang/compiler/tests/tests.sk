@@ -553,6 +553,14 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       "  b = \"right-\" + i.toString();\n" +
       "  StrPair(a, b)\n" +
       "}\n" +
+      "@no_inline\n" +
+      "@gc\n" +
+      "fun appendInAtGc(out: mutable Vector<String>, n: Int): String {\n" +
+      "  _junk = Array::fillBy(64, j -> j + n);\n" +
+      "  s = \"atgc-\" + n.toString();\n" +
+      "  out.push(s);\n" +
+      "  s\n" +
+      "}\n" +
       "fun main(): void {\n" +
       "  kept = buildCycle(42);\n" +
       "  (tcoRes, rootId) = tcoSum(1000, \"init\", kept);\n" +
@@ -599,6 +607,9 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       "    if (v != \"hello-skstore\") invariant_violation(\"skstore mismatch\");\n" +
       "    SKStore.CStop(None())\n" +
       "  });\n" +
+      "  atGcVec = mutable Vector<String>[];\n" +
+      "  for (i in Range(0, 20)) _ = appendInAtGc(atGcVec, i);\n" +
+      "  localGC();\n" +
       "  p42 = map[\"k42\"];\n" +
       "  backId = kept.next match {\n" +
       "  | Some(inner) ->\n" +
@@ -609,11 +620,11 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       "  | None() -> -2\n" +
       "  };\n" +
       "  print_string(\n" +
-      "    `ok:${tcoRes}:${rootId}:${backId}:${keptLargeScan[0].label}:${keptLargeScan[2499].label}:${keptLargeNoscan[3999]}:${p42.a}|${p42.b}:${midCaught}:${rethrows}`,\n" +
+      "    `ok:${tcoRes}:${rootId}:${backId}:${keptLargeScan[0].label}:${keptLargeScan[2499].label}:${keptLargeNoscan[3999]}:${p42.a}|${p42.b}:${midCaught}:${rethrows}:${atGcVec[19]}`,\n" +
       "  )\n" +
       "}\n",
   );
-  expected = "ok:mark-200:42:42:large-wb-39:kept-2499:27993:left-42|right-42:100:100\n";
+  expected = "ok:mark-200:42:42:large-wb-39:kept-2499:27993:left-42|right-42:100:100:atgc-19\n";
   try {
     for (opt in Array["-O0", "-O2"]) {
       bin = `${dir}/prog_${opt}`;
