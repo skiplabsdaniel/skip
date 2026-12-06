@@ -296,7 +296,7 @@ fun graph(
     ReactiveModel.dirName("escape", "enabled"),
     (_context, writer, key, values) ~> {
       c = values.first.value;
-      writer.set(key, EnabledFile(c.optLevel > 0 && !c.localGC))
+      writer.set(key, EnabledFile(c.optLevel > 0))
     },
   );
   functions.map(
