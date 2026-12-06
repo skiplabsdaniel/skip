@@ -105,7 +105,7 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   void* results = sk_parallel_map_results_create(count);
   for (auto& worker : state) {
     void* transferred;
-    if (retain_arenas) {
+    if (retain_arenas && !sk_obstack_gc_enabled()) {
       SKIP_adopt_Obstack(worker.arena);
       transferred = worker.results;
     } else {

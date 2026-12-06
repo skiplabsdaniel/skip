@@ -74,7 +74,7 @@ void SKIP_gc_set_exn_root(void* exn) {
 }
 
 static inline int sk_gc_is_active(void) {
-  return sk_gc_enabled && !sk_obstack_in_region() && !sk_gc_in_collect;
+  return sk_gc_enabled && !sk_gc_in_collect;
 }
 
 /*****************************************************************************/
@@ -121,11 +121,13 @@ typedef struct sk_gc_block {
   uint32_t pad32;
   struct sk_gc_block* prev;
   struct sk_gc_block* next;
+  struct sk_gc_block* all_prev;
   struct sk_gc_block* all_next;
+  struct sk_gc_block* young_next;
 #ifdef SKIP32
-  uint32_t pad[9];
+  uint32_t pad[7];
 #else
-  uint64_t pad[3];
+  uint64_t pad[1];
 #endif
   // Offset 64..95: lines occupied by OLD survivors (lines 0..4 always 1).
   uint64_t old_line_bits[4];
@@ -154,10 +156,11 @@ typedef struct sk_gc_large {
   void* obj_ptr;  // recorded on mark for SK_GC_VERIFY_WB
   struct sk_gc_large* prev;
   struct sk_gc_large* next;
+  struct sk_gc_large* young_next;
 #ifdef SKIP64
-  uint64_t align_pad[3];
+  uint64_t align_pad[2];
 #else
-  uint32_t align_pad[2];
+  uint32_t align_pad[1];
 #endif
 } sk_gc_large_t;
 
@@ -177,7 +180,9 @@ typedef struct {
   size_t empty_block_limit;
   // All active 64 KiB blocks and large objects.
   sk_gc_block_t* all_blocks;
+  sk_gc_block_t* young_blocks;
   sk_gc_large_t* large_list;
+  sk_gc_large_t* young_large;
   // Open-addressed hash set of live 64 KiB block base addresses.
   uintptr_t* block_set;
   size_t block_set_cap;
@@ -194,7 +199,9 @@ typedef struct {
   size_t remset_list_cap;
   // Accounting & thresholds.
   size_t young_bytes;
+  size_t min_nursery_budget;
   size_t nursery_budget;
+  int fixed_nursery;
   size_t old_bytes_since_major;
   size_t old_live_bytes;
   size_t major_min_threshold;
@@ -266,16 +273,20 @@ static void sk_gc_free_block_os(sk_gc_block_t* blk) {
 static void sk_gc_init_heap(void) {
   if (g_gc_heap.initialized) return;
   g_gc_heap.initialized = 1;
-  g_gc_heap.nursery_budget = 2 * 1024 * 1024;       // 2 MiB nursery
-  g_gc_heap.major_min_threshold = 16 * 1024 * 1024; // 16 MiB major floor
-  g_gc_heap.empty_block_limit = 32;                 // cache up to 2 MiB
+  g_gc_heap.min_nursery_budget = 2 * 1024 * 1024;    // 2 MiB floor
+  g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
+  g_gc_heap.fixed_nursery = 0;
+  g_gc_heap.major_min_threshold = 16 * 1024 * 1024;  // 16 MiB major floor
+  g_gc_heap.empty_block_limit = 64;                  // cache up to 4 MiB
   g_gc_heap.stress_mode = 0;
   g_gc_heap.verify_wb = 0;
 #ifdef SKIP64
   const char* stress = getenv("SK_GC_STRESS");
   if (stress != NULL && stress[0] != '\0' && stress[0] != '0') {
     g_gc_heap.stress_mode = 1;
+    g_gc_heap.min_nursery_budget = 64 * 1024;
     g_gc_heap.nursery_budget = 64 * 1024;
+    g_gc_heap.fixed_nursery = 1;
     g_gc_heap.major_min_threshold = 256 * 1024;
     g_gc_heap.empty_block_limit = 4;
   }
@@ -287,7 +298,9 @@ static void sk_gc_init_heap(void) {
   if (nursery_kb != NULL && nursery_kb[0] != '\0') {
     long kb = atol(nursery_kb);
     if (kb > 0) {
+      g_gc_heap.min_nursery_budget = (size_t)kb * 1024;
       g_gc_heap.nursery_budget = (size_t)kb * 1024;
+      g_gc_heap.fixed_nursery = 1;
     }
   }
   const char* thresh_kb = getenv("SK_GC_THRESHOLD_KB");
@@ -297,7 +310,9 @@ static void sk_gc_init_heap(void) {
       size_t bytes = (size_t)kb * 1024;
       g_gc_heap.major_min_threshold = bytes;
       if (bytes < g_gc_heap.nursery_budget) {
+        g_gc_heap.min_nursery_budget = bytes;
         g_gc_heap.nursery_budget = bytes;
+        g_gc_heap.fixed_nursery = 1;
       }
     }
   }
@@ -312,7 +327,6 @@ void SKIP_gc_enable(void) {
   sk_gc_init_heap();
   sk_gc_enabled = 1;
   sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
-  sk_obstack_set_gc_pause_hook(sk_gc_flush_cursors);
   sk_intern_set_gc_owns_hook(sk_gc_owns_ptr);
 }
 
@@ -390,6 +404,32 @@ static void sk_gc_block_set_insert(sk_gc_block_t* blk) {
   g_gc_heap.block_set_len++;
 }
 
+static void sk_gc_block_set_remove(sk_gc_block_t* blk) {
+  if (g_gc_heap.block_set == NULL) return;
+  size_t mask = g_gc_heap.block_set_cap - 1;
+  uintptr_t key = (uintptr_t)blk;
+  size_t idx = sk_gc_ptr_hash(key >> 16) & mask;
+  while (g_gc_heap.block_set[idx] != 0) {
+    if (g_gc_heap.block_set[idx] == key) {
+      // Backward-shift deletion preserves open-addressing probe chains in O(1).
+      size_t hole = idx;
+      size_t cur = (hole + 1) & mask;
+      while (g_gc_heap.block_set[cur] != 0) {
+        size_t natural = sk_gc_ptr_hash(g_gc_heap.block_set[cur] >> 16) & mask;
+        if (((cur - natural) & mask) >= ((cur - hole) & mask)) {
+          g_gc_heap.block_set[hole] = g_gc_heap.block_set[cur];
+          hole = cur;
+        }
+        cur = (cur + 1) & mask;
+      }
+      g_gc_heap.block_set[hole] = 0;
+      g_gc_heap.block_set_len--;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+}
+
 static inline sk_gc_block_t* sk_gc_find_block(const void* ptr) {
   if (g_gc_heap.block_set == NULL) return NULL;
   uintptr_t base = (uintptr_t)ptr & ~SK_GC_BLOCK_MASK;
@@ -439,6 +479,32 @@ static void sk_gc_large_set_insert(sk_gc_large_t* lg) {
   while (g_gc_heap.large_set[idx] != NULL) idx = (idx + 1) & mask;
   g_gc_heap.large_set[idx] = lg;
   g_gc_heap.large_set_len++;
+}
+
+static void sk_gc_large_set_remove(sk_gc_large_t* lg) {
+  if (g_gc_heap.large_set == NULL) return;
+  size_t mask = g_gc_heap.large_set_cap - 1;
+  uintptr_t key = (uintptr_t)(lg + 1);
+  size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
+  while (g_gc_heap.large_set[idx] != NULL) {
+    if (g_gc_heap.large_set[idx] == lg) {
+      size_t hole = idx;
+      size_t cur = (hole + 1) & mask;
+      while (g_gc_heap.large_set[cur] != NULL) {
+        uintptr_t ckey = (uintptr_t)(g_gc_heap.large_set[cur] + 1);
+        size_t natural = sk_gc_ptr_hash(ckey >> 4) & mask;
+        if (((cur - natural) & mask) >= ((cur - hole) & mask)) {
+          g_gc_heap.large_set[hole] = g_gc_heap.large_set[cur];
+          hole = cur;
+        }
+        cur = (cur + 1) & mask;
+      }
+      g_gc_heap.large_set[hole] = NULL;
+      g_gc_heap.large_set_len--;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
 }
 
 static sk_gc_large_t* sk_gc_find_large(void* mem) {
@@ -536,12 +602,13 @@ static void sk_gc_remset_insert(void* owner) {
 
 static void sk_gc_remset_clear(void) {
   if (g_gc_heap.remset_list_len == 0) return;
+  for (size_t i = 0; i < g_gc_heap.remset_list_len; i++) {
+    sk_gc_large_t* lg = sk_gc_find_large_obj(g_gc_heap.remset_list[i]);
+    if (lg != NULL) lg->in_remset = 0;
+  }
   if (g_gc_heap.remset_set != NULL) {
     memset(g_gc_heap.remset_set, 0,
            g_gc_heap.remset_set_cap * sizeof(uintptr_t));
-  }
-  for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL; lg = lg->next) {
-    lg->in_remset = 0;
   }
   g_gc_heap.remset_list_len = 0;
 }
@@ -823,6 +890,27 @@ static void sk_gc_verify_write_barriers(void) {
 /* Generational Minor GC & Full Major GC. */
 /*****************************************************************************/
 
+static inline void sk_gc_mark_block_young(sk_gc_block_t* blk) {
+  if (!blk->has_young) {
+    blk->has_young = 1;
+    blk->young_next = g_gc_heap.young_blocks;
+    g_gc_heap.young_blocks = blk;
+  }
+}
+
+static inline void sk_gc_unlink_all_block(sk_gc_block_t* blk) {
+  if (blk->all_prev != NULL) {
+    blk->all_prev->all_next = blk->all_next;
+  } else {
+    g_gc_heap.all_blocks = blk->all_next;
+  }
+  if (blk->all_next != NULL) {
+    blk->all_next->all_prev = blk->all_prev;
+  }
+  blk->all_prev = NULL;
+  blk->all_next = NULL;
+}
+
 static void sk_gc_collect_major_internal(void);
 
 static void sk_gc_collect_minor_internal(void) {
@@ -834,11 +922,11 @@ static void sk_gc_collect_minor_internal(void) {
   }
 #endif
 
-  // 1. Clear young_line_bits and non-OLD mark_bits only on blocks with young
-  //    allocations, and clear `marked` only on YOUNG large objects.
-  for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;
-       blk = blk->all_next) {
-    if (!blk->has_young) continue;
+  // 1. Clear young_line_bits and non-OLD mark_bits ONLY on blocks in
+  //    `young_blocks` (O(young), never scanning OLD blocks!), and clear
+  //    `marked` ONLY on `young_large`.
+  for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
+       blk = blk->young_next) {
     memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
     for (size_t w = 0; w < 128; w++) {
       uint64_t keep = 0;
@@ -851,10 +939,9 @@ static void sk_gc_collect_minor_internal(void) {
       blk->mark_bits[w] &= keep;
     }
   }
-  for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL; lg = lg->next) {
-    if (lg->gen == SK_GC_GEN_YOUNG) {
-      lg->marked = 0;
-    }
+  for (sk_gc_large_t* lg = g_gc_heap.young_large; lg != NULL;
+       lg = lg->young_next) {
+    lg->marked = 0;
   }
 
   // 2. Mark ONLY YOUNG objects reachable from shadow stack, exn root, and
@@ -935,19 +1022,15 @@ static void sk_gc_collect_minor_internal(void) {
   }
   sk_stack_free(&stack);
 
-  // 3. Sweep YOUNG blocks: recycle completely dead blocks, promote surviving
-  //    young lines to OLD in place, and enqueue recyclable partially-live
-  //    blocks for line-hole reuse.
+  // 3. Sweep ONLY `young_blocks` in O(young_blocks): O(1) unlink + O(1)
+  //    backward-shift removal from `block_set` (ZERO full table rebuilds!).
   size_t promoted_bytes = 0;
-  int blocks_changed = 0;
-  sk_gc_block_t** prev_all = &g_gc_heap.all_blocks;
-  for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;) {
-    sk_gc_block_t* next_all = blk->all_next;
-    if (!blk->has_young) {
-      prev_all = &blk->all_next;
-      blk = next_all;
-      continue;
-    }
+  sk_gc_block_t* yblk = g_gc_heap.young_blocks;
+  g_gc_heap.young_blocks = NULL;
+  while (yblk != NULL) {
+    sk_gc_block_t* blk = yblk;
+    yblk = blk->young_next;
+    blk->young_next = NULL;
     blk->has_young = 0;
     size_t newly_promoted = sk_gc_count_lines(blk->young_line_bits);
     promoted_bytes += newly_promoted * SK_GC_LINE_SIZE;
@@ -957,8 +1040,9 @@ static void sk_gc_collect_minor_internal(void) {
     blk->old_line_bits[0] |= SK_GC_HEADER_LINES_MASK;
     size_t occupied = sk_gc_count_lines(blk->old_line_bits);
     if (occupied <= SK_GC_FIRST_DATA_LINE) {
-      // Zero live objects in this block: recycle immediately!
-      *prev_all = next_all;
+      // Zero live objects in this block: recycle immediately in O(1)!
+      sk_gc_unlink_all_block(blk);
+      sk_gc_block_set_remove(blk);
       if (blk->in_recyclable) {
         if (blk->prev != NULL) {
           blk->prev->next = blk->next;
@@ -971,9 +1055,7 @@ static void sk_gc_collect_minor_internal(void) {
         blk->in_recyclable = 0;
       }
       sk_gc_recycle_or_free_block(blk);
-      blocks_changed = 1;
     } else {
-      prev_all = &blk->all_next;
       if (g_gc_heap.stress_mode) {
         for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
           if (!sk_bit_test(blk->old_line_bits, l)) {
@@ -987,43 +1069,32 @@ static void sk_gc_collect_minor_internal(void) {
         sk_gc_recyclable_push(blk->kind, blk);
       }
     }
-    blk = next_all;
-  }
-  if (blocks_changed) {
-    size_t target = 256;
-    while (target * 7 < (g_gc_heap.block_set_len + 1) * 10) target *= 2;
-    sk_gc_block_set_rebuild(target);
   }
 
-  // 4. Sweep YOUNG large objects: free dead, promote survivors to OLD.
-  int large_changed = 0;
-  for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL;) {
-    sk_gc_large_t* next_lg = lg->next;
-    if (lg->gen == SK_GC_GEN_YOUNG) {
-      if (!lg->marked) {
-        if (lg->prev != NULL) {
-          lg->prev->next = next_lg;
-        } else {
-          g_gc_heap.large_list = next_lg;
-        }
-        if (next_lg != NULL) next_lg->prev = lg->prev;
-        if (g_gc_heap.stress_mode) {
-          memset(lg + 1, 0xDE, lg->payload_size);
-        }
-        sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
-        g_gc_heap.freed_large++;
-        large_changed = 1;
+  // 4. Sweep ONLY `young_large` in O(young_large) with O(1) hash removal.
+  sk_gc_large_t* ylg = g_gc_heap.young_large;
+  g_gc_heap.young_large = NULL;
+  while (ylg != NULL) {
+    sk_gc_large_t* lg = ylg;
+    ylg = lg->young_next;
+    lg->young_next = NULL;
+    if (!lg->marked) {
+      if (lg->prev != NULL) {
+        lg->prev->next = lg->next;
       } else {
-        lg->gen = SK_GC_GEN_OLD;
-        promoted_bytes += lg->payload_size;
+        g_gc_heap.large_list = lg->next;
       }
+      if (lg->next != NULL) lg->next->prev = lg->prev;
+      sk_gc_large_set_remove(lg);
+      if (g_gc_heap.stress_mode) {
+        memset(lg + 1, 0xDE, lg->payload_size);
+      }
+      sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
+      g_gc_heap.freed_large++;
+    } else {
+      lg->gen = SK_GC_GEN_OLD;
+      promoted_bytes += lg->payload_size;
     }
-    lg = next_lg;
-  }
-  if (large_changed) {
-    size_t target = 64;
-    while (target * 7 < (g_gc_heap.large_set_len + 1) * 10) target *= 2;
-    sk_gc_large_set_rebuild(target);
   }
 
   // All surviving YOUNG objects are now OLD -> zero OLD->YOUNG edges remain.
@@ -1032,6 +1103,15 @@ static void sk_gc_collect_minor_internal(void) {
   g_gc_heap.old_bytes_since_major += promoted_bytes;
   g_gc_heap.old_live_bytes += promoted_bytes;
   g_gc_heap.minor_collections++;
+
+  if (!g_gc_heap.fixed_nursery) {
+    size_t adaptive = g_gc_heap.old_live_bytes / 16;
+    if (adaptive < g_gc_heap.min_nursery_budget) {
+      adaptive = g_gc_heap.min_nursery_budget;
+    }
+    if (adaptive > 32 * 1024 * 1024) adaptive = 32 * 1024 * 1024;
+    g_gc_heap.nursery_budget = adaptive;
+  }
 
   // Escalate to Major GC when OLD generation grew enough (or periodically in
   // stress mode so dead OLD lines/blocks are poisoned and verified too).
@@ -1043,12 +1123,15 @@ static void sk_gc_collect_minor_internal(void) {
 
 static void sk_gc_collect_major_internal(void) {
   sk_gc_flush_cursors();
+  g_gc_heap.young_blocks = NULL;
+  g_gc_heap.young_large = NULL;
 
   // 1. Clear all mark_bits and line_bits across the entire heap.
   for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;
        blk = blk->all_next) {
     blk->live_count = 0;
     blk->has_young = 0;
+    blk->young_next = NULL;
     blk->in_recyclable = 0;
     blk->prev = NULL;
     blk->next = NULL;
@@ -1062,6 +1145,7 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.recyclable[1] = NULL;
   for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL; lg = lg->next) {
     lg->marked = 0;
+    lg->young_next = NULL;
   }
 
   // 2. Full mark from shadow stack + in-flight exception root.
@@ -1133,17 +1217,14 @@ static void sk_gc_collect_major_internal(void) {
   // 3. Sweep all blocks: return empty blocks to cache/OS, rebuild recyclable
   //    lists for partially-live blocks.
   size_t live_bytes = 0;
-  int blocks_changed = 0;
-  sk_gc_block_t** prev_all = &g_gc_heap.all_blocks;
   for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;) {
     sk_gc_block_t* next_all = blk->all_next;
     size_t occupied = sk_gc_count_lines(blk->old_line_bits);
     if (occupied <= SK_GC_FIRST_DATA_LINE) {
-      *prev_all = next_all;
+      sk_gc_unlink_all_block(blk);
+      sk_gc_block_set_remove(blk);
       sk_gc_recycle_or_free_block(blk);
-      blocks_changed = 1;
     } else {
-      prev_all = &blk->all_next;
       live_bytes += (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
       if (g_gc_heap.stress_mode) {
         for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
@@ -1159,7 +1240,9 @@ static void sk_gc_collect_major_internal(void) {
     }
     blk = next_all;
   }
-  if (blocks_changed) {
+  // Shrink block_set if heap shrank dramatically.
+  if (g_gc_heap.block_set_cap > 256 &&
+      g_gc_heap.block_set_len * 8 < g_gc_heap.block_set_cap) {
     size_t target = 256;
     while (target * 7 < (g_gc_heap.block_set_len + 1) * 10) target *= 2;
     sk_gc_block_set_rebuild(target);
@@ -1242,7 +1325,7 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block(uint8_t kind) {
     blk = sk_gc_alloc_block_os();
   }
   blk->kind = kind;
-  blk->has_young = 1;
+  blk->has_young = 0;
   blk->in_recyclable = 0;
   blk->pad8 = 0;
   blk->live_count = 0;
@@ -1250,12 +1333,16 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block(uint8_t kind) {
   blk->pad32 = 0;
   blk->prev = NULL;
   blk->next = NULL;
+  blk->all_prev = NULL;
+  blk->all_next = g_gc_heap.all_blocks;
+  if (g_gc_heap.all_blocks != NULL) g_gc_heap.all_blocks->all_prev = blk;
+  g_gc_heap.all_blocks = blk;
+  blk->young_next = NULL;
   memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
   blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
   memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
   memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
-  blk->all_next = g_gc_heap.all_blocks;
-  g_gc_heap.all_blocks = blk;
+  sk_gc_mark_block_young(blk);
   sk_gc_block_set_insert(blk);
   return blk;
 }
@@ -1290,7 +1377,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     sk_gc_block_t* cur = g_gc_heap.cur_blk[kind];
     if (cur != NULL &&
         sk_gc_find_next_hole(cur, alloc_sz, &hole_ptr, &hole_end)) {
-      cur->has_young = 1;
+      sk_gc_mark_block_young(cur);
       g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
       sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
       return hole_ptr;
@@ -1300,7 +1387,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     while (g_gc_heap.recyclable[kind] != NULL) {
       sk_gc_block_t* rblk = sk_gc_recyclable_pop(kind);
       if (sk_gc_find_next_hole(rblk, alloc_sz, &hole_ptr, &hole_end)) {
-        rblk->has_young = 1;
+        sk_gc_mark_block_young(rblk);
         g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
         g_gc_heap.cur_blk[kind] = rblk;
         if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = 0;
@@ -1335,6 +1422,8 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   lg->next = g_gc_heap.large_list;
   if (g_gc_heap.large_list != NULL) g_gc_heap.large_list->prev = lg;
   g_gc_heap.large_list = lg;
+  lg->young_next = g_gc_heap.young_large;
+  g_gc_heap.young_large = lg;
   sk_gc_large_set_insert(lg);
   if (kind == SK_GC_KIND_SCAN) {
     g_gc_heap.last_young_large_mem = (uintptr_t)(lg + 1);
