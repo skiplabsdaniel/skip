@@ -149,6 +149,12 @@ static char* SKIP_intern_string(char* obj) {
   return sk_intern_string_palloc(obj);
 }
 
+static int (*sk_intern_gc_owns_hook)(const void*) = NULL;
+
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*)) {
+  sk_intern_gc_owns_hook = hook;
+}
+
 void* SKIP_intern_shared(void* obj) {
   if (obj == NULL) {
     return NULL;
@@ -175,7 +181,8 @@ void* SKIP_intern_shared(void* obj) {
     void* toCopy = *delayed.value;
     size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
 
-    if (obstack_idx >= nbr_pages) {
+    if (obstack_idx >= nbr_pages &&
+        !(sk_intern_gc_owns_hook != NULL && sk_intern_gc_owns_hook(toCopy))) {
       if (!sk_is_static(toCopy)) {
         sk_incr_ref_count(toCopy);
       }
