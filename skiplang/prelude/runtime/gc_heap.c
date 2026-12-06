@@ -91,7 +91,7 @@ static inline int sk_gc_is_active(void) {
 #define SK_GC_DATA_LINES (SK_GC_LINES_PER_BLOCK - SK_GC_FIRST_DATA_LINE)
 #define SK_GC_HEADER_LINES_MASK ((uint64_t)0x1FULL)  // lines 0..4 reserved
 
-#define SK_GC_MIN_ALLOC ((size_t)16)
+#define SK_GC_MIN_ALLOC ((size_t)24)
 #define SK_GC_SMALL_MAX ((size_t)8192)
 #define SK_GC_RECYCLE_MIN_LINES 64  // >= 16 KiB free lines to recycle block
 
@@ -689,7 +689,9 @@ static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
   *out_ty = ty;
   size_t left = uninterned_metadata_byte_size(ty);
   size_t len = skip_object_len(ty, obj);
-  *out_total_bytes = left + (size_t)ty->m_userByteSize * len;
+  size_t total = left + (size_t)ty->m_userByteSize * len;
+  if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+  *out_total_bytes = total;
   return obj - left;
 }
 

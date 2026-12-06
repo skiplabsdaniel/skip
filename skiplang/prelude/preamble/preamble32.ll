@@ -83,8 +83,8 @@ define linkonce_odr noalias align 4 ptr @SKIP_gc_alloc_scan_inl(i32 %size) alway
 entry:
   %sz7 = add i32 %size, 7
   %aligned = and i32 %sz7, -8
-  %lt16 = icmp ult i32 %aligned, 16
-  %alloc_sz = select i1 %lt16, i32 16, i32 %aligned
+  %lt24 = icmp ult i32 %aligned, 24
+  %alloc_sz = select i1 %lt24, i32 24, i32 %aligned
   %p = load ptr, ptr @sk_gc_scan_ptr, align 4
   %e = load ptr, ptr @sk_gc_scan_end, align 4
   %pi = ptrtoint ptr %p to i32
@@ -105,8 +105,8 @@ define linkonce_odr noalias align 4 ptr @SKIP_gc_alloc_noscan_inl(i32 %size) alw
 entry:
   %sz7 = add i32 %size, 7
   %aligned = and i32 %sz7, -8
-  %lt16 = icmp ult i32 %aligned, 16
-  %alloc_sz = select i1 %lt16, i32 16, i32 %aligned
+  %lt24 = icmp ult i32 %aligned, 24
+  %alloc_sz = select i1 %lt24, i32 24, i32 %aligned
   %p = load ptr, ptr @sk_gc_noscan_ptr, align 4
   %e = load ptr, ptr @sk_gc_noscan_end, align 4
   %pi = ptrtoint ptr %p to i32
