@@ -43,14 +43,19 @@ class LambdaLazyCompute<K: frozen, F: frozen>(
   }
 }
 
-base class LazyDir protected {protected collect: Bool} extends Dir {
+base class LazyDir protected {
+  protected collect: Bool,
+  storage: DirStorage = DSPersisted(),
+} extends Dir {
   /* Updates the lazyGets ref counts and return as well a potentially updated
-    LazyDir in which dead keys have been removed. */
+    LazyDir in which dead keys have been removed, plus freed byte count. */
   fun updateLazyGets(
     refCountsOpt: ?KeyMap<Int>,
     newKeysOpt: ?KeySet,
     deadKeysOpt: ?KeySet,
-  ): (?KeyMap<Int>, ?this);
+  ): (?KeyMap<Int>, ?this, Int);
+
+  fun purgeTransientValues(): (this, Int);
 
   fun update(
     context: mutable Context,
@@ -62,6 +67,8 @@ base class LazyDir protected {protected collect: Bool} extends Dir {
 
 class TLazyDir{
   protected data: SortedMap<Key, LazyResult<File>> = SortedMap[],
+  protected entryBytes: SortedMap<Key, Int> = SortedMap[],
+  protected digests: SortedMap<Key, String> = SortedMap[],
   protected compute: LazyCompute<Key, File>,
   // When true, update() eagerly recomputes dirty entries and only propagates
   // to downstream readers when the recomputed value actually changed.
@@ -72,11 +79,32 @@ class TLazyDir{
     "SKSTORE_DELTA_LAZY_RETENTION",
   ).isSome(),
 } extends LazyDir, TDir {
+  fun purgeTransientValues(): (this, Int) {
+    if (this.storage == DSPersisted()) return (this, 0);
+    data = this.data;
+    entryBytes = this.entryBytes;
+    digests = this.digests;
+    freedBytes = 0;
+    for (key => value in this.data) {
+      value match {
+      | LDefined(arr, reads) ->
+        if (this.storage == DSTransientHashed()) {
+          !digests = digests.set(key, canonicalBlake3(arr))
+        };
+        !data[key] = LRemoved(reads);
+        entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
+        !entryBytes = entryBytes.remove(key)
+      | _ -> void
+      }
+    };
+    (this with {data, entryBytes, digests}, freedBytes)
+  }
+
   fun updateLazyGets(
     refCountsOpt: ?KeyMap<Int>,
     newKeysOpt: ?KeySet,
     deadKeysOpt: ?KeySet,
-  ): (?KeyMap<Int>, ?this) {
+  ): (?KeyMap<Int>, ?this, Int) {
     refCounts = this.castOrEmptyKeyMap(refCountsOpt);
     previousRefCounts = refCounts;
     newKeys = this.castOrEmptyKeySet(newKeysOpt);
@@ -129,7 +157,13 @@ class TLazyDir{
         },
       )
     };
+    freedBytes = 0;
     dirOpt = if (toRemove.isEmpty()) None() else {
+      entryBytes = this.entryBytes;
+      for (key in toRemove) {
+        entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
+        !entryBytes = entryBytes.remove(key)
+      };
       Some(
         if (this.deltaRetention && toRemove.size() > this.data.size() / 8) {
           // Expiring a cold-build batch can retire almost every row. Merge
@@ -137,6 +171,7 @@ class TLazyDir{
           // Use the OLD counts: only a final reference leaving without a new
           // read expires, exactly as in the count update above.
           this with {
+            entryBytes,
             data => this.data.mergeWith2(
               previousRefCounts.inner,
               deadKeys.getInner().inner,
@@ -157,12 +192,12 @@ class TLazyDir{
             ),
           }
         } else {
-          this.removeKeys(toRemove)
+          this.removeKeys(toRemove) with {entryBytes}
         },
       )
     };
     !refCountsOpt = if (refCounts.isEmpty()) None() else Some(refCounts);
-    (refCountsOpt, dirOpt)
+    (refCountsOpt, dirOpt, freedBytes)
   }
 
   protected fun removeKeys(keys: readonly Vector<Key>): this {
@@ -242,11 +277,16 @@ class TLazyDir{
               path = Path::create(dirtyReaderDirName, key);
               print_string(`INVALIDATED LAZY: ${path} (dependency changed)`)
             };
-            if (dir.compareOnUpdate) {
-              // compareOnUpdate path: remove old deps before the eager
-              // recomputation below registers new deps (they must not be
-              // removed along with the old ones), then only propagate to
-              // downstream readers if the recomputed value actually changed.
+            if (dir.compareOnUpdate || dir.storage == DSTransientHashed()) {
+              // compareOnUpdate / DSTransientHashed path: remove old deps
+              // before eager recomputation registers new deps, then only
+              // propagate to downstream readers when the recomputed value (or
+              // its canonical BLAKE3-256 digest) actually changed.
+              oldDigest = dir.digests.maybeGet(key);
+              dir.entryBytes.maybeGet(key).each(b ->
+                ctx.adjustLazyCachedBytes(-b)
+              );
+              !dir.entryBytes = dir.entryBytes.remove(key);
               oldValue match {
               | Some(LDefined(_, reads))
               | Some(LRemoved(reads)) ->
@@ -259,10 +299,13 @@ class TLazyDir{
               | _ -> void
               };
               !dir.data = dir.data.remove(key);
-              changed = if (oldValue is Some(LDefined _)) {
+              shouldRecompute =
+                oldValue is Some(LDefined _) ||
+                (dir.storage == DSTransientHashed() && oldDigest.isSome());
+              changed = if (shouldRecompute) {
                 // Eagerly recompute and compare. Skip when the old value was
-                // LRemoved (GC'd) — no point recomputing an entry nobody is
-                // reading; it will be recomputed on demand.
+                // LRemoved (GC'd) without a digest — no point recomputing an
+                // entry nobody is reading; it will be recomputed on demand.
                 ctx.setDir(dir);
                 arrowKey = TArrowKey::create{
                   parentName => dir.dirName,
@@ -280,20 +323,20 @@ class TLazyDir{
                   throw exn
                 };
                 ctx.leave(arrowKey);
-                // newResult is LazyComputed, so only LDefined/LAbsent occur on
-                // the right; the `_` on oldValue is required (the guard above
-                // does not narrow ?LazyResult) and correct — every other
-                // variant means "changed".
-                (oldValue, newResult) match {
-                | (Some(LDefined(old, _)), LDefined(new_, _)) ->
-                  // equalFileArrays rather than whole-array native_eq: the
-                  // latter rejects arrays of different concrete runtime types
-                  // even when their files are identical.
+                !dir = ctx.unsafeGetLazyDir(dir.dirName).typed();
+                (oldValue, oldDigest, newResult) match {
+                | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
                   !equalFileArrays(old, new_)
-                | (Some(LDefined _), LAbsent())
-                | (_, LDefined _) ->
+                | (_, Some(prevDigest), LDefined(new_, _)) ->
+                  nextDigest = canonicalBlake3(new_);
+                  !dir.digests = dir.digests.set(key, nextDigest);
+                  nextDigest != prevDigest
+                | (Some(LDefined _), _, LAbsent())
+                | (_, Some _, LAbsent())
+                | (_, _, LDefined _) ->
+                  !dir.digests = dir.digests.remove(key);
                   true
-                | (_, LAbsent()) -> false
+                | (_, None(), LAbsent()) -> false
                 }
               } else {
                 true
@@ -301,14 +344,15 @@ class TLazyDir{
               if (changed) {
                 ctx.updateDirtyReaders(Path::create(dirtyReaderDirName, key))
               };
-              // The fold accumulator is the very object doGet mutated (setDir
-              // above stores it in the context and doGet re-fetches it), so
-              // returning dir threads the recomputed entry out correctly.
               dir
             } else {
               // Default path: keep origin/main's exact operation order
               // (data.remove -> updateDirtyReaders -> removeDeps) and
               // unconditionally propagate.
+              dir.entryBytes.maybeGet(key).each(b ->
+                ctx.adjustLazyCachedBytes(-b)
+              );
+              !dir.entryBytes = dir.entryBytes.remove(key);
               !dir.data = dir.data.remove(key);
               ctx.updateDirtyReaders(Path::create(dirtyReaderDirName, key));
               oldValue match {
@@ -367,6 +411,19 @@ class TLazyDir{
 
     !dir = context.unsafeGetLazyDir(dirName).typed();
     !dir.data[key] = result;
+    result match {
+    | LDefined(x, _) ->
+      if (context.getLazyByteBudget().isSome()) {
+        oldB = dir.entryBytes.maybeGet(key).default(0);
+        newB = estimateArrayBytes(x);
+        !dir.entryBytes[key] = newB;
+        context.adjustLazyCachedBytes(newB - oldB)
+      };
+      if (dir.storage != DSPersisted()) {
+        context.markTransientTouched(dirName)
+      }
+    | _ -> void
+    };
     context.setDir(dir);
 
     if (context.debugMode) {
@@ -431,6 +488,7 @@ class TLazyDir{
     lazyFun: (mutable Context, DirName, Key) ~> ?Array<File>,
     collect: Bool = true,
     compareOnUpdate: Bool = false,
+    storage: DirStorage = DSPersisted(),
   ): Dir {
     static::createFor(
       context,
@@ -438,6 +496,7 @@ class TLazyDir{
       LambdaLazyCompute(lazyFun),
       collect,
       compareOnUpdate,
+      storage,
     )
   }
 
@@ -447,6 +506,7 @@ class TLazyDir{
     compute: LazyCompute<Key, File>,
     collect: Bool = true,
     compareOnUpdate: Bool = false,
+    storage: DirStorage = DSPersisted(),
   ): Dir {
     context.addRead(Path::dirTag(dirName));
     (context.fromContext.flatMap(ctx ->
@@ -455,14 +515,14 @@ class TLazyDir{
     | d @ Some _ -> d
     | _ -> context.unsafeMaybeGetLazyDir(dirName)
     }) match {
-    // Reuse only when the flags match too: compareOnUpdate changes update()
-    // behavior, so reusing a dir created with a different flag would silently
-    // keep the old behavior.
+    // Reuse only when the flags match too: compareOnUpdate and storage change
+    // update()/retention behavior.
     | Some(
       ldir,
     ) if (
       ldir.typed().compute == compute &&
-      ldir.typed().compareOnUpdate == compareOnUpdate
+      ldir.typed().compareOnUpdate == compareOnUpdate &&
+      ldir.storage == storage
     ) ->
       if (context.debugMode) {
         print_string(`REUSING: ${dirName}`);
@@ -483,6 +543,7 @@ class TLazyDir{
         compute,
         compareOnUpdate,
         collect,
+        storage,
       };
       context.updateDirtyReaders(Path::dirTag(dirName));
       context.setDir(newDir);
