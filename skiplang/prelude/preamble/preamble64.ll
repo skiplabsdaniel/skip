@@ -59,6 +59,94 @@ declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
 declare void @SKIP_gc_enable() nounwind willreturn
 declare void @SKIP_gc_collect()
 declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
+declare void @SKIP_gc_write_barrier_slow(ptr, ptr) nounwind willreturn
+declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) allocsize(0)
+
+@sk_gc_stack_top = external thread_local global ptr
+@sk_gc_scan_ptr = external thread_local global ptr
+@sk_gc_scan_end = external thread_local global ptr
+@sk_gc_noscan_ptr = external thread_local global ptr
+@sk_gc_noscan_end = external thread_local global ptr
+@sk_gc_young_scan_blk = external thread_local global i64
+
+define linkonce_odr void @SKIP_gc_push_frame_inl(ptr %frame, i32 %count) alwaysinline nounwind willreturn {
+  %top = load ptr, ptr @sk_gc_stack_top, align 8
+  store ptr %top, ptr %frame, align 8
+  %cnt_ptr = getelementptr inbounds i8, ptr %frame, i64 8
+  store i32 %count, ptr %cnt_ptr, align 4
+  %res_ptr = getelementptr inbounds i8, ptr %frame, i64 12
+  store i32 0, ptr %res_ptr, align 4
+  store ptr %frame, ptr @sk_gc_stack_top, align 8
+  ret void
+}
+
+define linkonce_odr void @SKIP_gc_pop_frame_inl(ptr %frame) alwaysinline nounwind willreturn {
+  %prev = load ptr, ptr %frame, align 8
+  store ptr %prev, ptr @sk_gc_stack_top, align 8
+  ret void
+}
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) alwaysinline allocsize(0) {
+entry:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt16 = icmp ult i64 %aligned, 16
+  %alloc_sz = select i1 %lt16, i64 16, i64 %aligned
+  %p = load ptr, ptr @sk_gc_scan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_scan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_scan_ptr, align 8
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %alloc_sz)
+  ret ptr %res
+}
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) alwaysinline allocsize(0) {
+entry:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt16 = icmp ult i64 %aligned, 16
+  %alloc_sz = select i1 %lt16, i64 16, i64 %aligned
+  %p = load ptr, ptr @sk_gc_noscan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_noscan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_noscan_ptr, align 8
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %alloc_sz)
+  ret ptr %res
+}
+
+define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) alwaysinline nounwind willreturn {
+entry:
+  %vnull = icmp eq ptr %val, null
+  br i1 %vnull, label %done, label %chk
+chk:
+  %oi = ptrtoint ptr %owner to i64
+  %base = and i64 %oi, -65536
+  %yblk = load i64, ptr @sk_gc_young_scan_blk, align 8
+  %is_young = icmp eq i64 %base, %yblk
+  br i1 %is_young, label %done, label %slow
+slow:
+  tail call void @SKIP_gc_write_barrier_slow(ptr %owner, ptr %val)
+  ret void
+done:
+  ret void
+}
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void

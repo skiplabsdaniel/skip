@@ -36,10 +36,16 @@
 #endif
 
 /*****************************************************************************/
-/* Shadow stack of exact GC roots. */
+/* Shadow stack & fast-path TLS globals (inlined by preamble64/32.ll). */
 /*****************************************************************************/
 
-static __thread sk_gc_frame_t* sk_gc_stack_top = NULL;
+__thread sk_gc_frame_t* sk_gc_stack_top = NULL;
+__thread char* sk_gc_scan_ptr = NULL;
+__thread char* sk_gc_scan_end = NULL;
+__thread char* sk_gc_noscan_ptr = NULL;
+__thread char* sk_gc_noscan_end = NULL;
+__thread uintptr_t sk_gc_young_scan_blk = 0;
+
 static __thread void* sk_gc_exn_root = NULL;
 extern void* SKIP_getExn(void);
 static __thread int sk_gc_enabled = 0;
@@ -160,10 +166,10 @@ _Static_assert(sizeof(sk_gc_large_t) % 16 == 0,
                "sk_gc_large_t must be 16-byte aligned");
 
 typedef struct {
-  // Active bump-pointer cursors for [SCAN, NOSCAN].
-  char* cur_ptr[2];
-  char* cur_end[2];
+  // Active block handles for [SCAN, NOSCAN] (cursors live in exported TLS
+  // globals `sk_gc_{scan,noscan}_{ptr,end}`).
   sk_gc_block_t* cur_blk[2];
+  uintptr_t last_young_large_mem;
   // Partially-live blocks with >= SK_GC_RECYCLE_MIN_LINES free lines.
   sk_gc_block_t* recyclable[2];
   // Thread-local cache of empty 64 KiB blocks (avoids syscall thrashing).
@@ -300,10 +306,13 @@ static void sk_gc_init_heap(void) {
   g_gc_heap.major_threshold = g_gc_heap.major_min_threshold;
 }
 
+static void sk_gc_flush_cursors(void);
+
 void SKIP_gc_enable(void) {
   sk_gc_init_heap();
   sk_gc_enabled = 1;
   sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
+  sk_obstack_set_gc_pause_hook(sk_gc_flush_cursors);
 }
 
 void SKIP_gc_set_threshold(size_t bytes) {
@@ -462,6 +471,7 @@ static sk_gc_large_t* sk_gc_find_large_obj(const void* obj) {
   return NULL;
 }
 
+#ifdef SKIP64
 static int sk_gc_remset_contains(const void* owner) {
   if (g_gc_heap.remset_set == NULL || g_gc_heap.remset_list_len == 0) return 0;
   uintptr_t key = (uintptr_t)owner;
@@ -473,6 +483,7 @@ static int sk_gc_remset_contains(const void* owner) {
   }
   return 0;
 }
+#endif
 
 static void sk_gc_remset_rebuild(size_t new_cap) {
   uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(new_cap * sizeof(uintptr_t));
@@ -555,14 +566,26 @@ static int sk_gc_is_young_ptr(const void* ptr) {
   return 0;
 }
 
-void SKIP_gc_write_barrier(void* owner, void* val) {
-  if (__builtin_expect(!sk_gc_is_active() || owner == NULL || val == NULL, 1)) {
+void SKIP_gc_write_barrier_slow(void* owner, void* val) {
+  if (__builtin_expect(!sk_gc_is_active() || owner == NULL || val == NULL, 0)) {
     return;
   }
-  // Fast filter: most writes are into freshly allocated YOUNG objects.
+  uintptr_t oi = (uintptr_t)owner;
+  // Fast filter #1: pure-young active SCAN block (already checked inline,
+  // re-checked here for direct C callers).
+  if ((oi & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk &&
+      sk_gc_young_scan_blk != 0) {
+    return;
+  }
+  // Fast filter #2: most recently allocated YOUNG large object (e.g.
+  // Array::mfillBy filling a freshly allocated large array).
+  uintptr_t lmem = g_gc_heap.last_young_large_mem;
+  if (lmem != 0 && oi >= lmem && (oi - lmem) <= sizeof(sk_array_t)) {
+    return;
+  }
   sk_gc_block_t* oblk = sk_gc_find_block(owner);
   if (oblk != NULL) {
-    uintptr_t off = (uintptr_t)owner - (uintptr_t)oblk;
+    uintptr_t off = oi - (uintptr_t)oblk;
     if (off < SK_GC_DATA_START) return;
     size_t line = off >> SK_GC_LINE_SHIFT;
     if (!sk_bit_test(oblk->old_line_bits, line)) return;  // owner is YOUNG
@@ -578,6 +601,15 @@ void SKIP_gc_write_barrier(void* owner, void* val) {
       sk_gc_remset_insert(owner);
     }
   }
+}
+
+void SKIP_gc_write_barrier(void* owner, void* val) {
+  if (__builtin_expect(val == NULL, 0)) return;
+  if (((uintptr_t)owner & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk &&
+      sk_gc_young_scan_blk != 0) {
+    return;
+  }
+  SKIP_gc_write_barrier_slow(owner, val);
 }
 
 /*****************************************************************************/
@@ -695,12 +727,14 @@ static void sk_gc_mark_line_span(uint64_t bits[4], uintptr_t base,
 }
 
 static void sk_gc_flush_cursors(void) {
-  g_gc_heap.cur_ptr[0] = NULL;
-  g_gc_heap.cur_end[0] = NULL;
+  sk_gc_scan_ptr = NULL;
+  sk_gc_scan_end = NULL;
+  sk_gc_noscan_ptr = NULL;
+  sk_gc_noscan_end = NULL;
+  sk_gc_young_scan_blk = 0;
   g_gc_heap.cur_blk[0] = NULL;
-  g_gc_heap.cur_ptr[1] = NULL;
-  g_gc_heap.cur_end[1] = NULL;
   g_gc_heap.cur_blk[1] = NULL;
+  g_gc_heap.last_young_large_mem = 0;
 }
 
 static void sk_gc_recycle_or_free_block(sk_gc_block_t* blk) {
@@ -1216,6 +1250,16 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block(uint8_t kind) {
   return blk;
 }
 
+static inline void sk_gc_set_cursor(uint8_t kind, char* ptr, char* end) {
+  if (kind == SK_GC_KIND_SCAN) {
+    sk_gc_scan_ptr = ptr;
+    sk_gc_scan_end = end;
+  } else {
+    sk_gc_noscan_ptr = ptr;
+    sk_gc_noscan_end = end;
+  }
+}
+
 static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   if (!sk_gc_is_active()) {
     return SKIP_Obstack_alloc(alloc_sz);
@@ -1238,8 +1282,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
         sk_gc_find_next_hole(cur, alloc_sz, &hole_ptr, &hole_end)) {
       cur->has_young = 1;
       g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
-      g_gc_heap.cur_ptr[kind] = hole_ptr + alloc_sz;
-      g_gc_heap.cur_end[kind] = hole_end;
+      sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
       return hole_ptr;
     }
 
@@ -1250,8 +1293,8 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
         rblk->has_young = 1;
         g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
         g_gc_heap.cur_blk[kind] = rblk;
-        g_gc_heap.cur_ptr[kind] = hole_ptr + alloc_sz;
-        g_gc_heap.cur_end[kind] = hole_end;
+        if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = 0;
+        sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
         return hole_ptr;
       }
     }
@@ -1262,8 +1305,8 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     hole_end = (char*)blk + SK_GC_BLOCK_SIZE;
     g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
     g_gc_heap.cur_blk[kind] = blk;
-    g_gc_heap.cur_ptr[kind] = hole_ptr + alloc_sz;
-    g_gc_heap.cur_end[kind] = hole_end;
+    if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = (uintptr_t)blk;
+    sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
     return hole_ptr;
   }
 
@@ -1283,17 +1326,31 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   if (g_gc_heap.large_list != NULL) g_gc_heap.large_list->prev = lg;
   g_gc_heap.large_list = lg;
   sk_gc_large_set_insert(lg);
+  if (kind == SK_GC_KIND_SCAN) {
+    g_gc_heap.last_young_large_mem = (uintptr_t)(lg + 1);
+  }
   return (void*)(lg + 1);
+}
+
+char* SKIP_gc_alloc_scan_slow(size_t alloc_sz) {
+  return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_SCAN);
+}
+
+char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
+  return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_NOSCAN);
 }
 
 static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
   size_t alloc_sz = (size + 7) & ~(size_t)7;
   if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
-  char* p = g_gc_heap.cur_ptr[kind];
-  if (__builtin_expect(sk_gc_is_active() && p != NULL &&
-                           (size_t)(g_gc_heap.cur_end[kind] - p) >= alloc_sz,
-                       1)) {
-    g_gc_heap.cur_ptr[kind] = p + alloc_sz;
+  char* p = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_ptr : sk_gc_noscan_ptr;
+  char* e = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_end : sk_gc_noscan_end;
+  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
+    if (kind == SK_GC_KIND_SCAN) {
+      sk_gc_scan_ptr = p + alloc_sz;
+    } else {
+      sk_gc_noscan_ptr = p + alloc_sz;
+    }
     return p;
   }
   return sk_gc_alloc_slow(alloc_sz, kind);

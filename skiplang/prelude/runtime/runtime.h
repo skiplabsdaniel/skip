@@ -435,11 +435,15 @@ uint64_t SKIP_gc_minor_collections(void);
 uint64_t SKIP_gc_major_collections(void);
 size_t SKIP_gc_live_bytes(void);
 void SKIP_gc_write_barrier(void* owner, void* val);
+void SKIP_gc_write_barrier_slow(void* owner, void* val);
 char* SKIP_gc_alloc_scan(size_t size);
 char* SKIP_gc_alloc_noscan(size_t size);
+char* SKIP_gc_alloc_scan_slow(size_t alloc_sz);
+char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz);
 void* SKIP_gc_calloc_scan(size_t size);
 void* SKIP_gc_calloc_noscan(size_t size);
 void sk_obstack_set_gc_hook(char* (*hook)(size_t));
+void sk_obstack_set_gc_pause_hook(void (*hook)(void));
 int sk_obstack_in_region(void);
 
 #ifdef SKIP32

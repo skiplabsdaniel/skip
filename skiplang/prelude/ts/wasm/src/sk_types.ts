@@ -207,6 +207,8 @@ interface Exported {
   ) => ptr<Internal.String>;
   SKIP_get_persistent_size: () => int;
   SKIP_get_version: () => number;
+  SKIP_gc_get_frame?: () => int;
+  SKIP_gc_restore_frame?: (frame: int) => void;
   skip_main: () => void;
   memory: Memory;
   __heap_base: number;
@@ -529,10 +531,14 @@ export class Utils {
     exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
   ): ptr<Internal.T<Ret>> => {
     const prevException = this.exception;
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
     let err: Error | null = null;
     try {
       return this.call(f);
     } catch (exn: any) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
       if (this.exception && this.exception != exn) exn.cause = this.exception;
       err = exn as Error;
       this.exception = err;
