@@ -562,6 +562,11 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       "    _deadCycle = buildCycle(i);\n" +
       "    _deadLargeScan = Array::mfillBy(2500, j -> mutable BoxNode(None(), \"dead-\" + (i + j).toString(), j));\n" +
       "    _deadLargeNoscan = Array::fillBy(4000, j -> j + i);\n" +
+      "    // Mutate OLD objects and OLD large arrays to point to freshly\n" +
+      "    // allocated YOUNG nodes/strings to exercise generational write\n" +
+      "    // barriers (`SK_GC_VERIFY_WB=1`).\n" +
+      "    kept.next.each(inner -> inner.!label = \"old-to-young-\" + i.toString());\n" +
+      "    keptLargeScan.set(0, mutable BoxNode(None(), \"large-wb-\" + i.toString(), i));\n" +
       "    void\n" +
       "  };\n" +
       "  map = mutable UnorderedMap<String, StrPair>[];\n" +
@@ -604,11 +609,11 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       "  | None() -> -2\n" +
       "  };\n" +
       "  print_string(\n" +
-      "    `ok:${tcoRes}:${rootId}:${backId}:${keptLargeScan[2499].label}:${keptLargeNoscan[3999]}:${p42.a}|${p42.b}:${midCaught}:${rethrows}`,\n" +
+      "    `ok:${tcoRes}:${rootId}:${backId}:${keptLargeScan[0].label}:${keptLargeScan[2499].label}:${keptLargeNoscan[3999]}:${p42.a}|${p42.b}:${midCaught}:${rethrows}`,\n" +
       "  )\n" +
       "}\n",
   );
-  expected = "ok:mark-200:42:42:kept-2499:27993:left-42|right-42:100:100\n";
+  expected = "ok:mark-200:42:42:large-wb-39:kept-2499:27993:left-42|right-42:100:100\n";
   try {
     for (opt in Array["-O0", "-O2"]) {
       bin = `${dir}/prog_${opt}`;
@@ -620,7 +625,7 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
         `compile --local-gc ${opt}: ${compiled.stderr}`,
       );
       ran = System.subprocess(
-        Array["env", "SK_GC_STRESS=1", bin],
+        Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
       ).fromSuccess();
       T.expectTrue(ran.success(), `run --local-gc ${opt}: ${ran.stderr}`);
       T.expectEq(ran.stdout, expected, `output --local-gc ${opt}`);
