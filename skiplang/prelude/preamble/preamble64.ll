@@ -60,9 +60,9 @@ declare void @SKIP_gc_enable() nounwind willreturn
 declare void @SKIP_gc_collect()
 declare void @SKIP_gc_collect_minor()
 declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
-declare void @SKIP_gc_write_barrier_slow(ptr, ptr) nounwind willreturn
-declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) allocsize(0)
+declare void @SKIP_gc_write_barrier_slow(ptr, ptr) cold nounwind willreturn
+declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) cold allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
 
 @sk_gc_stack_top = external thread_local global ptr
 @sk_gc_scan_ptr = external thread_local global ptr
@@ -88,7 +88,7 @@ define linkonce_odr void @SKIP_gc_pop_frame_inl(ptr %frame) alwaysinline nounwin
   ret void
 }
 
-define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) alwaysinline allocsize(0) {
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) inlinehint allocsize(0) {
 entry:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
@@ -110,7 +110,7 @@ slow:
   ret ptr %res
 }
 
-define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) alwaysinline allocsize(0) {
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) inlinehint allocsize(0) {
 entry:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
@@ -132,7 +132,7 @@ slow:
   ret ptr %res
 }
 
-define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) alwaysinline nounwind willreturn {
+define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {
 entry:
   %vnull = icmp eq ptr %val, null
   br i1 %vnull, label %done, label %chk
