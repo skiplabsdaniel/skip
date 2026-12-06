@@ -473,6 +473,9 @@ fun transformLocalGC(f: IR.Function): IR.Function {
   };
   hasAlloc = false;
   callsLocalGC = false;
+  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
+  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
+  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
   stackBoxes = mutable UnorderedSet<Int>[];
   escapingStackBoxes = mutable UnorderedSet<Int>[];
   for (b in f.blocks) {
@@ -548,7 +551,7 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       }
     }
   };
-  if (!hasAlloc && !callsLocalGC) return f;
+  if (!hasAlloc && !callsLocalGC && !hasGC) return f;
   for (id in stackBoxes) notRoots.insert(id);
 
   isRoot = (v: Int) ->
@@ -570,7 +573,15 @@ fun transformLocalGC(f: IR.Function): IR.Function {
         if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
       }
     | _ ->
-      for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id)
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        live.insert(v.id)
+      };
+      if (hasGC && isExit(b.terminator)) {
+        for (id in live) {
+          if (isRoot(id)) rooted.insert(id);
+          if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
+        }
+      }
     };
     for (index in Range(0, b.instrs.size()).reversed()) {
       i = b.instrs[index];
@@ -618,7 +629,8 @@ fun transformLocalGC(f: IR.Function): IR.Function {
     rooted.isEmpty() &&
     boxFieldTys.isEmpty() &&
     boxInitTys.isEmpty() &&
-    !callsLocalGC
+    !callsLocalGC &&
+    !hasGC
   ) {
     return f
   };
@@ -663,7 +675,7 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       scopes.push(scope)
     };
     if (blockIndex == 0) {
-      if (callsLocalGC) push(IR.GcNote(note), f.pos, 0);
+      if (callsLocalGC || hasGC) push(IR.GcNote(note), f.pos, 0);
       for (p in f.params) {
         slotOf.maybeGet(p.value.id).each(slot ->
           push(IR.Spill(slot, p.value), f.pos, 0)
@@ -706,7 +718,15 @@ fun transformLocalGC(f: IR.Function): IR.Function {
         b.terminatorScope,
       );
       IR.Jump(normal)
-    | t -> t
+    | t ->
+      if (hasGC && isExit(t)) {
+        push(
+          IR.GcCollect(note, Array[], Array[], Array[], false),
+          b.terminatorPos,
+          b.terminatorScope,
+        )
+      };
+      t
     };
     IR.Block(
       b.id,

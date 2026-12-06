@@ -1222,6 +1222,13 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.major_collections++;
 }
 
+void SKIP_gc_collect_minor(void) {
+  if (sk_gc_in_collect || !g_gc_heap.initialized) return;
+  sk_gc_in_collect = 1;
+  sk_gc_collect_minor_internal();
+  sk_gc_in_collect = 0;
+}
+
 void SKIP_gc_collect(void) {
   if (sk_gc_in_collect || !g_gc_heap.initialized) return;
   sk_gc_in_collect = 1;

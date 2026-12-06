@@ -451,6 +451,7 @@ void SKIP_gc_set_exn_root(void* exn);
 void SKIP_gc_enable(void);
 void SKIP_gc_set_threshold(size_t bytes);
 void SKIP_gc_collect(void);
+void SKIP_gc_collect_minor(void);
 uint64_t SKIP_gc_collections(void);
 uint64_t SKIP_gc_minor_collections(void);
 uint64_t SKIP_gc_major_collections(void);

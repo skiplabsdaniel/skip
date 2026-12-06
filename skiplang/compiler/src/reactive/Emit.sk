@@ -2623,7 +2623,11 @@ mutable class FunEmitter(
       this.line(`${this.define(r, ty)} = load ptr, ptr %gcslot.${slot}`)
     | IR.GcCollect(note, slots, objects, escapes, manual) ->
       if (this.localGC) {
-        if (manual) this.line("call void @SKIP_gc_collect()")
+        if (manual) {
+          this.line("call void @SKIP_gc_collect()")
+        } else {
+          this.line("call void @SKIP_gc_collect_minor()")
+        }
       } else {
         this.emitCollect(note, slots, objects, escapes, manual)
       }
