@@ -102,8 +102,6 @@ Key subtleties:
 | CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on worker arenas (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
-| Tick-over-tick diff inside a mapper | `handle.pre(context)` | Lazily maintains previous-tick snapshot at `dirName.pre()` |
-
 ### `mapReduce` & `EReducer`
 
 Built-in reducers (`Handle.sk`): `SKStore.countReducer()`, `SKStore.sumReducer()`, `SKStore.minReducer()`, `SKStore.maxReducer()` (and generic `*_` variants).
