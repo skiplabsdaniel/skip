@@ -189,7 +189,7 @@ fun physEq<T>(a: T, b: T): Bool {
 
 1. **Obstack (ephemeral heap)**: thread-local on `SKIP64` (single global on `SKIP32`), bump-allocated in 8 MiB pages (`SKIP_Obstack_alloc`). Scoped with `SKIP_new_Obstack()` / `SKIP_destroy_Obstack(pos)` (or `SKIP_destroy_Obstack_with_value`). All objects allocated inside a Skip call become invalid when the obstack frame is destroyed.
 2. **Persistent / interned heap**: refcounted allocations (`sk_palloc`).
-   - On `SKIP64`: `mmap`'d at a fixed base address, 64 GiB default sparse virtual capacity (`--capacity` > `SKIP_CAPACITY` > `64G`), optionally file-backed via `--init`/`--data`.
+   - On `SKIP64`: `mmap`'d at a fixed base address, 64 GiB default sparse virtual capacity (`--capacity` > `SKIP_CAPACITY` > `64G`), optionally file-backed via `--init`/`--data` or opened after startup via `Runtime.openPersistentHeap(path){create, capacity?}` (one-way switch before any `SKStore.Context` or `ExternalPointer` is created; rebinds startup `const` globals to the file's `pconsts` and deep-copies any live pre-open bootstrap references on intern; query current state with `Runtime.isPersistentHeapOpen()`).
    - On `SKIP32` (`wasm32`): 1 GiB linear memory (`--initial-memory=1073741824`); persistent heap grows upward from `__heap_base`, obstack grows downward from the top.
    - Use `SKIP_intern` / `SKIP_intern_shared` to deep-copy an obstack graph into persistent refcounted memory before returning/storing it across FFI boundaries or threads.
 
