@@ -1040,8 +1040,10 @@ mutable class FunEmitter(
     hasRefs: Bool = true,
   ): void {
     if (this.localGC) {
-      fn = if (hasRefs) "@SKIP_gc_alloc_scan_inl" else {
-        "@SKIP_gc_alloc_noscan_inl"
+      fn = if (this.isWasm) {
+        if (hasRefs) "@SKIP_gc_alloc_scan_inl" else "@SKIP_gc_alloc_noscan_inl"
+      } else {
+        if (hasRefs) "@SKIP_gc_alloc_scan" else "@SKIP_gc_alloc_noscan"
       };
       this.line(`${mem} = call ptr ${fn}(${this.ptrIntTy()} ${bytes})`);
       return void
@@ -2198,9 +2200,12 @@ mutable class FunEmitter(
           !v.startsWith("@") &&
           !v.startsWith("inttoptr")
         ) {
-          this.line(
-            `call void @SKIP_gc_write_barrier_inl(ptr ${a(0)}, ptr ${v})`,
-          )
+          wbFn = if (this.isWasm) {
+            "@SKIP_gc_write_barrier_inl"
+          } else {
+            "@SKIP_gc_write_barrier"
+          };
+          this.line(`call void ${wbFn}(ptr ${a(0)}, ptr ${v})`)
         }
       }
     | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make" ->
@@ -2453,9 +2458,12 @@ mutable class FunEmitter(
         !v.startsWith("@") &&
         !v.startsWith("inttoptr")
       ) {
-        this.line(
-          `call void @SKIP_gc_write_barrier_inl(ptr ${this.v(obj)}, ptr ${v})`,
-        )
+        wbFn = if (this.isWasm) {
+          "@SKIP_gc_write_barrier_inl"
+        } else {
+          "@SKIP_gc_write_barrier"
+        };
+        this.line(`call void ${wbFn}(ptr ${this.v(obj)}, ptr ${v})`)
       }
     | IR.With(r, ty, obj, fields) ->
       l = this.layout(this.irTy(obj).cls);
@@ -2995,9 +3003,10 @@ mutable class FunEmitter(
     header = this.out;
     this.!out = mutable T.Out();
     this.!useSlots = this.optLevel == 0;
-    // Stack slots of the GC roots (ReactiveGC).
+    // Stack slots of the GC roots (ReactiveGC): shadow stack on Wasm32;
+    // native 64-bit scans the native stack via `alloc_bits` (zero frame overhead).
     hasLandingPad = f.blocks.any(b -> b.instrs.any(i -> i is IR.LandingPad _));
-    if (this.localGC && !f.gcSlots.isEmpty()) {
+    if (this.localGC && this.isWasm && !f.gcSlots.isEmpty()) {
       n = f.gcSlots.size();
       frameTy = `{ ptr, i32, i32, [${n} x ptr] }`;
       hdrBytes = this.ptrSize + 8;
@@ -3028,7 +3037,7 @@ mutable class FunEmitter(
         `  call void @SKIP_gc_push_frame_inl(ptr %gcframe, i32 ${n})\n`,
       );
       this.!hasGCFrame = true
-    } else if (this.localGC && hasLandingPad) {
+    } else if (this.localGC && this.isWasm && hasLandingPad) {
       this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");
       this.!hasSavedGCFrame = true
     } else {
@@ -3354,12 +3363,16 @@ fun computeFunctionChunk(
   if (sig.kind == SExtern()) return void;
   conf = config.get(context, SKStore.IID(0)).value;
   f = if (conf.localGC) {
-    ReactiveGC.transformLocalGC(rawF, callee ->
-      amounts
-        .maybeGet(context, SKStore.SID(callee.toString()))
-        .map(a -> a.value == ReactiveAlloc.Nothing())
-        .default(false)
-    )
+    if (conf.isWasm()) {
+      ReactiveGC.transformLocalGC(rawF, callee ->
+        amounts
+          .maybeGet(context, SKStore.SID(callee.toString()))
+          .map(a -> a.value == ReactiveAlloc.Nothing())
+          .default(false)
+      )
+    } else {
+      ReactiveGC.transformLocalGCNative(rawF)
+    }
   } else {
     amount = amounts
       .maybeGet(context, SKStore.SID(rawF.id.toString()))

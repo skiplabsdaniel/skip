@@ -26,11 +26,15 @@
 
 #ifdef SKIP64
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+extern int pthread_getattr_np(pthread_t thread, pthread_attr_t* attr);
+#endif
 #endif
 
 #ifdef SKIP32
@@ -89,10 +93,10 @@ static inline int sk_gc_is_active(void) {
 #define SK_GC_LINE_SHIFT 7
 #define SK_GC_LINES_PER_BLOCK 512
 #define SK_GC_LINE_WORDS 8
-#define SK_GC_FIRST_DATA_LINE 10
-#define SK_GC_DATA_START (SK_GC_FIRST_DATA_LINE * SK_GC_LINE_SIZE)  // 1280 B
+#define SK_GC_FIRST_DATA_LINE 18
+#define SK_GC_DATA_START (SK_GC_FIRST_DATA_LINE * SK_GC_LINE_SIZE)  // 2304 B
 #define SK_GC_DATA_LINES (SK_GC_LINES_PER_BLOCK - SK_GC_FIRST_DATA_LINE)
-#define SK_GC_HEADER_LINES_MASK ((uint64_t)0x3FFULL)  // lines 0..9 reserved
+#define SK_GC_HEADER_LINES_MASK ((uint64_t)0x3FFFFULL)  // lines 0..17 reserved
 
 #define SK_GC_MIN_ALLOC ((size_t)24)
 #define SK_GC_SMALL_MAX ((size_t)8192)
@@ -132,7 +136,7 @@ typedef struct sk_gc_block {
 #else
   uint64_t pad[1];
 #endif
-  // Offset 64..127: lines occupied by OLD survivors (lines 0..9 always 1).
+  // Offset 64..127: lines occupied by OLD survivors (lines 0..17 always 1).
   uint64_t old_line_bits[SK_GC_LINE_WORDS];
   // Offset 128..191: lines occupied by YOUNG survivors in current minor GC.
   uint64_t young_line_bits[SK_GC_LINE_WORDS];
@@ -140,7 +144,11 @@ typedef struct sk_gc_block {
   // On SKIP64, bit g marks `obj = blk + (g << 3)`.
   // On SKIP32, bit g marks `mem = blk + (g << 3)`.
   uint64_t mark_bits[128];
-  // Offset 1216..1279: pad to SK_GC_DATA_START (1280 B = line 10).
+  // Offset 1216..2239: exact allocation-start bitmap (`mem = blk + (g << 3)`)
+  // used by native 64-bit conservative stack scanning to reject non-pointers
+  // and interior pointers with zero false dereferences.
+  uint64_t alloc_bits[128];
+  // Offset 2240..2303: pad to SK_GC_DATA_START (2304 B = line 18).
   uint64_t tail_pad[8];
 } sk_gc_block_t;
 
@@ -194,6 +202,10 @@ typedef struct {
   sk_gc_large_t** large_set;
   size_t large_set_cap;
   size_t large_set_len;
+#ifdef SKIP64
+  uintptr_t large_min_addr;
+  uintptr_t large_max_addr;
+#endif
   // Deduplicated remembered set of OLD objects mutated to hold YOUNG pointers.
   uintptr_t* remset_set;
   size_t remset_set_cap;
@@ -212,6 +224,7 @@ typedef struct {
   size_t major_threshold;
   uint32_t major_ratio_num;  // next_major = live * num / 2 (3=1.5x, 4=2x, 8=4x)
   uint32_t gc_threads;       // worker threads for parallel major GC (1..4)
+  uintptr_t stack_high;      // top of current thread's native C stack (SKIP64)
   uint64_t minor_collections;
   uint64_t major_collections;
   uint64_t freed_blocks;
@@ -290,6 +303,22 @@ static void sk_gc_init_heap(void) {
   g_gc_heap.stress_mode = 0;
   g_gc_heap.verify_wb = 0;
 #ifdef SKIP64
+  g_gc_heap.stack_high = 0;
+#ifdef __linux__
+  {
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+      void* saddr = NULL;
+      size_t ssize = 0;
+      if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
+        g_gc_heap.stack_high = (uintptr_t)saddr + ssize;
+      }
+      pthread_attr_destroy(&attr);
+    }
+  }
+#elif defined(__APPLE__)
+  g_gc_heap.stack_high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+#endif
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
   if (ncpu > 1) {
     g_gc_heap.gc_threads = (uint32_t)(ncpu > 4 ? 4 : ncpu);
@@ -951,6 +980,193 @@ static inline void sk_gc_unlink_all_block(sk_gc_block_t* blk) {
   blk->all_next = NULL;
 }
 
+static inline void sk_gc_prune_alloc_bits(sk_gc_block_t* blk) {
+#ifdef SKIP64
+  // On SKIP64, `mark_bits` marks `obj` (`mem + 8` for class/string, `mem + 16`
+  // for array), while `alloc_bits` marks `mem`. Because `SK_GC_MIN_ALLOC == 24`
+  // (3 granules), `(mark_bits >> 1) | (mark_bits >> 2)` maps each live object's
+  // mark bit back to its exact `mem` granule with zero overlap between objects,
+  // clearing every dead object even inside live lines.
+  for (size_t w = 0; w < 128; w++) {
+    uint64_t m = blk->mark_bits[w];
+    uint64_t next_m = (w + 1 < 128) ? blk->mark_bits[w + 1] : 0;
+    uint64_t m_shr1 = (m >> 1) | (next_m << 63);
+    uint64_t m_shr2 = (m >> 2) | (next_m << 62);
+    blk->alloc_bits[w] &= (m_shr1 | m_shr2);
+  }
+#else
+  (void)blk;
+#endif
+}
+
+#ifdef SKIP64
+static char* sk_gc_resolve_mem_to_obj(char* mem, size_t max_bytes,
+                                      size_t* out_total) {
+  if (max_bytes < SK_GC_MIN_ALLOC) return NULL;
+  uint64_t w0;
+  memcpy(&w0, mem, sizeof(w0));
+  if (w0 == 0) {
+    // Either a 0-length array (`unused_padding == 0`, `length == 0`) or
+    // uninitialized memory; verify vtable at `mem + 8`.
+    void* vt;
+    memcpy(&vt, mem + 8, sizeof(vt));
+    if (vt == NULL || ((uintptr_t)vt & 7) != 0 || (uintptr_t)vt < 0x10000 ||
+        sk_gc_find_block(vt) != NULL) {
+      return NULL;
+    }
+    char* obj = mem + offsetof(sk_array_t, data);
+    SKIP_gc_type_t* ty = get_gc_type(obj);
+    if (!ty_is_array(ty)) return NULL;
+    size_t len = skip_array_len(obj);
+    size_t total =
+        offsetof(sk_array_t, data) + (size_t)ty->m_userByteSize * len;
+    if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+    if (total > max_bytes) return NULL;
+    *out_total = total;
+    return obj;
+  }
+  // 1. String: low 32 bits = hash with bit 1 set.
+  if ((w0 & 2) != 0) {
+    char* obj = mem + sk_string_header_size;
+    size_t sz = get_sk_string(obj)->size;
+    size_t total = sk_string_header_size + sz + 1;
+    if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+    if (total > max_bytes) return NULL;
+    *out_total = total;
+    return obj;
+  }
+  // 2. Class instance: non-null 8-aligned vtable pointer at `mem` with
+  //    low 32 bits non-zero (arrays always have `unused_padding == 0`).
+  if ((w0 & 7) == 0 && (uint32_t)w0 != 0) {
+    char* obj = mem + offsetof(sk_class_inst_t, data);
+    SKIP_gc_type_t* ty = get_gc_type(obj);
+    if (!ty_is_array(ty)) {
+      size_t total =
+          offsetof(sk_class_inst_t, data) + (size_t)ty->m_userByteSize;
+      if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+      if (total > max_bytes) return NULL;
+      *out_total = total;
+      return obj;
+    }
+  }
+  // 3. Non-empty Array: `unused_padding == 0`, `length` in high 32 bits,
+  //    8-aligned vtable pointer at `mem + 8`.
+  if ((uint32_t)w0 == 0) {
+    void* vt;
+    memcpy(&vt, mem + 8, sizeof(vt));
+    if (vt != NULL && ((uintptr_t)vt & 7) == 0 && (uintptr_t)vt >= 0x10000 &&
+        sk_gc_find_block(vt) == NULL) {
+      char* obj = mem + offsetof(sk_array_t, data);
+      SKIP_gc_type_t* ty = get_gc_type(obj);
+      if (ty_is_array(ty)) {
+        size_t len = skip_array_len(obj);
+        size_t total =
+            offsetof(sk_array_t, data) + (size_t)ty->m_userByteSize * len;
+        if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+        if (total > max_bytes) return NULL;
+        *out_total = total;
+        return obj;
+      }
+    }
+  }
+  return NULL;
+}
+
+static void sk_gc_try_push_stack_word(sk_stack_t* stack, uintptr_t w) {
+  if (w < SK_GC_BLOCK_SIZE) return;
+  sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
+  if (blk != NULL) {
+    uintptr_t base = (uintptr_t)blk;
+    uintptr_t off = w - base;
+    if (off < SK_GC_DATA_START) return;
+    // Find the nearest live allocation start `g <= (off >> 3)` in `alloc_bits`
+    // (handles exact object pointers, raw `mem` pointers, and interior array/
+    // field/string pointers from LLVM LSR or C runtime code).
+    size_t gmax = off >> 3;
+    size_t wi = gmax >> 6;
+    unsigned bi = (unsigned)(gmax & 63);
+    uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
+    uint64_t word = blk->alloc_bits[wi] & mask;
+    while (word == 0 && wi > 0) {
+      wi--;
+      word = blk->alloc_bits[wi];
+    }
+    if (word == 0) return;
+    size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
+    uintptr_t mem_addr = base + (g << 3);
+    if (mem_addr < base + SK_GC_DATA_START) return;
+    size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
+    size_t total_bytes = 0;
+    char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes,
+                                         &total_bytes);
+    if (obj != NULL && w < mem_addr + total_bytes) {
+      sk_stack_push(stack, (void**)obj, NULL);
+    }
+    return;
+  }
+  if (g_gc_heap.large_set_len > 0 && w >= g_gc_heap.large_min_addr &&
+      w < g_gc_heap.large_max_addr) {
+    sk_gc_large_t* lg = sk_gc_find_large_obj((const void*)w);
+    if (lg != NULL) {
+      sk_stack_push(stack, (void**)w, NULL);
+      return;
+    }
+    // Interior or raw `mem` pointer into a large object.
+    for (sk_gc_large_t* cur = g_gc_heap.large_list; cur != NULL;
+         cur = cur->next) {
+      uintptr_t start = (uintptr_t)(cur + 1);
+      if (w >= start && w < start + cur->payload_size) {
+        size_t total_bytes = 0;
+        char* obj = sk_gc_resolve_mem_to_obj((char*)start, cur->payload_size,
+                                             &total_bytes);
+        if (obj != NULL) {
+          sk_stack_push(stack, (void**)obj, NULL);
+        }
+        return;
+      }
+    }
+  }
+}
+
+__attribute__((noinline)) static void sk_gc_push_native_stack_roots(
+    sk_stack_t* stack) {
+  jmp_buf regs;
+  memset(&regs, 0, sizeof(regs));
+  (void)setjmp(regs);
+  volatile uintptr_t lo_val = (uintptr_t)&regs;
+  uintptr_t lo = lo_val;
+  uintptr_t hi = g_gc_heap.stack_high;
+  if (hi <= lo) return;
+  lo = (lo + 7) & ~(uintptr_t)7;
+  hi = hi & ~(uintptr_t)7;
+  for (uintptr_t p = lo; p < hi; p += sizeof(uintptr_t)) {
+    uintptr_t w;
+    memcpy(&w, (const void*)p, sizeof(w));
+    sk_gc_try_push_stack_word(stack, w);
+  }
+}
+#endif
+
+static void sk_gc_push_roots(sk_stack_t* stack) {
+  if (sk_gc_stack_top != NULL) {
+    for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
+      for (uint32_t i = 0; i < f->count; i++) {
+        if (f->roots[i] != NULL) {
+          sk_stack_push(stack, (void**)f->roots[i], NULL);
+        }
+      }
+    }
+  }
+#ifdef SKIP64
+  else if (g_gc_heap.stack_high != 0) {
+    sk_gc_push_native_stack_roots(stack);
+  }
+#endif
+  if (sk_gc_exn_root != NULL) {
+    sk_stack_push(stack, (void**)sk_gc_exn_root, NULL);
+  }
+}
+
 static void sk_gc_collect_major_internal(void);
 
 static void sk_gc_collect_minor_internal(void) {
@@ -995,16 +1211,7 @@ static void sk_gc_collect_minor_internal(void) {
   //    remembered set. Stop immediately whenever a pointer hits OLD space.
   sk_stack_t stack;
   sk_stack_init(&stack, STACK_INIT_CAPACITY);
-  for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
-    for (uint32_t i = 0; i < f->count; i++) {
-      if (f->roots[i] != NULL) {
-        sk_stack_push(&stack, (void**)f->roots[i], NULL);
-      }
-    }
-  }
-  if (sk_gc_exn_root != NULL) {
-    sk_stack_push(&stack, (void**)sk_gc_exn_root, NULL);
-  }
+  sk_gc_push_roots(&stack);
   // Push children of every OLD object in the remembered set.
   for (size_t i = 0; i < g_gc_heap.remset_list_len; i++) {
     char* owner = (char*)g_gc_heap.remset_list[i];
@@ -1110,6 +1317,7 @@ static void sk_gc_collect_minor_internal(void) {
           }
         }
       }
+      sk_gc_prune_alloc_bits(blk);
       size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
       blk->next_scan_line = SK_GC_FIRST_DATA_LINE;
       if (free_lines >= SK_GC_RECYCLE_MIN_LINES) {
@@ -1306,10 +1514,13 @@ static void* sk_gc_par_sweep_worker(void* arg) {
     sk_gc_block_t* blk = job->blocks[i];
     size_t occupied = sk_gc_count_lines(blk->old_line_bits);
     blk->live_count = (uint32_t)occupied;
-    if (job->stress_mode && occupied > SK_GC_FIRST_DATA_LINE) {
-      for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
-        if (!sk_bit_test(blk->old_line_bits, l)) {
-          memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
+    if (occupied > SK_GC_FIRST_DATA_LINE) {
+      sk_gc_prune_alloc_bits(blk);
+      if (job->stress_mode) {
+        for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
+          if (!sk_bit_test(blk->old_line_bits, l)) {
+            memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
+          }
         }
       }
     }
@@ -1351,16 +1562,7 @@ static void sk_gc_collect_major_internal(void) {
   //    atomic marking across Pthreads.
   sk_stack_t stack;
   sk_stack_init(&stack, STACK_INIT_CAPACITY);
-  for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
-    for (uint32_t i = 0; i < f->count; i++) {
-      if (f->roots[i] != NULL) {
-        sk_stack_push(&stack, (void**)f->roots[i], NULL);
-      }
-    }
-  }
-  if (sk_gc_exn_root != NULL) {
-    sk_stack_push(&stack, (void**)sk_gc_exn_root, NULL);
-  }
+  sk_gc_push_roots(&stack);
 
 #ifdef SKIP64
   int use_parallel =
@@ -1511,6 +1713,7 @@ static void sk_gc_collect_major_internal(void) {
         sk_gc_recycle_or_free_block(blk);
       } else {
         live_bytes += (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
+        sk_gc_prune_alloc_bits(blk);
         if (g_gc_heap.stress_mode) {
           for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK;
                l++) {
@@ -1630,6 +1833,7 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block(uint8_t kind) {
   blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
   memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
   memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  memset(blk->alloc_bits, 0, sizeof(blk->alloc_bits));
   sk_gc_mark_block_young(blk);
   sk_gc_block_set_insert(blk);
   return blk;
@@ -1643,6 +1847,19 @@ static inline void sk_gc_set_cursor(uint8_t kind, char* ptr, char* end) {
     sk_gc_noscan_ptr = ptr;
     sk_gc_noscan_end = end;
   }
+}
+
+static inline void sk_gc_record_alloc(sk_gc_block_t* blk, void* ptr) {
+#ifdef SKIP64
+  size_t g = ((uintptr_t)ptr - (uintptr_t)blk) >> 3;
+  sk_bit_set(blk->alloc_bits, g);
+  // Zero first 16 bytes so uninitialized memory can never mimic a header.
+  ((uint64_t*)ptr)[0] = 0;
+  ((uint64_t*)ptr)[1] = 0;
+#else
+  (void)blk;
+  (void)ptr;
+#endif
 }
 
 static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
@@ -1668,6 +1885,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
       sk_gc_mark_block_young(cur);
       g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
       sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
+      sk_gc_record_alloc(cur, hole_ptr);
       return hole_ptr;
     }
 
@@ -1680,6 +1898,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
         g_gc_heap.cur_blk[kind] = rblk;
         if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = 0;
         sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
+        sk_gc_record_alloc(rblk, hole_ptr);
         return hole_ptr;
       }
     }
@@ -1692,6 +1911,7 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     g_gc_heap.cur_blk[kind] = blk;
     if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = (uintptr_t)blk;
     sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
+    sk_gc_record_alloc(blk, hole_ptr);
     return hole_ptr;
   }
 
@@ -1713,6 +1933,20 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   lg->young_next = g_gc_heap.young_large;
   g_gc_heap.young_large = lg;
   sk_gc_large_set_insert(lg);
+#ifdef SKIP64
+  {
+    uintptr_t lstart = (uintptr_t)(lg + 1);
+    uintptr_t lend = lstart + alloc_sz;
+    if (g_gc_heap.large_min_addr == 0 || lstart < g_gc_heap.large_min_addr) {
+      g_gc_heap.large_min_addr = lstart;
+    }
+    if (lend > g_gc_heap.large_max_addr) {
+      g_gc_heap.large_max_addr = lend;
+    }
+    ((uint64_t*)(lg + 1))[0] = 0;
+    ((uint64_t*)(lg + 1))[1] = 0;
+  }
+#endif
   if (kind == SK_GC_KIND_SCAN) {
     g_gc_heap.last_young_large_mem = (uintptr_t)(lg + 1);
   }
@@ -1738,6 +1972,7 @@ static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
     } else {
       sk_gc_noscan_ptr = p + alloc_sz;
     }
+    sk_gc_record_alloc(g_gc_heap.cur_blk[kind], p);
     return p;
   }
   return sk_gc_alloc_slow(alloc_sz, kind);

@@ -249,6 +249,30 @@ int main(void) {
 
   SKIP_gc_pop_frame(&frame.hdr);
   assert(SKIP_gc_get_frame() == NULL);
+
+  // 5. Native stack-scan mode (`sk_gc_stack_top == NULL`): verify that objects
+  //    held only in C local variables/registers — including an interior `char*`
+  //    into a GC string — survive minor + major GC with 0xDE line poisoning.
+  {
+    test_node_t* volatile ns_a = alloc_node(NULL, NULL, 777);
+    test_node_t* volatile ns_b = alloc_node(ns_a, NULL, 888);
+    ns_a->a = ns_b;
+    SKIP_gc_write_barrier(ns_a, ns_b);
+    char* ns_str = alloc_str("native_stack_interior_probe");
+    char* volatile interior_ptr = ns_str + 7;  // points to "stack_interior_probe"
+    ns_str = NULL;
+    for (int i = 0; i < 5000; i++) {
+      (void)alloc_node(NULL, NULL, i);
+      (void)alloc_str("ephemeral_garbage");
+    }
+    SKIP_gc_collect_minor();
+    SKIP_gc_collect();
+    assert(ns_a->val == 777);
+    assert(((test_node_t*)ns_a->a)->val == 888);
+    assert(((test_node_t*)ns_a->a)->a == ns_a);
+    assert(strcmp((char*)interior_ptr, "stack_interior_probe") == 0);
+  }
+
   printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
          ", freed_blocks=%" PRIu64 ", freed_large=%" PRIu64 ")\n",
          SKIP_gc_minor_collections(), SKIP_gc_major_collections(),

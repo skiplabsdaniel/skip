@@ -458,7 +458,89 @@ fun mayAllocateInstr(i: IR.Instr, isNoAlloc: IR.FunId -> Bool): Bool {
   }
 }
 
-// Shadow-stack root spilling for `--local-gc` (non-moving mark-region GC):
+// Native 64-bit `--local-gc` transform (Level 2B): native stack scanning via
+// exact `alloc_bits` eliminates all `%gcframe` shadow-stack slots and spills;
+// only explicit `localGC()` calls and `@gc` exit points emit `IR.GcCollect`.
+fun transformLocalGCNative(f: IR.Function): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    return f
+  };
+  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
+  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
+  callsLocalGC = f.blocks.any(b ->
+    b.instrs.any(isLocalGC) ||
+      (b.terminator match {
+      | IR.Invoke(call, _, _) -> isLocalGC(call)
+      | _ -> false
+      })
+  );
+  if (!hasGC && !callsLocalGC) return f;
+  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
+  nextValue = 0;
+  for (p in f.params) !nextValue = max(nextValue, p.value.id + 1);
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1)
+    };
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for (v in definitionsOf(call)) !nextValue = max(nextValue, v.id + 1)
+    | _ -> void
+    }
+  };
+  note = IR.ValueId(nextValue);
+  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
+      instrs.push(i);
+      positions.push(pos);
+      scopes.push(scope)
+    };
+    if (blockIndex == 0) push(IR.GcNote(note), f.pos, 0);
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      if (isLocalGC(i)) {
+        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope)
+      } else {
+        push(i, pos, scope)
+      }
+    };
+    terminator = b.terminator match {
+    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
+      push(
+        IR.GcCollect(note, Array[], Array[], Array[], true),
+        b.terminatorPos,
+        b.terminatorScope,
+      );
+      IR.Jump(normal)
+    | t ->
+      if (hasGC && isExit(t)) {
+        push(
+          IR.GcCollect(note, Array[], Array[], Array[], false),
+          b.terminatorPos,
+          b.terminatorScope,
+        )
+      };
+      t
+    };
+    IR.Block(
+      b.id,
+      b.name,
+      instrs.toArray(),
+      positions.toArray(),
+      terminator,
+      b.terminatorPos,
+      scopes.toArray(),
+      b.terminatorScope,
+    )
+  });
+  f with {blocks}
+}
+
+// Shadow-stack root spilling for `--local-gc` on Wasm32 (non-moving mark-region GC):
 // spills every GC pointer live before or across any potentially-allocating
 // instruction into `f.gcSlots` (emitted inside `%gcframe`), including rooted
 // GC parameters. Because the collector is non-moving, values never relocate
