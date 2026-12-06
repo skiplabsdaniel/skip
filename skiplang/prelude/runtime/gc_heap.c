@@ -25,10 +25,12 @@
 #include "runtime.h"
 
 #ifdef SKIP64
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #ifdef SKIP32
@@ -83,17 +85,18 @@ static inline int sk_gc_is_active(void) {
 
 #define SK_GC_BLOCK_SIZE ((size_t)65536)
 #define SK_GC_BLOCK_MASK (SK_GC_BLOCK_SIZE - 1)
-#define SK_GC_LINE_SIZE ((size_t)256)
-#define SK_GC_LINE_SHIFT 8
-#define SK_GC_LINES_PER_BLOCK 256
-#define SK_GC_FIRST_DATA_LINE 5
+#define SK_GC_LINE_SIZE ((size_t)128)
+#define SK_GC_LINE_SHIFT 7
+#define SK_GC_LINES_PER_BLOCK 512
+#define SK_GC_LINE_WORDS 8
+#define SK_GC_FIRST_DATA_LINE 10
 #define SK_GC_DATA_START (SK_GC_FIRST_DATA_LINE * SK_GC_LINE_SIZE)  // 1280 B
 #define SK_GC_DATA_LINES (SK_GC_LINES_PER_BLOCK - SK_GC_FIRST_DATA_LINE)
-#define SK_GC_HEADER_LINES_MASK ((uint64_t)0x1FULL)  // lines 0..4 reserved
+#define SK_GC_HEADER_LINES_MASK ((uint64_t)0x3FFULL)  // lines 0..9 reserved
 
 #define SK_GC_MIN_ALLOC ((size_t)24)
 #define SK_GC_SMALL_MAX ((size_t)8192)
-#define SK_GC_RECYCLE_MIN_LINES 64  // >= 16 KiB free lines to recycle block
+#define SK_GC_RECYCLE_MIN_LINES 128  // >= 16 KiB free lines to recycle block
 
 #define SK_GC_KIND_SCAN 0
 #define SK_GC_KIND_NOSCAN 1
@@ -129,16 +132,16 @@ typedef struct sk_gc_block {
 #else
   uint64_t pad[1];
 #endif
-  // Offset 64..95: lines occupied by OLD survivors (lines 0..4 always 1).
-  uint64_t old_line_bits[4];
-  // Offset 96..127: lines occupied by YOUNG survivors in current minor GC.
-  uint64_t young_line_bits[4];
-  // Offset 128..1151: 1 bit per 8-byte granule (8192 granules per 64 KiB).
+  // Offset 64..127: lines occupied by OLD survivors (lines 0..9 always 1).
+  uint64_t old_line_bits[SK_GC_LINE_WORDS];
+  // Offset 128..191: lines occupied by YOUNG survivors in current minor GC.
+  uint64_t young_line_bits[SK_GC_LINE_WORDS];
+  // Offset 192..1215: 1 bit per 8-byte granule (8192 granules per 64 KiB).
   // On SKIP64, bit g marks `obj = blk + (g << 3)`.
   // On SKIP32, bit g marks `mem = blk + (g << 3)`.
   uint64_t mark_bits[128];
-  // Offset 1152..1279: pad to SK_GC_DATA_START (1280 B = line 5).
-  uint64_t tail_pad[16];
+  // Offset 1216..1279: pad to SK_GC_DATA_START (1280 B = line 10).
+  uint64_t tail_pad[8];
 } sk_gc_block_t;
 
 _Static_assert(offsetof(sk_gc_block_t, old_line_bits) == 64,
@@ -200,12 +203,15 @@ typedef struct {
   // Accounting & thresholds.
   size_t young_bytes;
   size_t min_nursery_budget;
+  size_t max_nursery_budget;
   size_t nursery_budget;
   int fixed_nursery;
   size_t old_bytes_since_major;
   size_t old_live_bytes;
   size_t major_min_threshold;
   size_t major_threshold;
+  uint32_t major_ratio_num;  // next_major = live * num / 2 (3=1.5x, 4=2x, 8=4x)
+  uint32_t gc_threads;       // worker threads for parallel major GC (1..4)
   uint64_t minor_collections;
   uint64_t major_collections;
   uint64_t freed_blocks;
@@ -274,21 +280,53 @@ static void sk_gc_init_heap(void) {
   if (g_gc_heap.initialized) return;
   g_gc_heap.initialized = 1;
   g_gc_heap.min_nursery_budget = 2 * 1024 * 1024;    // 2 MiB floor
+  g_gc_heap.max_nursery_budget = 32 * 1024 * 1024;   // 32 MiB cap
   g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
   g_gc_heap.fixed_nursery = 0;
   g_gc_heap.major_min_threshold = 16 * 1024 * 1024;  // 16 MiB major floor
+  g_gc_heap.major_ratio_num = 4;                     // 2.0x live
   g_gc_heap.empty_block_limit = 64;                  // cache up to 4 MiB
+  g_gc_heap.gc_threads = 1;
   g_gc_heap.stress_mode = 0;
   g_gc_heap.verify_wb = 0;
 #ifdef SKIP64
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (ncpu > 1) {
+    g_gc_heap.gc_threads = (uint32_t)(ncpu > 4 ? 4 : ncpu);
+  }
+  const char* profile = getenv("SK_GC_PROFILE");
+  if (profile != NULL) {
+    if (strcmp(profile, "memory") == 0) {
+      g_gc_heap.min_nursery_budget = 1 * 1024 * 1024;
+      g_gc_heap.max_nursery_budget = 4 * 1024 * 1024;
+      g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
+      g_gc_heap.major_min_threshold = 8 * 1024 * 1024;
+      g_gc_heap.major_ratio_num = 3;  // 1.5x live
+      g_gc_heap.empty_block_limit = 16;
+    } else if (strcmp(profile, "speed") == 0) {
+      g_gc_heap.min_nursery_budget = 16 * 1024 * 1024;
+      g_gc_heap.max_nursery_budget = 64 * 1024 * 1024;
+      g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
+      g_gc_heap.major_min_threshold = 64 * 1024 * 1024;
+      g_gc_heap.major_ratio_num = 8;  // 4.0x live
+      g_gc_heap.empty_block_limit = 256;
+    }
+  }
+  const char* threads_env = getenv("SK_GC_THREADS");
+  if (threads_env != NULL && threads_env[0] != '\0') {
+    long t = atol(threads_env);
+    if (t >= 1 && t <= 16) g_gc_heap.gc_threads = (uint32_t)t;
+  }
   const char* stress = getenv("SK_GC_STRESS");
   if (stress != NULL && stress[0] != '\0' && stress[0] != '0') {
     g_gc_heap.stress_mode = 1;
     g_gc_heap.min_nursery_budget = 64 * 1024;
+    g_gc_heap.max_nursery_budget = 64 * 1024;
     g_gc_heap.nursery_budget = 64 * 1024;
     g_gc_heap.fixed_nursery = 1;
     g_gc_heap.major_min_threshold = 256 * 1024;
     g_gc_heap.empty_block_limit = 4;
+    g_gc_heap.gc_threads = 1;
   }
   const char* verify = getenv("SK_GC_VERIFY_WB");
   if (verify != NULL && verify[0] != '\0' && verify[0] != '0') {
@@ -711,11 +749,12 @@ static sk_gc_block_t* sk_gc_recyclable_pop(uint8_t kind) {
   return blk;
 }
 
-static size_t sk_gc_count_lines(const uint64_t bits[4]) {
-  return (size_t)__builtin_popcountll(bits[0]) +
-         (size_t)__builtin_popcountll(bits[1]) +
-         (size_t)__builtin_popcountll(bits[2]) +
-         (size_t)__builtin_popcountll(bits[3]);
+static size_t sk_gc_count_lines(const uint64_t bits[SK_GC_LINE_WORDS]) {
+  size_t sum = 0;
+  for (size_t i = 0; i < SK_GC_LINE_WORDS; i++) {
+    sum += (size_t)__builtin_popcountll(bits[i]);
+  }
+  return sum;
 }
 
 // Find the next contiguous run of `old_line_bits == 0` lines starting at or
@@ -791,8 +830,9 @@ static void sk_gc_push_obj_children(sk_stack_t* st, char* obj,
   }
 }
 
-static void sk_gc_mark_line_span(uint64_t bits[4], uintptr_t base,
-                                 uintptr_t start, size_t total_bytes) {
+static void sk_gc_mark_line_span(uint64_t bits[SK_GC_LINE_WORDS],
+                                 uintptr_t base, uintptr_t start,
+                                 size_t total_bytes) {
   size_t l0 = (start - base) >> SK_GC_LINE_SHIFT;
   size_t l1 = (start + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
   for (size_t l = l0; l <= l1; l++) {
@@ -865,13 +905,13 @@ static void sk_gc_verify_write_barriers(void) {
     if (blk->kind != SK_GC_KIND_SCAN) continue;
     for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
       if (!sk_bit_test(blk->old_line_bits, l)) continue;
-      // Line l corresponds to 32 granules: word w = l >> 1, half = l & 1.
-      uint64_t word = blk->mark_bits[l >> 1];
-      uint32_t half = (uint32_t)((l & 1) ? (word >> 32) : word);
-      while (half != 0) {
-        unsigned bit = (unsigned)__builtin_ctz(half);
-        half &= half - 1;
-        size_t g = (l << 5) + bit;
+      // Line l (128 B) corresponds to 16 granules: word w = l >> 2, shift = (l & 3) * 16.
+      uint64_t word = blk->mark_bits[l >> 2];
+      uint32_t slice = (uint32_t)((word >> ((l & 3) * 16)) & 0xFFFFU);
+      while (slice != 0) {
+        unsigned bit = (unsigned)__builtin_ctz(slice);
+        slice &= slice - 1;
+        size_t g = (l << 4) + bit;
         char* obj = (char*)blk + (g << 3);
         sk_gc_verify_obj_edges(obj, sk_gc_remset_contains(obj));
       }
@@ -930,11 +970,18 @@ static void sk_gc_collect_minor_internal(void) {
     memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
     for (size_t w = 0; w < 128; w++) {
       uint64_t keep = 0;
-      if (sk_bit_test(blk->old_line_bits, 2 * w)) {
-        keep |= 0x00000000FFFFFFFFULL;
+      size_t lbase = w << 2;
+      if (sk_bit_test(blk->old_line_bits, lbase + 0)) {
+        keep |= 0x000000000000FFFFULL;
       }
-      if (sk_bit_test(blk->old_line_bits, 2 * w + 1)) {
-        keep |= 0xFFFFFFFF00000000ULL;
+      if (sk_bit_test(blk->old_line_bits, lbase + 1)) {
+        keep |= 0x00000000FFFF0000ULL;
+      }
+      if (sk_bit_test(blk->old_line_bits, lbase + 2)) {
+        keep |= 0x0000FFFF00000000ULL;
+      }
+      if (sk_bit_test(blk->old_line_bits, lbase + 3)) {
+        keep |= 0xFFFF000000000000ULL;
       }
       blk->mark_bits[w] &= keep;
     }
@@ -1034,7 +1081,7 @@ static void sk_gc_collect_minor_internal(void) {
     blk->has_young = 0;
     size_t newly_promoted = sk_gc_count_lines(blk->young_line_bits);
     promoted_bytes += newly_promoted * SK_GC_LINE_SIZE;
-    for (int i = 0; i < 4; i++) {
+    for (size_t i = 0; i < SK_GC_LINE_WORDS; i++) {
       blk->old_line_bits[i] |= blk->young_line_bits[i];
     }
     blk->old_line_bits[0] |= SK_GC_HEADER_LINES_MASK;
@@ -1109,7 +1156,9 @@ static void sk_gc_collect_minor_internal(void) {
     if (adaptive < g_gc_heap.min_nursery_budget) {
       adaptive = g_gc_heap.min_nursery_budget;
     }
-    if (adaptive > 32 * 1024 * 1024) adaptive = 32 * 1024 * 1024;
+    if (adaptive > g_gc_heap.max_nursery_budget) {
+      adaptive = g_gc_heap.max_nursery_budget;
+    }
     g_gc_heap.nursery_budget = adaptive;
   }
 
@@ -1120,6 +1169,154 @@ static void sk_gc_collect_minor_internal(void) {
     sk_gc_collect_major_internal();
   }
 }
+
+#ifdef SKIP64
+static inline sk_gc_block_t* sk_gc_find_block_in(const sk_gc_heap_t* h,
+                                                 const void* ptr) {
+  if (h->block_set == NULL) return NULL;
+  uintptr_t base = (uintptr_t)ptr & ~SK_GC_BLOCK_MASK;
+  size_t mask = h->block_set_cap - 1;
+  size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
+  while (h->block_set[idx] != 0) {
+    if (h->block_set[idx] == base) return (sk_gc_block_t*)base;
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static sk_gc_large_t* sk_gc_find_large_in(const sk_gc_heap_t* h, void* mem) {
+  if (h->large_set == NULL) return NULL;
+  uintptr_t key = (uintptr_t)mem;
+  size_t mask = h->large_set_cap - 1;
+  size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
+  while (h->large_set[idx] != NULL) {
+    sk_gc_large_t* lg = h->large_set[idx];
+    if ((uintptr_t)(lg + 1) == key) return lg;
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static sk_gc_large_t* sk_gc_find_large_obj_in(const sk_gc_heap_t* h,
+                                              const void* obj) {
+  if (h->large_set == NULL || h->large_set_len == 0) return NULL;
+  uintptr_t p = (uintptr_t)obj;
+  if (p < sizeof(sk_array_t)) return NULL;
+  sk_gc_large_t* lg =
+      sk_gc_find_large_in(h, (void*)(p - offsetof(sk_class_inst_t, data)));
+  if (lg != NULL) return lg;
+  lg = sk_gc_find_large_in(h, (void*)(p - offsetof(sk_array_t, data)));
+  if (lg != NULL) return lg;
+  if (sk_string_header_size != offsetof(sk_class_inst_t, data) &&
+      sk_string_header_size != offsetof(sk_array_t, data)) {
+    lg = sk_gc_find_large_in(h, (void*)(p - sk_string_header_size));
+    if (lg != NULL) return lg;
+  }
+  return NULL;
+}
+
+typedef struct {
+  const sk_gc_heap_t* heap;
+  void** roots;
+  size_t start;
+  size_t end;
+} sk_gc_par_mark_job_t;
+
+static void* sk_gc_par_mark_worker(void* arg) {
+  sk_gc_par_mark_job_t* job = (sk_gc_par_mark_job_t*)arg;
+  const sk_gc_heap_t* h = job->heap;
+  sk_stack_t stack;
+  sk_stack_init(&stack, STACK_INIT_CAPACITY);
+  for (size_t i = job->start; i < job->end; i++) {
+    if (job->roots[i] != NULL) {
+      sk_stack_push(&stack, (void**)job->roots[i], NULL);
+    }
+  }
+  while (stack.head > 0) {
+    char* obj = (char*)sk_stack_pop(&stack).value;
+    if (obj == NULL) continue;
+    sk_gc_block_t* blk = sk_gc_find_block_in(h, obj);
+    if (blk != NULL) {
+      uintptr_t base = (uintptr_t)blk;
+      uintptr_t off = (uintptr_t)obj - base;
+      if (off < SK_GC_DATA_START + sizeof(void*)) continue;
+      int is_str = 0;
+      SKIP_gc_type_t* ty = NULL;
+      size_t total_bytes = 0;
+      char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+        continue;
+      }
+      size_t g = ((uintptr_t)obj - base) >> 3;
+      uint64_t gbit = (uint64_t)1 << (g & 63);
+      if (__atomic_load_n(&blk->mark_bits[g >> 6], __ATOMIC_RELAXED) & gbit) {
+        continue;
+      }
+      if (__atomic_fetch_or(&blk->mark_bits[g >> 6], gbit, __ATOMIC_RELAXED) &
+          gbit) {
+        continue;
+      }
+      size_t l0 = ((uintptr_t)mem - base) >> SK_GC_LINE_SHIFT;
+      size_t l1 = ((uintptr_t)mem + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
+      for (size_t l = l0; l <= l1; l++) {
+        uint64_t lbit = (uint64_t)1 << (l & 63);
+        if ((__atomic_load_n(&blk->old_line_bits[l >> 6], __ATOMIC_RELAXED) &
+             lbit) == 0) {
+          __atomic_fetch_or(&blk->old_line_bits[l >> 6], lbit,
+                            __ATOMIC_RELAXED);
+        }
+      }
+      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
+        sk_gc_push_obj_children(&stack, obj, ty);
+      }
+      continue;
+    }
+    if (h->large_set_len > 0) {
+      sk_gc_large_t* lg = sk_gc_find_large_obj_in(h, obj);
+      if (lg != NULL &&
+          __atomic_exchange_n(&lg->marked, 1, __ATOMIC_RELAXED) == 0) {
+        lg->obj_ptr = obj;
+        if (lg->kind == SK_GC_KIND_SCAN) {
+          int is_str = 0;
+          SKIP_gc_type_t* ty = NULL;
+          size_t total_bytes = 0;
+          (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+          if (!is_str) {
+            sk_gc_push_obj_children(&stack, obj, ty);
+          }
+        }
+      }
+    }
+  }
+  sk_stack_free(&stack);
+  return NULL;
+}
+
+typedef struct {
+  sk_gc_block_t** blocks;
+  size_t start;
+  size_t end;
+  int stress_mode;
+} sk_gc_par_sweep_job_t;
+
+static void* sk_gc_par_sweep_worker(void* arg) {
+  sk_gc_par_sweep_job_t* job = (sk_gc_par_sweep_job_t*)arg;
+  for (size_t i = job->start; i < job->end; i++) {
+    sk_gc_block_t* blk = job->blocks[i];
+    size_t occupied = sk_gc_count_lines(blk->old_line_bits);
+    blk->live_count = (uint32_t)occupied;
+    if (job->stress_mode && occupied > SK_GC_FIRST_DATA_LINE) {
+      for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
+        if (!sk_bit_test(blk->old_line_bits, l)) {
+          memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
+        }
+      }
+    }
+  }
+  return NULL;
+}
+#endif
 
 static void sk_gc_collect_major_internal(void) {
   sk_gc_flush_cursors();
@@ -1149,6 +1346,9 @@ static void sk_gc_collect_major_internal(void) {
   }
 
   // 2. Full mark from shadow stack + in-flight exception root.
+  //    On SKIP64 with large heaps (>= 512 blocks = 32 MiB) and gc_threads > 1,
+  //    expand a 256-pop BFS frontier serially then run parallel lock-free
+  //    atomic marking across Pthreads.
   sk_stack_t stack;
   sk_stack_init(&stack, STACK_INIT_CAPACITY);
   for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
@@ -1162,7 +1362,17 @@ static void sk_gc_collect_major_internal(void) {
     sk_stack_push(&stack, (void**)sk_gc_exn_root, NULL);
   }
 
-  while (stack.head > 0) {
+#ifdef SKIP64
+  int use_parallel =
+      g_gc_heap.gc_threads > 1 && g_gc_heap.block_set_len >= 512;
+  size_t serial_budget = use_parallel ? 256 : (size_t)-1;
+#else
+  size_t serial_budget = (size_t)-1;
+#endif
+
+  size_t popped = 0;
+  while (stack.head > 0 && popped < serial_budget) {
+    popped++;
     char* obj = (char*)sk_stack_pop(&stack).value;
     if (obj == NULL) continue;
 
@@ -1212,33 +1422,111 @@ static void sk_gc_collect_major_internal(void) {
       }
     }
   }
-  sk_stack_free(&stack);
 
-  // 3. Sweep all blocks: return empty blocks to cache/OS, rebuild recyclable
-  //    lists for partially-live blocks.
-  size_t live_bytes = 0;
-  for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;) {
-    sk_gc_block_t* next_all = blk->all_next;
-    size_t occupied = sk_gc_count_lines(blk->old_line_bits);
-    if (occupied <= SK_GC_FIRST_DATA_LINE) {
-      sk_gc_unlink_all_block(blk);
-      sk_gc_block_set_remove(blk);
-      sk_gc_recycle_or_free_block(blk);
-    } else {
-      live_bytes += (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
-      if (g_gc_heap.stress_mode) {
-        for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
-          if (!sk_bit_test(blk->old_line_bits, l)) {
-            memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
-          }
-        }
-      }
-      size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
-      if (free_lines >= SK_GC_RECYCLE_MIN_LINES) {
-        sk_gc_recyclable_push(blk->kind, blk);
+#ifdef SKIP64
+  if (stack.head > 0 && use_parallel) {
+    size_t frontier_n = stack.head;
+    void** frontier = (void**)sk_gc_sys_alloc(frontier_n * sizeof(void*));
+    for (size_t i = 0; i < frontier_n; i++) {
+      frontier[i] = (void*)sk_stack_pop(&stack).value;
+    }
+    uint32_t nt = g_gc_heap.gc_threads;
+    if (nt > frontier_n) nt = (uint32_t)frontier_n;
+    if (nt > 16) nt = 16;
+    pthread_t tids[16];
+    sk_gc_par_mark_job_t jobs[16];
+    for (uint32_t t = 0; t < nt; t++) {
+      jobs[t].heap = &g_gc_heap;
+      jobs[t].roots = frontier;
+      jobs[t].start = (frontier_n * t) / nt;
+      jobs[t].end = (frontier_n * (t + 1)) / nt;
+      if (t > 0) {
+        pthread_create(&tids[t], NULL, sk_gc_par_mark_worker, &jobs[t]);
       }
     }
-    blk = next_all;
+    sk_gc_par_mark_worker(&jobs[0]);
+    for (uint32_t t = 1; t < nt; t++) {
+      pthread_join(tids[t], NULL);
+    }
+    sk_gc_sys_free(frontier, frontier_n * sizeof(void*));
+  }
+#endif
+  sk_stack_free(&stack);
+
+  // 3. Sweep all blocks (parallel line-counting/poisoning on SKIP64 for large
+  //    heaps, then fast O(N) list maintenance).
+  size_t live_bytes = 0;
+#ifdef SKIP64
+  if (use_parallel && g_gc_heap.block_set_len >= 512) {
+    size_t nblk = g_gc_heap.block_set_len;
+    sk_gc_block_t** arr =
+        (sk_gc_block_t**)sk_gc_sys_alloc(nblk * sizeof(sk_gc_block_t*));
+    size_t k = 0;
+    for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL && k < nblk;
+         blk = blk->all_next) {
+      arr[k++] = blk;
+    }
+    uint32_t nt = g_gc_heap.gc_threads;
+    if (nt > 16) nt = 16;
+    pthread_t tids[16];
+    sk_gc_par_sweep_job_t sjobs[16];
+    for (uint32_t t = 0; t < nt; t++) {
+      sjobs[t].blocks = arr;
+      sjobs[t].start = (k * t) / nt;
+      sjobs[t].end = (k * (t + 1)) / nt;
+      sjobs[t].stress_mode = g_gc_heap.stress_mode;
+      if (t > 0) {
+        pthread_create(&tids[t], NULL, sk_gc_par_sweep_worker, &sjobs[t]);
+      }
+    }
+    sk_gc_par_sweep_worker(&sjobs[0]);
+    for (uint32_t t = 1; t < nt; t++) {
+      pthread_join(tids[t], NULL);
+    }
+    for (size_t i = 0; i < k; i++) {
+      sk_gc_block_t* blk = arr[i];
+      size_t occupied = blk->live_count;
+      if (occupied <= SK_GC_FIRST_DATA_LINE) {
+        sk_gc_unlink_all_block(blk);
+        sk_gc_block_set_remove(blk);
+        sk_gc_recycle_or_free_block(blk);
+      } else {
+        live_bytes += (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
+        size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
+        if (free_lines >= SK_GC_RECYCLE_MIN_LINES) {
+          sk_gc_recyclable_push(blk->kind, blk);
+        }
+      }
+    }
+    sk_gc_sys_free(arr, nblk * sizeof(sk_gc_block_t*));
+  } else
+#endif
+  {
+    for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;) {
+      sk_gc_block_t* next_all = blk->all_next;
+      size_t occupied = sk_gc_count_lines(blk->old_line_bits);
+      if (occupied <= SK_GC_FIRST_DATA_LINE) {
+        sk_gc_unlink_all_block(blk);
+        sk_gc_block_set_remove(blk);
+        sk_gc_recycle_or_free_block(blk);
+      } else {
+        live_bytes += (occupied - SK_GC_FIRST_DATA_LINE) * SK_GC_LINE_SIZE;
+        if (g_gc_heap.stress_mode) {
+          for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK;
+               l++) {
+            if (!sk_bit_test(blk->old_line_bits, l)) {
+              memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE,
+                     SK_GC_LINE_SIZE);
+            }
+          }
+        }
+        size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
+        if (free_lines >= SK_GC_RECYCLE_MIN_LINES) {
+          sk_gc_recyclable_push(blk->kind, blk);
+        }
+      }
+      blk = next_all;
+    }
   }
   // Shrink block_set if heap shrank dramatically.
   if (g_gc_heap.block_set_cap > 256 &&
@@ -1289,7 +1577,7 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.young_bytes = 0;
   g_gc_heap.old_bytes_since_major = 0;
   g_gc_heap.old_live_bytes = live_bytes;
-  size_t next_thresh = live_bytes * 2;
+  size_t next_thresh = (live_bytes * g_gc_heap.major_ratio_num) / 2;
   if (next_thresh < g_gc_heap.major_min_threshold) {
     next_thresh = g_gc_heap.major_min_threshold;
   }
