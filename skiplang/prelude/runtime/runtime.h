@@ -386,6 +386,7 @@ extern char* sk_bootstrap_heap_end;
 void sk_rebind_consts_for_persistent_heap(int is_create);
 void sk_open_persistent_heap(const char* fileName, int is_create,
                              size_t icapacity);
+int32_t SKIP_disable_runtime_cli_args(void);
 #endif
 extern sk_list_t* sk_external_pointers;
 void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,

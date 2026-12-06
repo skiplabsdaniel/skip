@@ -2024,7 +2024,11 @@ private fun deferredPersistentHeap(): void {
   try {
     FileSystem.writeTextFile(
       source,
-      "const kLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"];\n" +
+      "@export(\"SKIP_disable_runtime_cli_args\")\n" +
+        "fun disableRuntimeCliArgs(): Int32 {\n" +
+        "  Int32::truncate(1)\n" +
+        "}\n" +
+        "const kLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"];\n" +
         "class StoredLabels(items: Array<String>) extends SKStore.File\n" +
         "@no_inline\n" +
         "fun doInit(preOpenLabels: Array<String>): void {\n" +
@@ -2061,8 +2065,10 @@ private fun deferredPersistentHeap(): void {
         "  mode = args[1];\n" +
         "  dbPath = args[2];\n" +
         "  preOpenLabels = kLabels;\n" +
+        "  // Even though --init/--data were passed on argv, SKIP_disable_runtime_cli_args\n" +
+        "  // kept the C runtime in anonymous mode so Skip handles them itself.\n" +
         "  invariant(!Runtime.isPersistentHeapOpen());\n" +
-        "  if (mode == \"init\") {\n" +
+        "  if (mode == \"--init\") {\n" +
         "    Runtime.openPersistentHeap(dbPath){create => true, capacity => Some(16 * 1024 * 1024)};\n" +
         "    invariant(Runtime.isPersistentHeapOpen());\n" +
         "    doInit(preOpenLabels)\n" +
@@ -2083,10 +2089,10 @@ private fun deferredPersistentHeap(): void {
         compile_cmd(Array[source], bin).concat(extra),
       ).fromSuccess();
       T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
-      r1 = System.subprocess(Array[bin, "init", db]).fromSuccess();
+      r1 = System.subprocess(Array[bin, "--init", db]).fromSuccess();
       T.expectTrue(r1.success(), `${tag} init: ${r1.stderr}`);
       T.expectEq(r1.stdout, "INIT:alpha,beta,gamma");
-      r2 = System.subprocess(Array[bin, "load", db]).fromSuccess();
+      r2 = System.subprocess(Array[bin, "--data", db]).fromSuccess();
       T.expectTrue(r2.success(), `${tag} load: ${r2.stderr}`);
       T.expectEq(r2.stdout, "LOAD:true:alpha,beta,gamma:alpha,beta,gamma");
     };

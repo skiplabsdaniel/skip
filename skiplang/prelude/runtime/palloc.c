@@ -1098,7 +1098,11 @@ void SKIP_memory_init(int argc, char** argv) {
   sk_saved_argv = argv;
 #endif
   int is_create = 0;
-  char* fileName = parse_args(argc, argv, &is_create);
+  char* fileName = NULL;
+  int cli_enabled = !SKIP_disable_runtime_cli_args();
+  if (cli_enabled) {
+    fileName = parse_args(argc, argv, &is_create);
+  }
 
 #ifdef __APPLE__
   if (fileName != NULL) {
@@ -1107,7 +1111,8 @@ void SKIP_memory_init(int argc, char** argv) {
 #endif
 
   if (is_create || fileName == NULL) {
-    size_t capacity = parse_capacity(argc, argv);
+    size_t capacity =
+        cli_enabled ? parse_capacity(argc, argv) : parse_capacity(0, NULL);
     sk_create_mapping(fileName, capacity);
   } else {
     sk_load_mapping(fileName);
