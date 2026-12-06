@@ -1040,7 +1040,9 @@ mutable class FunEmitter(
     hasRefs: Bool = true,
   ): void {
     if (this.localGC) {
-      fn = if (hasRefs) "@SKIP_gc_alloc_scan" else "@SKIP_gc_alloc_noscan";
+      fn = if (hasRefs) "@SKIP_gc_alloc_scan_inl" else {
+        "@SKIP_gc_alloc_noscan_inl"
+      };
       this.line(`${mem} = call ptr ${fn}(${this.ptrIntTy()} ${bytes})`);
       return void
     };
@@ -2187,7 +2189,19 @@ mutable class FunEmitter(
       );
       elem = this.element(l, a(0), a(1));
       for ((i, s) in l.slots.items()) {
-        this.store(this.ty(args[i + 2]), a(i + 2), elem, s.offset)
+        v = a(i + 2);
+        this.store(this.ty(args[i + 2]), v, elem, s.offset);
+        if (
+          this.localGC &&
+          s.scalar is IR.SGCPointer() &&
+          v != "null" &&
+          !v.startsWith("@") &&
+          !v.startsWith("inttoptr")
+        ) {
+          this.line(
+            `call void @SKIP_gc_write_barrier_inl(ptr ${a(0)}, ptr ${v})`,
+          )
+        }
       }
     | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make" ->
       l = this.layout(t0().cls);
@@ -2428,7 +2442,21 @@ mutable class FunEmitter(
       this.load(this.define(r, ty), llvmType(ty), this.v(obj), s.offset)
     | IR.SetField(obj, field, value) ->
       s = this.layout(this.irTy(obj).cls).slot(field);
-      this.store(this.ty(value), this.v(value), this.v(obj), s.offset)
+      v = this.v(value);
+      this.store(this.ty(value), v, this.v(obj), s.offset);
+      if (
+        this.localGC &&
+        s.scalar is IR.SGCPointer() &&
+        !this.stackBoxes.containsKey(obj.id) &&
+        !this.stackAllocated.contains(obj.id) &&
+        v != "null" &&
+        !v.startsWith("@") &&
+        !v.startsWith("inttoptr")
+      ) {
+        this.line(
+          `call void @SKIP_gc_write_barrier_inl(ptr ${this.v(obj)}, ptr ${v})`,
+        )
+      }
     | IR.With(r, ty, obj, fields) ->
       l = this.layout(this.irTy(obj).cls);
       copy = this.define(r, ty);
@@ -2704,7 +2732,7 @@ mutable class FunEmitter(
     t match {
     | IR.Return(values) ->
       if (this.hasGCFrame) {
-        this.line("call void @SKIP_gc_pop_frame(ptr %gcframe)")
+        this.line("call void @SKIP_gc_pop_frame_inl(ptr %gcframe)")
       };
       values.size() match {
       | 0 -> this.line("ret void")
@@ -2970,20 +2998,31 @@ mutable class FunEmitter(
       frameTy = `{ ptr, i32, i32, [${n} x ptr] }`;
       hdrBytes = this.ptrSize + 8;
       totalBytes = hdrBytes + n * this.ptrSize;
-      this.decls.set(
-        "llvm.memset.p0.i64",
-        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
-      );
       this.slots.w(`  %gcframe = alloca ${frameTy}, align ${this.ptrSize}\n`);
-      this.slots.w(
-        `  call void @llvm.memset.p0.i64(ptr %gcframe, i8 0, i64 ${totalBytes}, i1 false)\n`,
-      );
-      this.slots.w(`  call void @SKIP_gc_push_frame(ptr %gcframe, i32 ${n})\n`);
-      for ((i, _) in f.gcSlots.items()) {
+      if (n <= 4) {
+        for ((i, _) in f.gcSlots.items()) {
+          this.slots.w(
+            `  %gcslot.${i} = getelementptr inbounds ${frameTy}, ptr %gcframe, i32 0, i32 3, i32 ${i}\n`,
+          );
+          this.slots.w(`  store ptr null, ptr %gcslot.${i}\n`)
+        }
+      } else {
+        this.decls.set(
+          "llvm.memset.p0.i64",
+          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+        );
         this.slots.w(
-          `  %gcslot.${i} = getelementptr inbounds ${frameTy}, ptr %gcframe, i32 0, i32 3, i32 ${i}\n`,
-        )
+          `  call void @llvm.memset.p0.i64(ptr %gcframe, i8 0, i64 ${totalBytes}, i1 false)\n`,
+        );
+        for ((i, _) in f.gcSlots.items()) {
+          this.slots.w(
+            `  %gcslot.${i} = getelementptr inbounds ${frameTy}, ptr %gcframe, i32 0, i32 3, i32 ${i}\n`,
+          )
+        }
       };
+      this.slots.w(
+        `  call void @SKIP_gc_push_frame_inl(ptr %gcframe, i32 ${n})\n`,
+      );
       this.!hasGCFrame = true
     } else if (this.localGC && hasLandingPad) {
       this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");

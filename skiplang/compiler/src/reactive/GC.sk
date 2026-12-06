@@ -473,7 +473,8 @@ fun transformLocalGC(f: IR.Function): IR.Function {
   };
   hasAlloc = false;
   callsLocalGC = false;
-  refStackBoxes = mutable UnorderedSet<Int>[];
+  stackBoxes = mutable UnorderedSet<Int>[];
+  escapingStackBoxes = mutable UnorderedSet<Int>[];
   for (b in f.blocks) {
     b.terminator match {
     | IR.Invoke(call, _, _) ->
@@ -494,76 +495,70 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       | IR.Const(r, _) -> notRoots.insert(r.id)
       | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
         notRoots.insert(r.id)
+      | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
       | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
       | _ -> void
       }
     }
   };
-  // Any stack-allocated local variable box (`onStack = true`) that holds a GC
-  // pointer must live on the GC heap under `--local-gc` so the GC marks both
-  // the box and its stored pointer through `%gcframe`. Pure scalar boxes
-  // (e.g. `!i`, `!total`) stay stack-allocated with zero heap overhead.
-  for (b in f.blocks) {
-    for (i in b.instrs) {
-      i match {
-      | IR.NewObject(r, _, args, true) ->
-        if (
-          args.any(a -> types.maybeGet(a.id).map(isGCPointer).default(false))
-        ) {
-          refStackBoxes.insert(r.id);
-          !hasAlloc = true
+  // Identify any `onStack = true` box that escapes (used outside SetField /
+  // GetField / DebugValue). Non-escaping local-variable boxes stay on the
+  // stack so self-tail-call optimization (`findSelfTailCalls`) is preserved
+  // and zero heap overhead is incurred; their GC-pointer fields are mirrored
+  // into `%gcframe` slots whenever the box is live across an allocation.
+  if (!stackBoxes.isEmpty()) {
+    for (b in f.blocks) {
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        if (stackBoxes.contains(v.id)) escapingStackBoxes.insert(v.id)
+      };
+      for (i in b.instrs) {
+        i match {
+        | IR.SetField(_, _, val) ->
+          if (stackBoxes.contains(val.id)) escapingStackBoxes.insert(val.id)
+        | IR.GetField _
+        | IR.DebugValue _ ->
+          void
+        | _ ->
+          for (v in ReactiveVerify.usedValues(i)) {
+            if (stackBoxes.contains(v.id)) escapingStackBoxes.insert(v.id)
+          }
         }
-      | IR.SetField(obj, _, val) ->
-        if (types.maybeGet(val.id).map(isGCPointer).default(false)) {
-          refStackBoxes.insert(obj.id)
-        }
-      | IR.GetField(_, rty, obj, _) ->
-        if (isGCPointer(rty)) {
-          refStackBoxes.insert(obj.id)
-        }
-      | _ -> void
       }
-    }
-  };
-  // Promote ref-bearing stack boxes to heap allocations before liveness so
-  // they are treated as ordinary allocating instructions and rooted values.
-  if (!refStackBoxes.isEmpty()) {
-    !f = f with {
-      blocks => f.blocks.map(b ->
-        b with {
-          instrs => b.instrs.map(i ->
-            i match {
-            | IR.NewObject(
-              r,
-              ty,
-              args,
-              true,
-            ) if (refStackBoxes.contains(r.id)) ->
-              !hasAlloc = true;
-              IR.NewObject(r, ty, args, false)
-            | other -> other
-            }
-          ),
-        }
-      ),
+    };
+    if (!escapingStackBoxes.isEmpty()) {
+      !f = f with {
+        blocks => f.blocks.map(b ->
+          b with {
+            instrs => b.instrs.map(i ->
+              i match {
+              | IR.NewObject(
+                r,
+                ty,
+                args,
+                true,
+              ) if (escapingStackBoxes.contains(r.id)) ->
+                !hasAlloc = true;
+                _ = stackBoxes.maybeRemove(r.id);
+                IR.NewObject(r, ty, args, false)
+              | other -> other
+              }
+            ),
+          }
+        ),
+      }
     }
   };
   if (!hasAlloc && !callsLocalGC) return f;
-  for (b in f.blocks) {
-    for (i in b.instrs) {
-      i match {
-      | IR.NewObject(r, _, _, true) -> notRoots.insert(r.id)
-      | _ -> void
-      }
-    }
-  };
+  for (id in stackBoxes) notRoots.insert(id);
 
   isRoot = (v: Int) ->
     !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
 
-  // Collect every GC pointer live at (before or across) any allocating point.
+  // Collect every GC pointer (and non-escaping stack box) live at any
+  // allocating point.
   outs = liveOut(f);
   rooted = mutable UnorderedSet<Int>[];
+  liveStackBoxes = mutable UnorderedSet<Int>[];
   for (b in f.blocks) {
     live = outs[b.id.id].clone();
     b.terminator match {
@@ -571,7 +566,8 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       for (v in definitionsOf(call)) _ = live.maybeRemove(v.id);
       for (v in ReactiveVerify.usedValues(call)) live.insert(v.id);
       for (id in live) {
-        if (isRoot(id)) rooted.insert(id)
+        if (isRoot(id)) rooted.insert(id);
+        if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
       }
     | _ ->
       for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id)
@@ -584,12 +580,48 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       };
       if (mayAllocateInstr(i)) {
         for (id in live) {
-          if (isRoot(id)) rooted.insert(id)
+          if (isRoot(id)) rooted.insert(id);
+          if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
         }
       }
     }
   };
-  if (rooted.isEmpty() && !callsLocalGC) return f;
+
+  // Assign shadow-stack slots for GC-pointer fields of live stack boxes.
+  boxFieldSlot = mutable UnorderedMap<(Int, String), Int>[];
+  boxInitSlot = mutable UnorderedMap<(Int, Int), Int>[];
+  boxFieldTys = mutable UnorderedMap<(Int, String), IR.Ty>[];
+  boxInitTys = mutable UnorderedMap<(Int, Int), IR.Ty>[];
+  if (!liveStackBoxes.isEmpty()) {
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        i match {
+        | IR.SetField(obj, field, val) if (liveStackBoxes.contains(obj.id)) ->
+          types.maybeGet(val.id) match {
+          | Some(vty) if (isGCPointer(vty)) ->
+            boxFieldTys.set((obj.id, field), vty)
+          | _ -> void
+          }
+        | IR.NewObject(r, _, args, true) if (liveStackBoxes.contains(r.id)) ->
+          for ((ai, a) in args.items()) {
+            types.maybeGet(a.id) match {
+            | Some(aty) if (isGCPointer(aty)) -> boxInitTys.set((r.id, ai), aty)
+            | _ -> void
+            }
+          }
+        | _ -> void
+        }
+      }
+    }
+  };
+  if (
+    rooted.isEmpty() &&
+    boxFieldTys.isEmpty() &&
+    boxInitTys.isEmpty() &&
+    !callsLocalGC
+  ) {
+    return f
+  };
 
   note = IR.ValueId(nextValue);
   slotOf = mutable UnorderedMap<Int, Int>[];
@@ -597,6 +629,14 @@ fun transformLocalGC(f: IR.Function): IR.Function {
   for (id in rooted.toArray().sorted()) {
     slotOf.set(id, slotTypes.size());
     slotTypes.push(types[id])
+  };
+  for (k in boxFieldTys.keys().collect(Array).sorted()) {
+    boxFieldSlot.set(k, slotTypes.size());
+    slotTypes.push(boxFieldTys[k])
+  };
+  for (k in boxInitTys.keys().collect(Array).sorted()) {
+    boxInitSlot.set(k, slotTypes.size());
+    slotTypes.push(boxInitTys[k])
   };
 
   // Invoke results are spilled at the start of their normal target block.
@@ -643,6 +683,19 @@ fun transformLocalGC(f: IR.Function): IR.Function {
       push(i, pos, scope);
       for (v in definitionsOf(i)) {
         slotOf.maybeGet(v.id).each(slot -> push(IR.Spill(slot, v), pos, scope))
+      };
+      i match {
+      | IR.SetField(obj, field, val) ->
+        boxFieldSlot.maybeGet((obj.id, field)).each(slot ->
+          push(IR.Spill(slot, val), pos, scope)
+        )
+      | IR.NewObject(r, _, args, true) ->
+        for ((ai, a) in args.items()) {
+          boxInitSlot.maybeGet((r.id, ai)).each(slot ->
+            push(IR.Spill(slot, a), pos, scope)
+          )
+        }
+      | _ -> void
       }
     };
     terminator = b.terminator match {
