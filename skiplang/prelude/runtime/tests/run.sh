@@ -136,6 +136,12 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
 "$runtime_test_dir/gc-heap-stress"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/persistent_compact_and_blake3.c" \
+  -o "$runtime_test_dir/persistent-compact-blake3"
+"$runtime_test_dir/persistent-compact-blake3"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
