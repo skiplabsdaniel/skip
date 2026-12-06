@@ -2050,3 +2050,197 @@ void SKIP_palloc_stats_end(void) {
   free(g_pstats.dedup);
   memset(&g_pstats, 0, sizeof(g_pstats));
 }
+
+/*****************************************************************************/
+/* Persistent heap stats & threshold-based compaction (Jalon 4). */
+/*****************************************************************************/
+
+SkipInt SKIP_get_persistent_live_bytes(void) {
+  if (ginfo == NULL) return 0;
+  size_t live = ginfo->total_palloc_size;
+  if (binfo != NULL) live += binfo->total_palloc_size;
+  return (SkipInt)live;
+}
+
+SkipInt SKIP_get_persistent_mapped_bytes(void) {
+  if (ginfo == NULL) return 0;
+  size_t mapped =
+      ginfo->head > (char*)ginfo ? (size_t)(ginfo->head - (char*)ginfo) : 0;
+  if (binfo != NULL && binfo->head > blobs_base) {
+    mapped += (size_t)(binfo->head - blobs_base);
+  }
+  return (SkipInt)mapped;
+}
+
+SkipInt SKIP_get_persistent_punched_bytes(void) {
+  if (ginfo == NULL) return 0;
+  size_t punched = (size_t)ginfo->pool.punched_bytes;
+  if (binfo != NULL) punched += (size_t)binfo->pool.punched_bytes;
+  return (SkipInt)punched;
+}
+
+// Deep-copy a persistent object graph into fresh dense 64 KiB segments while
+// preserving DAG sharing, string deduplication, static globals, and
+// ExternalPointer identity.
+static void* sk_compact_clone_graph(void* root) {
+  if (root == NULL || sk_is_static(root)) return root;
+
+  sk_htbl_t fwd_holder;
+  sk_htbl_t* fwd = &fwd_holder;
+  sk_htbl_init(fwd, 12);
+
+  sk_stack_t st_holder;
+  sk_stack_t* st = &st_holder;
+  sk_stack_init(st, STACK_INIT_CAPACITY);
+
+  void* new_root = root;
+  sk_stack_push(st, &root, &new_root);
+
+  while (st->head > 0) {
+    sk_value_t cell = sk_stack_pop(st);
+    char* src = (char*)(*cell.value);
+    if (src == NULL || sk_is_static(src)) {
+      *cell.slot = src;
+      continue;
+    }
+
+    // Deduplicated strings live in `binfo` and stay shared via refcount.
+    if (SKIP_is_string(src)) {
+      sk_incr_ref_count(src);
+      *cell.slot = src;
+      continue;
+    }
+
+    SKIP_gc_type_t* ty = get_gc_type(src);
+    // Never duplicate ExternalPointer objects (destructor must run once).
+    if (ty == epointer_ty) {
+      sk_incr_ref_count(src);
+      *cell.slot = src;
+      continue;
+    }
+
+    // Check DAG forwarding map.
+    sk_cell_t* entry = sk_htbl_find(fwd, src);
+    if (entry != NULL) {
+      void* existing = (void*)(uintptr_t)entry->value;
+      sk_incr_ref_count(existing);
+      *cell.slot = existing;
+      continue;
+    }
+
+    size_t len = skip_object_len(ty, src);
+    size_t memsize = (size_t)ty->m_userByteSize * len;
+    size_t leftsize = uninterned_metadata_byte_size(ty);
+    size_t alloc_size = memsize + leftsize + sizeof(uintptr_t);
+    int is_noscan = ((ty->m_refsHintMask & 1) == 0);
+    char* raw = is_noscan ? (char*)sk_palloc_noscan(alloc_size)
+                          : (char*)sk_palloc(alloc_size);
+    *(uintptr_t*)raw = 1;  // initial refcount = 1
+    char* dst_meta = raw + sizeof(uintptr_t);
+    memcpy(dst_meta, src - leftsize, leftsize + memsize);
+    char* dst = dst_meta + leftsize;
+
+    sk_htbl_add(fwd, src, (uint64_t)(uintptr_t)dst);
+    *cell.slot = dst;
+
+    if (!is_noscan) {
+      size_t elem_sz = (size_t)ty->m_userByteSize;
+      size_t words = elem_sz / sizeof(void*);
+      const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
+      for (size_t e = 0; e < len; e++) {
+        char* se = src + e * elem_sz;
+        char* de = dst + e * elem_sz;
+        for (size_t w = 0; w < words; w++) {
+          if ((ty->m_refMask[w / mask_bits] >> (w % mask_bits)) & 1) {
+            void** sptr = (void**)(se + w * sizeof(void*));
+            if (*sptr != NULL) {
+              void** dslot = (void**)(de + w * sizeof(void*));
+              sk_stack_push(st, sptr, dslot);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  sk_stack_free(st);
+  sk_htbl_free(fwd);
+  return new_root;
+}
+
+static size_t sk_detach_partial_segs(sk_pool_t* pool, sk_seg_t*** out_list) {
+  size_t cap = 64;
+  size_t len = 0;
+  sk_seg_t** list = (sk_seg_t**)malloc(cap * sizeof(sk_seg_t*));
+  for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
+    sk_seg_t* seg = pool->partial[s];
+    pool->partial[s] = NULL;
+    while (seg != NULL) {
+      sk_seg_t* next = seg->next;
+      seg->prev = NULL;
+      seg->next = NULL;
+      seg->in_partial = 0;
+      if (len == cap) {
+        cap *= 2;
+        list = (sk_seg_t**)realloc(list, cap * sizeof(sk_seg_t*));
+      }
+      list[len++] = seg;
+      seg = next;
+    }
+  }
+  *out_list = list;
+  return len;
+}
+
+static void sk_reattach_surviving_partials(sk_pool_t* pool, sk_seg_t** list,
+                                           size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    sk_seg_t* seg = list[i];
+    if (seg->live_count > 0 && !seg->in_partial) {
+      size_t chunk_sz = sk_size_of_slot(seg->slot);
+      if (seg->free_list != NULL || seg->bump_off + chunk_sz <= SK_SEG_SIZE) {
+        sk_partial_push(pool, seg->slot, seg);
+      }
+    }
+  }
+  free(list);
+}
+
+// Compact `ginfo->contexts` into fresh dense 64 KiB segments when
+// `live_bytes / active_file_bytes < threshold`, reclaiming fragmented segments
+// via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED`. Returns 1 if compacted, else 0.
+SkipInt SKIP_palloc_compact_if_needed(double threshold) {
+  if (ginfo == NULL) return 0;
+  sk_global_lock();
+  if (ginfo->contexts == NULL) {
+    sk_global_unlock();
+    return 0;
+  }
+  size_t live = (size_t)SKIP_get_persistent_live_bytes();
+  size_t mapped = (size_t)SKIP_get_persistent_mapped_bytes();
+  size_t punched = (size_t)SKIP_get_persistent_punched_bytes();
+  size_t active_file = mapped > punched ? (mapped - punched) : 0;
+  if (active_file == 0 ||
+      (threshold < 1.0 && (double)live / (double)active_file >= threshold)) {
+    sk_global_unlock();
+    return 0;
+  }
+
+  sk_seg_t** g_saved = NULL;
+  size_t g_saved_len = sk_detach_partial_segs(&ginfo->pool, &g_saved);
+  sk_seg_t** b_saved = NULL;
+  size_t b_saved_len =
+      binfo != NULL ? sk_detach_partial_segs(&binfo->pool, &b_saved) : 0;
+
+  void* old_root = ginfo->contexts;
+  void* new_root = sk_compact_clone_graph(old_root);
+  ginfo->contexts = new_root;
+  sk_free_root(old_root);
+
+  sk_reattach_surviving_partials(&ginfo->pool, g_saved, g_saved_len);
+  if (binfo != NULL) {
+    sk_reattach_surviving_partials(&binfo->pool, b_saved, b_saved_len);
+  }
+  sk_global_unlock();
+  return 1;
+}

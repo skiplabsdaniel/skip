@@ -266,6 +266,23 @@ uint32_t SKIP_get_persistent_size() {
   return (uint32_t)bump_pointer;
 }
 
+SkipInt SKIP_get_persistent_live_bytes(void) {
+  return (SkipInt)SKIP_get_persistent_size();
+}
+
+SkipInt SKIP_get_persistent_mapped_bytes(void) {
+  return (SkipInt)SKIP_get_persistent_size();
+}
+
+SkipInt SKIP_get_persistent_punched_bytes(void) {
+  return 0;
+}
+
+SkipInt SKIP_palloc_compact_if_needed(double threshold) {
+  (void)threshold;
+  return 0;
+}
+
 void SKIP_time() {
   // Not implemented
 }
