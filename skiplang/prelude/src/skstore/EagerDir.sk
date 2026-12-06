@@ -1086,7 +1086,7 @@ base class EagerDir protected {
     }
   }
 
-  protected fun getAllKeysWithValues(): SortedSet<Key> {
+  fun getAllKeysWithValues(): SortedSet<Key> {
     result = SortedSet[];
     this.unsafeGetFileIter().each(kv -> {
       (key, valueIter) = kv;
@@ -2573,6 +2573,7 @@ base class EagerDir protected {
   }
 
   fun notifySubUpdates(
+    context: readonly Context,
     startOpt: ?Tick,
     writer: mutable Debug.BufferedWriter,
     entity: String,
@@ -2582,7 +2583,7 @@ base class EagerDir protected {
   ): Bool {
     (shouldRebuild, changes) = startOpt match {
     | Some(start) ->
-      (shouldRebuild, changes) = this.getChangesAfter(start);
+      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, start);
       (shouldRebuild, changes.iterator())
     | None() ->
       (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
