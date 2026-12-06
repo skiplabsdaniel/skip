@@ -554,6 +554,8 @@ fun transformLocalGC(
   };
   types = mutable UnorderedMap<Int, IR.Ty>[];
   notRoots = mutable UnorderedSet<Int>[];
+  aliasMap = mutable UnorderedMap<Int, Int>[];
+  frozenParentRaw = mutable UnorderedMap<Int, Int>[];
   nextValue = 0;
   for (p in f.params) {
     types.set(p.value.id, p.ty);
@@ -583,11 +585,17 @@ fun transformLocalGC(
       for ((v, ty) in definitions(i)) types.set(v.id, ty);
       for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1);
       i match {
-      | IR.Const(r, _) -> notRoots.insert(r.id)
+      | IR.Const(r, _)
+      | IR.GetConst(r, _, _, _) ->
+        notRoots.insert(r.id)
       | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
         notRoots.insert(r.id)
       | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
       | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
+      | IR.Cast(r, _, v)
+      | IR.Freeze(r, _, v) ->
+        aliasMap.set(r.id, v.id)
+      | IR.GetField(r, _, obj, _) -> frozenParentRaw.set(r.id, obj.id)
       | _ -> void
       }
     }
@@ -642,6 +650,44 @@ fun transformLocalGC(
   if (!hasAlloc && !callsLocalGC && !hasGC) return f;
   for (id in stackBoxes) notRoots.insert(id);
 
+  // Follow `Cast` / `Freeze` zero-cost pointer aliases to their canonical SSA
+  // definition so aliases share the canonical value's `%gcframe` slot with
+  // zero extra spills.
+  canon = (id: Int) -> {
+    cur = id;
+    steps = 0;
+    loop {
+      aliasMap.maybeGet(cur) match {
+      | Some(next) if (next != cur && steps < 32) ->
+        !cur = next;
+        !steps = steps + 1
+      | _ -> break cur
+      }
+    }
+  };
+
+  // Record `GetField(r, obj, _)` when `obj` is `DeepFrozen` (transitively
+  // immutable): if a `DeepFrozen` ancestor is already live & rooted at every
+  // safepoint where `r` is live (or is a static constant in `notRoots`), then
+  // `r` is transitively reached by the collector and needs no root slot.
+  frozenParent = mutable UnorderedMap<Int, Int>[];
+  for ((rId, objId) in frozenParentRaw.items()) {
+    cObj = canon(objId);
+    if (!stackBoxes.contains(cObj)) {
+      isDeepFrozen = types
+        .maybeGet(cObj)
+        .map(t -> t.mutability is DeepFrozen())
+        .default(false);
+      if (isDeepFrozen) {
+        if (notRoots.contains(cObj)) {
+          notRoots.insert(rId)
+        } else {
+          frozenParent.set(rId, cObj)
+        }
+      }
+    }
+  };
+
   isRoot = (v: Int) ->
     !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
 
@@ -651,26 +697,24 @@ fun transformLocalGC(
   // rooted values safely share `%gcframe` slots (preventing huge stack frames
   // in large `match` functions like `SkipTyping.expr_`).
   outs = liveOut(f);
-  rooted = mutable UnorderedSet<Int>[];
   liveStackBoxes = mutable UnorderedSet<Int>[];
-  cliques = mutable Vector<Array<Int>>[];
+  rawCliques = mutable Vector<UnorderedSet<Int>>[];
   recordClique = (live: readonly UnorderedSet<Int>) -> {
-    rootsHere = mutable Vector<Int>[];
+    liveCanon = mutable UnorderedSet<Int>[];
     for (id in live) {
-      if (isRoot(id)) {
-        rooted.insert(id);
-        rootsHere.push(id)
-      };
-      if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
+      if (stackBoxes.contains(id)) liveStackBoxes.insert(id);
+      cid = canon(id);
+      if (isRoot(cid)) liveCanon.insert(cid)
     };
-    if (rootsHere.size() > 1) cliques.push(rootsHere.toArray())
+    if (!liveCanon.isEmpty()) rawCliques.push(liveCanon.chill())
   };
   defInterf = mutable Vector<(Int, Array<Int>)>[];
   recordDefInterf = (defId: Int, live: readonly UnorderedSet<Int>) -> {
-    if (!isRoot(defId)) return void;
-    others = mutable Vector<Int>[];
+    if (canon(defId) != defId || !isRoot(defId)) return void;
+    others = mutable UnorderedSet<Int>[];
     for (id in live) {
-      if (id != defId && isRoot(id)) others.push(id)
+      cid = canon(id);
+      if (cid != defId && isRoot(cid)) others.insert(cid)
     };
     if (!others.isEmpty()) defInterf.push((defId, others.toArray()))
   };
@@ -681,8 +725,12 @@ fun transformLocalGC(
       defs = definitionsOf(call);
       for (v in defs) recordDefInterf(v.id, live);
       if (defs.size() > 1) {
-        defRoots = defs.filter(v -> isRoot(v.id)).map(v -> v.id);
-        if (defRoots.size() > 1) cliques.push(defRoots)
+        defRoots = mutable UnorderedSet<Int>[];
+        for (v in defs) {
+          cid = canon(v.id);
+          if (isRoot(cid)) defRoots.insert(cid)
+        };
+        if (defRoots.size() > 1) rawCliques.push(defRoots.chill())
       };
       for (v in defs) _ = live.maybeRemove(v.id);
       for (v in ReactiveVerify.usedValues(call)) live.insert(v.id);
@@ -700,8 +748,12 @@ fun transformLocalGC(
       defs = definitionsOf(i);
       for (v in defs) recordDefInterf(v.id, live);
       if (defs.size() > 1) {
-        defRoots = defs.filter(v -> isRoot(v.id)).map(v -> v.id);
-        if (defRoots.size() > 1) cliques.push(defRoots)
+        defRoots = mutable UnorderedSet<Int>[];
+        for (v in defs) {
+          cid = canon(v.id);
+          if (isRoot(cid)) defRoots.insert(cid)
+        };
+        if (defRoots.size() > 1) rawCliques.push(defRoots.chill())
       };
       for (v in defs) _ = live.maybeRemove(v.id);
       if (!(i is IR.DebugValue _)) {
@@ -711,6 +763,52 @@ fun transformLocalGC(
         recordClique(live)
       }
     }
+  };
+
+  // Prune any `id` extracted from a `DeepFrozen` parent whose ancestor is
+  // already live at EVERY safepoint where `id` is live (guaranteed uncovered
+  // by taking the highest covering ancestor in the `frozenParent` chain).
+  idSafepoints = mutable UnorderedMap<Int, mutable Vector<Int>>[];
+  for ((ci, clique) in rawCliques.items()) {
+    for (id in clique) {
+      idSafepoints.getOrAdd(id, () -> mutable Vector[]).push(ci)
+    }
+  };
+  covered = mutable UnorderedSet<Int>[];
+  for ((id, sps) in idSafepoints.items()) {
+    cur = id;
+    seen = mutable UnorderedSet<Int>[id];
+    foundCover = false;
+    loop {
+      frozenParent.maybeGet(cur) match {
+      | Some(anc) if (!seen.contains(anc)) ->
+        seen.insert(anc);
+        if (notRoots.contains(anc)) {
+          !foundCover = true;
+          break void
+        };
+        if (isRoot(anc)) {
+          allPresent = sps.all(ci -> rawCliques[ci].contains(anc));
+          if (allPresent) !foundCover = true
+        };
+        !cur = anc
+      | _ -> break void
+      }
+    };
+    if (foundCover) covered.insert(id)
+  };
+
+  rooted = mutable UnorderedSet<Int>[];
+  cliques = mutable Vector<Array<Int>>[];
+  for (clique in rawCliques) {
+    rootsHere = mutable Vector<Int>[];
+    for (id in clique) {
+      if (!covered.contains(id)) {
+        rooted.insert(id);
+        rootsHere.push(id)
+      }
+    };
+    if (rootsHere.size() > 1) cliques.push(rootsHere.toArray())
   };
   // Function parameters are spilled together at entry block 0.
   entryParams = mutable Vector<Int>[];
