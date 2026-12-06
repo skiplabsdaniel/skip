@@ -65,6 +65,16 @@ size_t* capacity = NULL;
 // file-backed limit.
 static int sk_data_fd = -1;
 
+// Bounds of the initial anonymous heap retained read-only after a deferred
+// `sk_open_persistent_heap()` call so live stack/obstack references survive
+// while `intern.c` deep-copies them before persisting.
+char* sk_bootstrap_heap_start = NULL;
+char* sk_bootstrap_heap_end = NULL;
+static void* sk_anon_mapping_base = NULL;
+#ifdef __APPLE__
+static char** sk_saved_argv = NULL;
+#endif
+
 /*****************************************************************************/
 /* Gensym. */
 /*****************************************************************************/
@@ -811,6 +821,9 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
     initial = icapacity;
     mapping = mmap(NULL, initial, prot,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mapping != MAP_FAILED) {
+      sk_anon_mapping_base = mapping;
+    }
   } else {
     sk_mapping_identity(&identity);
     fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -1070,6 +1083,10 @@ int sk_is_nofile_mode() {
   return (ginfo->fileName == NULL);
 }
 
+uint32_t SKIP_is_nofile_mode() {
+  return (uint32_t)sk_is_nofile_mode();
+}
+
 /*****************************************************************************/
 /* Memory initialization. */
 /*****************************************************************************/
@@ -1077,6 +1094,9 @@ int sk_is_nofile_mode() {
 extern SKIP_gc_type_t* epointer_ty;
 
 void SKIP_memory_init(int argc, char** argv) {
+#ifdef __APPLE__
+  sk_saved_argv = argv;
+#endif
   int is_create = 0;
   char* fileName = parse_args(argc, argv, &is_create);
 
@@ -1101,6 +1121,76 @@ void SKIP_memory_init(int argc, char** argv) {
 
   char* obj = sk_get_external_pointer();
   epointer_ty = get_gc_type(obj);
+}
+
+void sk_open_persistent_heap(const char* fileName, int is_create,
+                             size_t icapacity) {
+  if (fileName == NULL || fileName[0] == '\0') {
+    fprintf(stderr, "Error: persistent heap path must not be empty\n");
+    exit(ERROR_ARG_PARSE);
+  }
+  if (!sk_is_nofile_mode()) {
+    fprintf(stderr, "Error: persistent heap is already open\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (ginfo->contexts != NULL) {
+    fprintf(
+        stderr,
+        "Error: cannot open persistent heap after SKStore context creation\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (sk_external_pointers != NULL) {
+    fprintf(stderr,
+            "Error: cannot open persistent heap after creating external "
+            "pointers\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+
+#ifdef __APPLE__
+  if (sk_saved_argv != NULL) {
+    sk_disable_aslr(sk_saved_argv);
+  }
+#endif
+
+  void* old_base = sk_anon_mapping_base;
+  char* old_start = (char*)ginfo;
+  char* old_head = ginfo->head;
+
+  if (is_create) {
+    size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
+    sk_create_mapping((char*)fileName, cap);
+  } else {
+    sk_load_mapping((char*)fileName);
+  }
+
+#ifdef __APPLE__
+  sk_global_lock_open(fileName);
+#endif
+
+  // Retain the small anonymous bootstrap heap read-only so any live local
+  // references created before this call remain valid, while intern.c deep-
+  // copies any pointer into [sk_bootstrap_heap_start, sk_bootstrap_heap_end)
+  // before persisting it.
+  sk_bootstrap_heap_start = old_start;
+  sk_bootstrap_heap_end = old_head;
+  if (old_base != NULL && old_head > (char*)old_base) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size > 0) {
+      size_t ps = (size_t)page_size;
+      size_t used = (size_t)(old_head - (char*)old_base);
+      size_t prot_len = (used + ps - 1) & ~(ps - 1);
+      (void)mprotect(old_base, prot_len, PROT_READ);
+    }
+  }
+
+  sk_rebind_consts_for_persistent_heap(is_create);
+}
+
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity) {
+  sk_string_check_c_safe(path_obj);
+  size_t cap = capacity > 0 ? (size_t)capacity : 0;
+  sk_open_persistent_heap(path_obj, is_create != 0, cap);
 }
 
 /*****************************************************************************/

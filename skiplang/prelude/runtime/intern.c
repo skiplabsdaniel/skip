@@ -149,6 +149,96 @@ static char* SKIP_intern_string(char* obj) {
   return result;
 }
 
+#ifdef SKIP64
+// Open-addressed forwarding table used only when SKIP_intern_shared encounters
+// a pointer into the read-only bootstrap anonymous heap left behind after a
+// deferred `sk_open_persistent_heap` call. Keeping forwarding pointers out of
+// line avoids mutating the read-only bootstrap pages and keeps DAG sharing
+// intact.
+typedef struct {
+  void* key;
+  void* val;
+} sk_bfwd_entry_t;
+
+typedef struct {
+  sk_bfwd_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_bfwd_t;
+
+static inline int sk_is_bootstrap_heap(void* ptr) {
+  return sk_bootstrap_heap_start != NULL &&
+         sk_bootstrap_heap_start <= (char*)ptr &&
+         (char*)ptr < sk_bootstrap_heap_end;
+}
+
+static size_t sk_bfwd_hash(void* p) {
+  uintptr_t x = (uintptr_t)p;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static void sk_bfwd_grow(sk_bfwd_t* tbl) {
+  size_t new_cap = tbl->cap == 0 ? 64 : tbl->cap * 2;
+  sk_bfwd_entry_t* new_entries =
+      (sk_bfwd_entry_t*)sk_malloc(new_cap * sizeof(sk_bfwd_entry_t));
+  memset(new_entries, 0, new_cap * sizeof(sk_bfwd_entry_t));
+  size_t mask = new_cap - 1;
+  for (size_t i = 0; i < tbl->cap; i++) {
+    if (tbl->entries[i].key != NULL) {
+      size_t idx = sk_bfwd_hash(tbl->entries[i].key) & mask;
+      while (new_entries[idx].key != NULL) {
+        idx = (idx + 1) & mask;
+      }
+      new_entries[idx] = tbl->entries[i];
+    }
+  }
+  if (tbl->entries != NULL) {
+    sk_free_size(tbl->entries, tbl->cap * sizeof(sk_bfwd_entry_t));
+  }
+  tbl->entries = new_entries;
+  tbl->cap = new_cap;
+}
+
+static void* sk_bfwd_get(const sk_bfwd_t* tbl, void* key) {
+  if (tbl->cap == 0) return NULL;
+  size_t mask = tbl->cap - 1;
+  size_t idx = sk_bfwd_hash(key) & mask;
+  while (tbl->entries[idx].key != NULL) {
+    if (tbl->entries[idx].key == key) {
+      return tbl->entries[idx].val;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static void sk_bfwd_put(sk_bfwd_t* tbl, void* key, void* val) {
+  if (tbl->len * 2 >= tbl->cap) {
+    sk_bfwd_grow(tbl);
+  }
+  size_t mask = tbl->cap - 1;
+  size_t idx = sk_bfwd_hash(key) & mask;
+  while (tbl->entries[idx].key != NULL) {
+    idx = (idx + 1) & mask;
+  }
+  tbl->entries[idx].key = key;
+  tbl->entries[idx].val = val;
+  tbl->len++;
+}
+
+static void sk_bfwd_free(sk_bfwd_t* tbl) {
+  if (tbl->entries != NULL) {
+    sk_free_size(tbl->entries, tbl->cap * sizeof(sk_bfwd_entry_t));
+    tbl->entries = NULL;
+    tbl->cap = 0;
+    tbl->len = 0;
+  }
+}
+#endif
+
 void* SKIP_intern_shared(void* obj) {
   if (obj == NULL) {
     return NULL;
@@ -160,6 +250,9 @@ void* SKIP_intern_shared(void* obj) {
   sk_stack_t* restore = &restore_holder;
   sk_stack3_t st3_holder;
   sk_stack3_t* st3 = &st3_holder;
+#ifdef SKIP64
+  sk_bfwd_t bfwd = {NULL, 0, 0};
+#endif
   size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
   sk_cell_t* pages = sk_get_pages(NULL, nbr_pages);
 
@@ -176,6 +269,22 @@ void* SKIP_intern_shared(void* obj) {
     size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
 
     if (obstack_idx >= nbr_pages) {
+#ifdef SKIP64
+      if (sk_is_bootstrap_heap(toCopy)) {
+        void* existing = sk_bfwd_get(&bfwd, toCopy);
+        if (existing != NULL) {
+          *delayed.slot = existing;
+          sk_incr_ref_count(existing);
+        } else {
+          void* interned_ptr = SKIP_is_string(toCopy)
+                                   ? SKIP_intern_string(toCopy)
+                                   : SKIP_intern_obj(st, toCopy);
+          sk_bfwd_put(&bfwd, toCopy, interned_ptr);
+          *delayed.slot = interned_ptr;
+        }
+        continue;
+      }
+#endif
       if (!sk_is_static(toCopy)) {
         sk_incr_ref_count(toCopy);
       }
@@ -246,6 +355,9 @@ void* SKIP_intern_shared(void* obj) {
   sk_stack_free(st);
   sk_stack_free(restore);
   sk_stack3_free(st3);
+#ifdef SKIP64
+  sk_bfwd_free(&bfwd);
+#endif
 
   return result;
 }

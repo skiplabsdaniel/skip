@@ -317,6 +317,23 @@ wasm-ld --no-entry --gc-sections --export=test_gensym \
 node skiplang/prelude/runtime/tests/gensym.mjs /tmp/gensym.wasm
 ```
 
+# Deferred persistent heap (`sk_open_persistent_heap`)
+
+`deferred_persistent_heap.c` exercises switching from the initial anonymous heap
+to a file-backed persistent mapping after startup (`sk_open_persistent_heap`),
+including `SKIP_intern_const` and `SKIP_register_const_slot` constant-global
+rebinding, read-only retention of the bootstrap anonymous heap, DAG-preserving
+deep copy of pre-open bootstrap references in `SKIP_intern_shared`,
+cross-process reload, `ERROR_CHANGING_CONST` detection, and rejection of
+double-open or open-after-`SKStore.Context` creation.
+
+```sh
+clang -std=gnu2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread \
+  skiplang/prelude/runtime/tests/deferred_persistent_heap.c -o /tmp/deferred-persistent-heap
+/tmp/deferred-persistent-heap
+```
+
 # Wasm32 FFI `sret` ABI check
 
 `run.sh` also compiles every wasm32 runtime C file to LLVM IR and checks that

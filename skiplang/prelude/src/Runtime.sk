@@ -17,3 +17,45 @@ fun createFloatArray(size: UInt32): mutable Array<Float> {
 fun createUInt32Array(size: UInt32): mutable Array<UInt32> {
   Array<UInt32>::mfill(size.toInt(), UInt32::truncate(0));
 }
+
+module Runtime;
+
+@debug
+@cpp_extern("SKIP_open_persistent_heap")
+@may_alloc
+private native fun openPersistentHeapRaw(
+  path: String,
+  isCreate: UInt32,
+  capacity: Int,
+): void;
+
+@debug
+@cpp_extern("SKIP_is_nofile_mode")
+@no_alloc
+private native fun isNoFileModeRaw(): UInt32;
+
+// Returns true when the process is backed by a persistent mmap file.
+untracked fun isPersistentHeapOpen(): Bool {
+  isNoFileModeRaw() == UInt32::truncate(0)
+}
+
+// One-way switch from the initial anonymous heap to a persistent mmap file at
+// `path`. Must be called before creating any SKStore.Context or external
+// pointer. When `capacity` is None(), falls back to SKIP_CAPACITY or the
+// runtime default (64 GiB).
+untracked fun openPersistentHeap(
+  path: String,
+){
+  create: Bool,
+  capacity: ?Int = None(),
+}: void {
+  cap = capacity match {
+  | Some(c) ->
+    invariant(c > 0, "persistent heap capacity must be positive");
+    c
+  | None() -> 0
+  };
+  openPersistentHeapRaw(path, UInt32::truncate(if (create) 1 else 0), cap)
+}
+
+module end;

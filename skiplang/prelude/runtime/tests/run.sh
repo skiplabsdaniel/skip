@@ -121,6 +121,11 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -o "$runtime_test_dir/mapping-identity"
 "$runtime_test_dir/mapping-identity"
 
+clang -std=gnu2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread "$runtime_test_sources/deferred_persistent_heap.c" \
+  -o "$runtime_test_dir/deferred-persistent-heap"
+"$runtime_test_dir/deferred-persistent-heap"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
