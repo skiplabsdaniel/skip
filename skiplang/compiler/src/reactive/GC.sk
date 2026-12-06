@@ -441,6 +441,234 @@ fun transform(
   f with {blocks, gcSlots => slotTypes.toArray()}
 }
 
+// True when `i` can allocate or call into allocating code (triggers a GC
+// safepoint on the allocation slow path under `--local-gc`).
+fun mayAllocateInstr(i: IR.Instr): Bool {
+  i match {
+  | IR.Call _
+  | IR.NewObject(_, _, _, false)
+  | IR.With _
+  | IR.GetConst _ ->
+    true
+  | IR.NewArray(_, _, _, count) -> count > 0
+  | _ -> false
+  }
+}
+
+// Shadow-stack root spilling for `--local-gc` (non-moving mark-region GC):
+// spills every GC pointer live before or across any potentially-allocating
+// instruction into `f.gcSlots` (emitted inside `%gcframe`), including rooted
+// GC parameters. Because Jalon 2 is non-moving, values never relocate and no
+// `Reload` instructions are needed.
+fun transformLocalGC(f: IR.Function): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    return f
+  };
+  types = mutable UnorderedMap<Int, IR.Ty>[];
+  notRoots = mutable UnorderedSet<Int>[];
+  nextValue = 0;
+  for (p in f.params) {
+    types.set(p.value.id, p.ty);
+    !nextValue = max(nextValue, p.value.id + 1)
+  };
+  hasAlloc = false;
+  callsLocalGC = false;
+  refStackBoxes = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      !hasAlloc = true;
+      if (isLocalGC(call)) !callsLocalGC = true
+    | _ -> void
+    };
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    for (i in instrs) {
+      if (mayAllocateInstr(i)) !hasAlloc = true;
+      if (isLocalGC(i)) !callsLocalGC = true;
+      for ((v, ty) in definitions(i)) types.set(v.id, ty);
+      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1);
+      i match {
+      | IR.Const(r, _) -> notRoots.insert(r.id)
+      | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
+        notRoots.insert(r.id)
+      | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+  // Any stack-allocated local variable box (`onStack = true`) that holds a GC
+  // pointer must live on the GC heap under `--local-gc` so the GC marks both
+  // the box and its stored pointer through `%gcframe`. Pure scalar boxes
+  // (e.g. `!i`, `!total`) stay stack-allocated with zero heap overhead.
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.NewObject(r, _, args, true) ->
+        if (
+          args.any(a -> types.maybeGet(a.id).map(isGCPointer).default(false))
+        ) {
+          refStackBoxes.insert(r.id);
+          !hasAlloc = true
+        }
+      | IR.SetField(obj, _, val) ->
+        if (types.maybeGet(val.id).map(isGCPointer).default(false)) {
+          refStackBoxes.insert(obj.id)
+        }
+      | IR.GetField(_, rty, obj, _) ->
+        if (isGCPointer(rty)) {
+          refStackBoxes.insert(obj.id)
+        }
+      | _ -> void
+      }
+    }
+  };
+  // Promote ref-bearing stack boxes to heap allocations before liveness so
+  // they are treated as ordinary allocating instructions and rooted values.
+  if (!refStackBoxes.isEmpty()) {
+    !f = f with {
+      blocks => f.blocks.map(b ->
+        b with {
+          instrs => b.instrs.map(i ->
+            i match {
+            | IR.NewObject(
+              r,
+              ty,
+              args,
+              true,
+            ) if (refStackBoxes.contains(r.id)) ->
+              !hasAlloc = true;
+              IR.NewObject(r, ty, args, false)
+            | other -> other
+            }
+          ),
+        }
+      ),
+    }
+  };
+  if (!hasAlloc && !callsLocalGC) return f;
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.NewObject(r, _, _, true) -> notRoots.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+
+  isRoot = (v: Int) ->
+    !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
+
+  // Collect every GC pointer live at (before or across) any allocating point.
+  outs = liveOut(f);
+  rooted = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    live = outs[b.id.id].clone();
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for (v in definitionsOf(call)) _ = live.maybeRemove(v.id);
+      for (v in ReactiveVerify.usedValues(call)) live.insert(v.id);
+      for (id in live) {
+        if (isRoot(id)) rooted.insert(id)
+      }
+    | _ ->
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id)
+    };
+    for (index in Range(0, b.instrs.size()).reversed()) {
+      i = b.instrs[index];
+      for (v in definitionsOf(i)) _ = live.maybeRemove(v.id);
+      if (!(i is IR.DebugValue _)) {
+        for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
+      };
+      if (mayAllocateInstr(i)) {
+        for (id in live) {
+          if (isRoot(id)) rooted.insert(id)
+        }
+      }
+    }
+  };
+  if (rooted.isEmpty() && !callsLocalGC) return f;
+
+  note = IR.ValueId(nextValue);
+  slotOf = mutable UnorderedMap<Int, Int>[];
+  slotTypes = mutable Vector<IR.Ty>[];
+  for (id in rooted.toArray().sorted()) {
+    slotOf.set(id, slotTypes.size());
+    slotTypes.push(types[id])
+  };
+
+  // Invoke results are spilled at the start of their normal target block.
+  spillAtStart = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
+  for (b in f.blocks) {
+    b.terminator match {
+    | IR.Invoke(call, normal, _) ->
+      for (v in definitionsOf(call)) {
+        if (slotOf.containsKey(v.id)) {
+          spillAtStart.getOrAdd(normal.id, () -> mutable Vector[]).push(v)
+        }
+      }
+    | _ -> void
+    }
+  };
+
+  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
+      instrs.push(i);
+      positions.push(pos);
+      scopes.push(scope)
+    };
+    if (blockIndex == 0) {
+      if (callsLocalGC) push(IR.GcNote(note), f.pos, 0);
+      for (p in f.params) {
+        slotOf.maybeGet(p.value.id).each(slot ->
+          push(IR.Spill(slot, p.value), f.pos, 0)
+        )
+      }
+    };
+    spillAtStart.maybeGet(b.id.id).each(vs ->
+      for (v in vs) push(IR.Spill(slotOf[v.id], v), b.terminatorPos, 0)
+    );
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      if (isLocalGC(i)) {
+        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope);
+        continue
+      };
+      push(i, pos, scope);
+      for (v in definitionsOf(i)) {
+        slotOf.maybeGet(v.id).each(slot -> push(IR.Spill(slot, v), pos, scope))
+      }
+    };
+    terminator = b.terminator match {
+    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
+      push(
+        IR.GcCollect(note, Array[], Array[], Array[], true),
+        b.terminatorPos,
+        b.terminatorScope,
+      );
+      IR.Jump(normal)
+    | t -> t
+    };
+    IR.Block(
+      b.id,
+      b.name,
+      instrs.toArray(),
+      positions.toArray(),
+      terminator,
+      b.terminatorPos,
+      scopes.toArray(),
+      b.terminatorScope,
+    )
+  });
+  f with {blocks, gcSlots => slotTypes.toArray()}
+}
+
 // Operation: the collection points of one function.
 fun computeFunction(
   context: mutable SKStore.Context,

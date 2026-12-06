@@ -585,6 +585,9 @@ mutable class FunEmitter(
   mutable ptrSize: Int = 8,
   mutable isWasm: Bool = false,
   mutable disasm: Bool = false,
+  mutable localGC: Bool = false,
+  mutable hasGCFrame: Bool = false,
+  mutable hasSavedGCFrame: Bool = false,
   // Whether this function may return and may throw (ReactiveEffects).
   mutable effect: ReactiveEffects.Effect = ReactiveEffects.kDefault,
   // Position of the instruction being emitted.
@@ -1028,8 +1031,19 @@ mutable class FunEmitter(
     flush()
   }
 
-  // Emits a single obstack allocation, or slices it out of its coalesced chunk.
-  mutable fun allocObstack(mem: String, valueId: Int, bytes: Int): void {
+  // Emits a single obstack allocation (or GC SCAN/NOSCAN allocation under
+  // `--local-gc`), or slices it out of its coalesced chunk.
+  mutable fun allocObstack(
+    mem: String,
+    valueId: Int,
+    bytes: Int,
+    hasRefs: Bool = true,
+  ): void {
+    if (this.localGC) {
+      fn = if (hasRefs) "@SKIP_gc_alloc_scan" else "@SKIP_gc_alloc_noscan";
+      this.line(`${mem} = call ptr ${fn}(${this.ptrIntTy()} ${bytes})`);
+      return void
+    };
     this.allocChunkPiece.maybeGet(valueId) match {
     | Some((chunkId, offset)) ->
       base = this.allocChunkReg[chunkId];
@@ -2188,12 +2202,17 @@ mutable class FunEmitter(
         total = this.fresh();
         this.line(`${total} = add i64 ${bytes}, ${hdr}`);
         mem = this.fresh();
+        callocFn = if (this.localGC) {
+          if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
+        } else {
+          "@SKIP_Obstack_calloc"
+        };
         if (this.isWasm) {
           total32 = this.fresh();
           this.line(`${total32} = trunc i64 ${total} to i32`);
-          this.line(`${mem} = call ptr @SKIP_Obstack_calloc(i32 ${total32})`)
+          this.line(`${mem} = call ptr ${callocFn}(i32 ${total32})`)
         } else {
-          this.line(`${mem} = call ptr @SKIP_Obstack_calloc(i64 ${total})`)
+          this.line(`${mem} = call ptr ${callocFn}(i64 ${total})`)
         };
         len = this.fresh();
         this.line(`${len} = trunc i64 ${size} to i32`);
@@ -2346,7 +2365,12 @@ mutable class FunEmitter(
       };
       hdr = this.objHeaderSize();
       if (!onStack) {
-        this.allocObstack(mem, r.id, L.roundUp(hdr + l.byteSize, this.ptrSize));
+        this.allocObstack(
+          mem,
+          r.id,
+          L.roundUp(hdr + l.byteSize, this.ptrSize),
+          l.hasRefs(),
+        );
         this.store("ptr", this.vtable(l.cls), mem, 0);
         this.zeroGaps(l, mem, hdr)
       };
@@ -2370,7 +2394,12 @@ mutable class FunEmitter(
       hdr = this.arrayHeaderSize();
       mem = this.fresh();
       payloadBytes = if (n == 0) 0 else count * l.byteSize;
-      this.allocObstack(mem, r.id, L.roundUp(hdr + payloadBytes, this.ptrSize));
+      this.allocObstack(
+        mem,
+        r.id,
+        L.roundUp(hdr + payloadBytes, this.ptrSize),
+        l.hasRefs(),
+      );
       if (!this.isWasm) this.store("i32", "0", mem, 0);
       this.store("i32", "" + count, mem, this.arrayLenOffsetFromMem());
       if (n > 0) {
@@ -2541,6 +2570,14 @@ mutable class FunEmitter(
           8,
         );
         this.line("call void @__cxa_end_catch()")
+      };
+      if (this.localGC) {
+        if (this.hasGCFrame) {
+          this.line("call void @SKIP_gc_restore_frame(ptr %gcframe)")
+        } else if (this.hasSavedGCFrame) {
+          this.line("call void @SKIP_gc_restore_frame(ptr %gcframe.saved)")
+        };
+        this.line("call void @SKIP_gc_set_exn_root(ptr null)")
       }
     | IR.DebugValue(name, t, values, paths, byRef, scope) ->
       invariant(scope == this.instrScope, "DebugValue scope mismatch");
@@ -2557,7 +2594,11 @@ mutable class FunEmitter(
     | IR.Reload(r, ty, slot) ->
       this.line(`${this.define(r, ty)} = load ptr, ptr %gcslot.${slot}`)
     | IR.GcCollect(note, slots, objects, escapes, manual) ->
-      this.emitCollect(note, slots, objects, escapes, manual)
+      if (this.localGC) {
+        if (manual) this.line("call void @SKIP_gc_collect()")
+      } else {
+        this.emitCollect(note, slots, objects, escapes, manual)
+      }
     | IR.Yield _ -> invariant_violation(`${instr} outside of a coroutine body`)
     }
   }
@@ -2662,6 +2703,9 @@ mutable class FunEmitter(
   mutable fun emitTerminator(t: IR.Terminator): void {
     t match {
     | IR.Return(values) ->
+      if (this.hasGCFrame) {
+        this.line("call void @SKIP_gc_pop_frame(ptr %gcframe)")
+      };
       values.size() match {
       | 0 -> this.line("ret void")
       | 1 -> this.line("ret " + this.typed(values[0]))
@@ -2824,6 +2868,9 @@ mutable class FunEmitter(
       this.emitCall(results, callee, args, Some((normal, landing)))
     | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
     | IR.Throw(e) ->
+      if (this.localGC) {
+        this.line(`call void @SKIP_gc_set_exn_root(ptr ${this.v(e)})`)
+      };
       this.line(`call void @SKIP_throw(ptr ${this.v(e)})`);
       this.line("unreachable")
     | IR.Unreachable(
@@ -2917,9 +2964,35 @@ mutable class FunEmitter(
     this.!out = mutable T.Out();
     this.!useSlots = this.optLevel == 0;
     // Stack slots of the GC roots (ReactiveGC).
-    for ((i, _) in f.gcSlots.items()) {
-      this.slots.w(`  %gcslot.${i} = alloca ptr, align 8\n`);
-      this.slots.w(`  store ptr null, ptr %gcslot.${i}\n`)
+    hasLandingPad = f.blocks.any(b -> b.instrs.any(i -> i is IR.LandingPad _));
+    if (this.localGC && !f.gcSlots.isEmpty()) {
+      n = f.gcSlots.size();
+      frameTy = `{ ptr, i32, i32, [${n} x ptr] }`;
+      hdrBytes = this.ptrSize + 8;
+      totalBytes = hdrBytes + n * this.ptrSize;
+      this.decls.set(
+        "llvm.memset.p0.i64",
+        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+      );
+      this.slots.w(`  %gcframe = alloca ${frameTy}, align ${this.ptrSize}\n`);
+      this.slots.w(
+        `  call void @llvm.memset.p0.i64(ptr %gcframe, i8 0, i64 ${totalBytes}, i1 false)\n`,
+      );
+      this.slots.w(`  call void @SKIP_gc_push_frame(ptr %gcframe, i32 ${n})\n`);
+      for ((i, _) in f.gcSlots.items()) {
+        this.slots.w(
+          `  %gcslot.${i} = getelementptr inbounds ${frameTy}, ptr %gcframe, i32 0, i32 3, i32 ${i}\n`,
+        )
+      };
+      this.!hasGCFrame = true
+    } else if (this.localGC && hasLandingPad) {
+      this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");
+      this.!hasSavedGCFrame = true
+    } else {
+      for ((i, _) in f.gcSlots.items()) {
+        this.slots.w(`  %gcslot.${i} = alloca ptr, align 8\n`);
+        this.slots.w(`  store ptr null, ptr %gcslot.${i}\n`)
+      }
     };
     if (hasTco) {
       for ((i, p) in f.params.items()) {
@@ -2977,7 +3050,9 @@ mutable class FunEmitter(
           }
         }
       };
-      this.planAllocCoalescing();
+      if (!this.localGC) {
+        this.planAllocCoalescing()
+      };
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
         // Compute blocks still reachable once self-tail-call sites jump to
@@ -3235,11 +3310,15 @@ fun computeFunctionChunk(
   sig = sigs.get(context, SKStore.SID(rawF.id.toString())).value;
   if (sig.kind == SExtern()) return void;
   conf = config.get(context, SKStore.IID(0)).value;
-  amount = amounts
-    .maybeGet(context, SKStore.SID(rawF.id.toString()))
-    .map(a -> a.value)
-    .default(ReactiveAlloc.Unbounded());
-  f = ReactiveGC.transform(rawF, amount, conf.autogc);
+  f = if (conf.localGC) {
+    ReactiveGC.transformLocalGC(rawF)
+  } else {
+    amount = amounts
+      .maybeGet(context, SKStore.SID(rawF.id.toString()))
+      .map(a -> a.value)
+      .default(ReactiveAlloc.Unbounded());
+    ReactiveGC.transform(rawF, amount, conf.autogc)
+  };
   if (conf.optConfig.verify) {
     problems = ReactiveVerify.checkWithLookup(f, callee ->
       sigs.maybeGet(context, SKStore.SID(callee.toString())).isSome()
@@ -3267,6 +3346,7 @@ fun computeFunctionChunk(
   e.!ptrSize = conf.ptrByteSize;
   e.!isWasm = conf.isWasm();
   e.!disasm = isDisasm(f, conf);
+  e.!localGC = conf.localGC;
   e.!effect = ReactiveEffects.effectOf(context, effects, f.id.toString());
   try {
     e.emitFunction()

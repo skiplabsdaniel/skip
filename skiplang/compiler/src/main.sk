@@ -24,6 +24,11 @@ fun main(): void {
     .arg(Cli.Arg::string("opt-level").short("O").default("3"))
     .arg(Cli.Arg::bool("asan"))
     .arg(Cli.Arg::bool("autogc").default(true).negatable())
+    .arg(
+      Cli.Arg::bool("local-gc").about(
+        "Enable thread-local non-moving mark-region GC (experimental).",
+      ),
+    )
     .arg(Cli.Arg::string("sample-rate").default("0"))
     .arg(Cli.Arg::bool("use-specialized-names"))
     .arg(

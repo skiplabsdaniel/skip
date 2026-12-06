@@ -74,6 +74,7 @@ class Config{
   optLevel: Int,
   asan: Bool,
   autogc: Bool,
+  localGC: Bool = false,
   sampleRate: Int,
   // NOTE: Using fully specialized class names yields more detailed stats
   // info, but inhibits sharing, which increases compilation time and
@@ -236,6 +237,7 @@ class Config{
     // profilePath = results.getString("profile-path");
     asan = results.getBool("asan");
     autogc = results.getBool("autogc");
+    localGC = results.getBool("local-gc");
     sampleRate = results.getString("sample-rate").toInt();
     useSpecializedNames = results.getBool("use-specialized-names");
     check = results.getBool("check");
@@ -323,6 +325,7 @@ class Config{
       optLevel,
       asan,
       autogc,
+      localGC,
       sampleRate,
       useSpecializedNames,
       check,
