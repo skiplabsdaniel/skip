@@ -316,6 +316,7 @@ class LinkConfigFile(
   mainFile: String,
   objectsDir: String,
   compileArgs: Array<String>,
+  localGC: Bool = false,
 ) extends SKStore.File
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
@@ -445,6 +446,7 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
       .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
+    config.localGC,
   )
 }
 
@@ -586,6 +588,9 @@ fun assembleUnitText(
       initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
     };
     initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
+    if (link.localGC) {
+      initBody.push("  call void @SKIP_gc_enable()\n")
+    };
     initBody.push("  ret void\n}\n\n");
     initChunk = T.Chunk(
       Array[T.PText(initBody.collect(Array).join(""))],

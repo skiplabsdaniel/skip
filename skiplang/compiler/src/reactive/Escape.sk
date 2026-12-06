@@ -294,9 +294,10 @@ fun graph(
     EnabledFile::type,
     context,
     ReactiveModel.dirName("escape", "enabled"),
-    (_context, writer, key, values) ~>
-      writer.set(key, EnabledFile(values.first.value.optLevel > 0))
-    ,
+    (_context, writer, key, values) ~> {
+      c = values.first.value;
+      writer.set(key, EnabledFile(c.optLevel > 0 && !c.localGC))
+    },
   );
   functions.map(
     ReactiveModel.InstanceKey::keyType,
