@@ -58,6 +58,7 @@ declare void @SKIP_gc_restore_frame(ptr) nounwind willreturn
 declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
 declare void @SKIP_gc_enable() nounwind willreturn
 declare void @SKIP_gc_collect()
+declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void
