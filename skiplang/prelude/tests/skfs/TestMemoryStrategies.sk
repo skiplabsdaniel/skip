@@ -1,0 +1,260 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testLazyByteBudgetEviction(): void {
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{
+      lazyCapacity => 100,
+      lazyByteBudget => Some(32768),
+    },
+  };
+  T.expectEq(ctx.getLazyByteBudget(), Some(32768));
+
+  // Each entry is ~16 KiB; reading 6 distinct keys across 6 ticks must evict
+  // older entries by byte budget well before lazyCapacity=100 is reached.
+  bigPayload = Array::fill(16384, 'a').map(c -> c.toString()).join("");
+  ldir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/lazy_budget/"),
+    (_ctx, _self, k) ~>
+      Array[SKStore.StringFile(k.value.toString() + bigPayload)]
+    ,
+  );
+
+  for (i in Range(0, 6)) {
+    v = ldir.getArray(ctx, SKStore.IID(i));
+    T.expectEq(v.size(), 1);
+    ctx.update();
+  };
+
+  T.expectTrue(
+    ctx.getLazyCachedBytes() <= 32768,
+    `lazyCachedBytes=${ctx.getLazyCachedBytes()} exceeded 32768 byte budget`,
+  );
+  // Key 0 (oldest) should have been evicted while key 5 (newest) stays cached.
+  rawDir = ctx
+    .unsafeGetLazyDir(SKStore.DirName::create("/lazy_budget/"))
+    .typed();
+  T.expectTrue(
+    rawDir.getArrayRaw(SKStore.IID(0)).isEmpty(),
+    "oldest lazy key should be evicted under byte budget",
+  );
+  T.expectFalse(
+    rawDir.getArrayRaw(SKStore.IID(5)).isEmpty(),
+    "most recent lazy key should remain cached",
+  );
+}
+
+@test
+fun testEagerDirTransientAndOnDemandRecompute(): void {
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.5},
+  };
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/tr_in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  mid = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/tr_mid/"),
+    (_ctx, writer, k, values) ~> {
+      writer.set(k, SKStore.IntFile(values.first.value * 3))
+    },
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  out = mid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/tr_out/"),
+    (_ctx, writer, k, values) ~> {
+      writer.set(k, SKStore.IntFile(values.first.value + 1))
+    },
+  );
+  ctx.update();
+
+  // Downstream persisted dir received full values during the commit.
+  T.expectEq(out.getArray(ctx, SKStore.IID(1))[0].value, 31);
+  T.expectEq(out.getArray(ctx, SKStore.IID(2))[0].value, 61);
+
+  // Transient intermediate dir purged its stored values after commit.
+  rawMid = ctx.unsafeGetEagerDir(SKStore.DirName::create("/tr_mid/"));
+  T.expectEq(rawMid.getArrayRaw(SKStore.IID(1)).size(), 0);
+  T.expectEq(rawMid.getArrayRaw(SKStore.IID(2)).size(), 0);
+
+  // Cross-commit read of purged transient dir automatically recomputes on
+  // demand and increments the observable recompute counter.
+  T.expectEq(ctx.getTransientRecomputes(), 0);
+  T.expectEq(mid.getArray(ctx, SKStore.IID(1))[0].value, 30);
+  T.expectEq(ctx.getTransientRecomputes(), 1);
+
+  // Incremental edit propagates cleanly through transient dir to persisted out.
+  input.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  ctx.update();
+  T.expectEq(out.getArray(ctx, SKStore.IID(1))[0].value, 301);
+  T.expectEq(
+    ctx
+      .unsafeGetEagerDir(SKStore.DirName::create("/tr_mid/"))
+      .getArrayRaw(SKStore.IID(1))
+      .size(),
+    0,
+  );
+}
+
+@test
+fun testTransientHashedEarlyCutoff(): void {
+  ctx = SKStore.Context::mcreate{};
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/th_in/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(5))],
+  );
+
+  // 1. EagerDir with DSTransientHashed: maps x -> x % 10.
+  mid = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/th_mid/"),
+    (_ctx, writer, k, values) ~> {
+      writer.set(k, SKStore.IntFile(values.first.value % 10))
+    },
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  // Downstream tracks how many times it actually ran by storing tick!
+  out = mid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/th_out/"),
+    (c, writer, k, values) ~> {
+      writer.set(
+        k,
+        SKStore.IntFile(c.getTick().value * 100 + values.first.value),
+      )
+    },
+  );
+  ctx.update();
+  firstOut = out.getArray(ctx, SKStore.IID(0))[0].value;
+  T.expectEq(firstOut % 100, 5);
+  // Mid values are purged after commit!
+  T.expectEq(
+    ctx
+      .unsafeGetEagerDir(SKStore.DirName::create("/th_mid/"))
+      .getArrayRaw(SKStore.IID(0))
+      .size(),
+    0,
+  );
+
+  // Edit 1: 5 -> 15 (same x % 10 == 5 -> identical BLAKE3-256 digest!)
+  // Downstream must NOT re-run (early cutoff preserves firstOut!).
+  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(15)]);
+  ctx.update();
+  T.expectEq(out.getArray(ctx, SKStore.IID(0))[0].value, firstOut);
+
+  // Edit 2: 15 -> 16 (different x % 10 == 6 -> new digest!)
+  // Downstream MUST re-run and produce 6.
+  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(16)]);
+  ctx.update();
+  secondOut = out.getArray(ctx, SKStore.IID(0))[0].value;
+  T.expectTrue(
+    secondOut != firstOut,
+    "downstream should update on digest change",
+  );
+  T.expectEq(secondOut % 100, 6);
+
+  // 2. LazyDir with DSTransientHashed early-cutoff.
+  lmid = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/th_lazy/"),
+    (c, _self, k) ~> {
+      Array[SKStore.IntFile(input.getArray(c, k)[0].value % 10)]
+    },
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  lout = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/th_lazy_out/"),
+    (c, _self, k) ~> {
+      Array[
+        SKStore.IntFile(c.getTick().value * 100 + lmid.getArray(c, k)[0].value),
+      ]
+    },
+  );
+  v1 = lout.getArray(ctx, SKStore.IID(0))[0].value;
+  T.expectEq(v1 % 100, 6);
+  ctx.update();
+  // lmid was purged after commit!
+  T.expectEq(
+    ctx
+      .unsafeGetLazyDir(SKStore.DirName::create("/th_lazy/"))
+      .typed()
+      .getArrayRaw(SKStore.IID(0))
+      .size(),
+    0,
+  );
+  // Same mod 10 (16 -> 26): lout must NOT be invalidated!
+  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(26)]);
+  ctx.update();
+  T.expectEq(lout.getArray(ctx, SKStore.IID(0))[0].value, v1);
+
+  // Different mod 10 (26 -> 27): lout updates to 7!
+  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(27)]);
+  ctx.update();
+  v2 = lout.getArray(ctx, SKStore.IID(0))[0].value;
+  T.expectTrue(v2 != v1);
+  T.expectEq(v2 % 100, 7);
+}
+
+@test
+fun testEphemeralStrategyAndDropDir(): void {
+  ctx = SKStore.Context::mcreate{memoryStrategy => SKStore.MSEphemeral()};
+  T.expectEq(ctx.getMemoryStrategy(), SKStore.MSEphemeral());
+  T.expectEq(ctx.getLazyByteBudget(), Some(0));
+
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/eph_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  _mid = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/eph_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  ctx.update();
+  ctx.dropDir(SKStore.DirName::create("/eph_mid/"));
+  T.expectTrue(
+    ctx.unsafeMaybeGetEagerDir(SKStore.DirName::create("/eph_mid/")).isNone(),
+  );
+
+  // Persistent stats & compaction API are callable cleanly.
+  _stats = ctx.persistentStats();
+  _ = ctx.compactPersistentIfNeeded();
+}
+
+module end;

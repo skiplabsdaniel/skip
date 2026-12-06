@@ -882,7 +882,31 @@ base class EagerDir protected {
   protected purgeCount: Int = 0,
   protected tombLimit: ?Tick = None(),
   optOnDelete: ?Postponable = None(),
+  storage: DirStorage = DSPersisted(),
+  protected purged: Bool = false,
+  protected digests: SortedMap<Key, String> = SortedMap[],
 } extends Dir {
+  fun purgeTransientValues(): this {
+    if (this.storage == DSPersisted()) return this;
+    digests = this.digests;
+    if (this.storage == DSTransientHashed()) {
+      for (k in this.keys()) {
+        vals = this.getArrayRaw(k);
+        if (!vals.isEmpty()) {
+          !digests = digests.set(k, canonicalBlake3(vals))
+        }
+      }
+    };
+    this with {
+      fixedData => FixedDataMap::create(mutable Vector[]),
+      data => DataMap::empty(),
+      old => SortedMap[],
+      fixedOld => FixedSourceMap::empty(),
+      totalSize => 0,
+      purged => true,
+      digests,
+    }
+  }
   fun withTimeStack(timeStack: TimeStack): this {
     this with {timeStack}
   }
@@ -1596,6 +1620,7 @@ base class EagerDir protected {
     child: EagerDir,
     parents: FixedSingle<DirName, Array<Parent>>,
     reducerOpt: ?IReducer<File>,
+    storage: DirStorage = DSPersisted(),
   ): Bool {
     context.canReuse match {
     | CRAlways(except) ->
@@ -1613,7 +1638,8 @@ base class EagerDir protected {
     | CRIfMatch() ->
       same =
         fsEquals(parents, child.parents) &&
-        (reducerOpt == child.reducer.map(r -> r.reducer));
+        (reducerOpt == child.reducer.map(r -> r.reducer)) &&
+        child.storage == storage;
       parentItems = parents.items();
       tick = context.getTick();
       while (same) {
@@ -2173,9 +2199,52 @@ base class EagerDir protected {
     }
   }
 
+  protected fun recomputeTransientKey(
+    context: mutable Context,
+    key: Key,
+  ): Array<File> {
+    context.incTransientRecomputes();
+    out = mutable Vector<File>[];
+    for (parentName => parentArr in this.parents) {
+      parent = context.unsafeGetEagerDir(parentName);
+      // Fast O(1) path for key-preserving (1-to-1) mappers.
+      pVals = parent.getArray(context, key);
+      if (!pVals.isEmpty()) {
+        for (p in parentArr) {
+          writer = mutable Writer{};
+          p.mapper.map(context, writer, key, pVals.iterator());
+          writer.writes.maybeGet(key).each(wvals ->
+            for (v in wvals) out.push(v)
+          )
+        }
+      };
+      // Fallback for non-key-preserving mappers if fast path produced nothing.
+      if (out.isEmpty()) {
+        for (pk in parent.keys()) {
+          if (pk == key) continue;
+          vals = parent.getArray(context, pk);
+          if (vals.isEmpty()) continue;
+          for (p in parentArr) {
+            writer = mutable Writer{};
+            p.mapper.map(context, writer, pk, vals.iterator());
+            writer.writes.maybeGet(key).each(wvals ->
+              for (v in wvals) out.push(v)
+            )
+          }
+        }
+      }
+    };
+    out.toArray()
+  }
+
   fun getArray(context: mutable Context, key: Key): Array<File> {
     context.addRead(Path::create(this.dirName, key));
-    this.getArrayRaw(key)
+    arr = this.getArrayRaw(key);
+    if (arr.isEmpty() && this.purged && this.storage != DSPersisted()) {
+      this.recomputeTransientKey(context, key)
+    } else {
+      arr
+    }
   }
 
   fun getArrayFilter<R: File>(
@@ -2208,6 +2277,22 @@ base class EagerDir protected {
 
     if (equalFileArrays(rvalues, oldValues)) {
       return this;
+    };
+
+    if (this.storage != DSPersisted()) {
+      context.markTransientTouched(this.dirName);
+      if (this.storage == DSTransientHashed() && this.purged) {
+        if (rvalues.isEmpty()) {
+          if (!this.digests.containsKey(k)) return this;
+          !this.digests = this.digests.remove(k)
+        } else {
+          newDigest = canonicalBlake3(rvalues);
+          if (this.digests.maybeGet(k) == Some(newDigest)) {
+            return this
+          };
+          !this.digests = this.digests.set(k, newDigest)
+        }
+      }
     };
 
     if (context.sourceOverride.isSome()) {
@@ -2852,6 +2937,7 @@ class TEagerDir extends EagerDir, TDir {
     reducerOpt: ?IReducer<File> = None(),
     unsafeSkipInit: Bool = false,
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): void {
     static::applyManyFor(
       context,
@@ -2861,6 +2947,7 @@ class TEagerDir extends EagerDir, TDir {
       childName,
       reducerOpt,
       unsafeSkipInit,
+      storage,
     )
   }
 
@@ -2870,6 +2957,7 @@ class TEagerDir extends EagerDir, TDir {
     childName: DirName,
     reducerOpt: ?IReducer<File> = None(),
     unsafeSkipInit: Bool = false,
+    storage: DirStorage = DSPersisted(),
   ): void {
     (context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetEagerDir(childName)
@@ -2878,7 +2966,7 @@ class TEagerDir extends EagerDir, TDir {
     | _ -> context.unsafeMaybeGetEagerDir(childName)
     }) match {
     | Some(child) ->
-      if (static::isReusable(context, child, parents, reducerOpt)) {
+      if (static::isReusable(context, child, parents, reducerOpt, storage)) {
         static::reuseDir(context, childName);
         return void
       }
@@ -2984,6 +3072,10 @@ class TEagerDir extends EagerDir, TDir {
       data = DataMap::empty();
       fixedOld = FixedSourceMap::create(oldVec, true);
 
+      if (storage != DSPersisted()) {
+        context.markTransientTouched(childName)
+      };
+
       static{
         timeStack,
         created => context.getTick(),
@@ -2997,6 +3089,7 @@ class TEagerDir extends EagerDir, TDir {
         fixedOld,
         childDirs => SortedSet[],
         reducer,
+        storage,
       }
     };
     context.updateDirtyReaders(Path::dirTag(childName));
