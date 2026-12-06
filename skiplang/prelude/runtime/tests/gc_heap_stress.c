@@ -29,6 +29,9 @@ void sk_free_size(void* p, size_t size) {
   (void)size;
   free(p);
 }
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*)) {
+  (void)hook;
+}
 void SKIP_throw_cruntime(int32_t code) {
   fprintf(stderr, "SKIP_throw_cruntime(%" PRId32 ")\n", code);
   exit(code);

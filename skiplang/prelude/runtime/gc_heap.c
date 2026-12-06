@@ -308,12 +308,14 @@ static void sk_gc_init_heap(void) {
 }
 
 static void sk_gc_flush_cursors(void);
+static int sk_gc_owns_ptr(const void* ptr);
 
 void SKIP_gc_enable(void) {
   sk_gc_init_heap();
   sk_gc_enabled = 1;
   sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
   sk_obstack_set_gc_pause_hook(sk_gc_flush_cursors);
+  sk_intern_set_gc_owns_hook(sk_gc_owns_ptr);
 }
 
 void SKIP_gc_set_threshold(size_t bytes) {
@@ -550,6 +552,13 @@ static void sk_gc_remset_clear(void) {
 /*****************************************************************************/
 /* Space-aware generational write barrier. */
 /*****************************************************************************/
+
+static int sk_gc_owns_ptr(const void* ptr) {
+  if (!sk_gc_enabled || ptr == NULL) return 0;
+  if (sk_gc_find_block(ptr) != NULL) return 1;
+  if (sk_gc_find_large_obj(ptr) != NULL) return 1;
+  return 0;
+}
 
 static int sk_gc_is_young_ptr(const void* ptr) {
   if (ptr == NULL) return 0;

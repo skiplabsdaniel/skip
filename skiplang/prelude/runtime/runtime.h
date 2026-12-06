@@ -466,6 +466,7 @@ void* SKIP_gc_calloc_scan(size_t size);
 void* SKIP_gc_calloc_noscan(size_t size);
 void sk_obstack_set_gc_hook(char* (*hook)(size_t));
 void sk_obstack_set_gc_pause_hook(void (*hook)(void));
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*));
 int sk_obstack_in_region(void);
 
 #ifdef SKIP32
