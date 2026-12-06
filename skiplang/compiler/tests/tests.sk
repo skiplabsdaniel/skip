@@ -2016,12 +2016,100 @@ private fun backendModeSelection(): void {
   );
 }
 
+private fun deferredPersistentHeap(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/deferred.sk";
+  try {
+    FileSystem.writeTextFile(
+      source,
+      "const kLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"];\n" +
+        "class StoredLabels(items: Array<String>) extends SKStore.File\n" +
+        "@no_inline\n" +
+        "fun doInit(preOpenLabels: Array<String>): void {\n" +
+        "  ctx = SKStore.run(context ~> {\n" +
+        "    _ = context.mkdir(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredLabels::type,\n" +
+        "      SKStore.DirName::create(\"/labels/\"),\n" +
+        "      Array[\n" +
+        "        (SKStore.SID(\"rebound\"), StoredLabels(kLabels)),\n" +
+        "        (SKStore.SID(\"preopen\"), StoredLabels(preOpenLabels)),\n" +
+        "      ],\n" +
+        "    )\n" +
+        "  });\n" +
+        "  SKStore.gContextInit(ctx.clone());\n" +
+        "  print_raw(\"INIT:\" + kLabels.join(\",\"))\n" +
+        "}\n" +
+        "@no_inline\n" +
+        "fun doLoad(): void {\n" +
+        "  out = SKStore.runWithResult(ctx ~> {\n" +
+        "    dir = SKStore.EHandle(\n" +
+        "      SKStore.SID::keyType,\n" +
+        "      StoredLabels::type,\n" +
+        "      SKStore.DirName::create(\"/labels/\"),\n" +
+        "    );\n" +
+        "    r1 = dir.get(ctx, SKStore.SID(\"rebound\")).items;\n" +
+        "    r2 = dir.get(ctx, SKStore.SID(\"preopen\")).items;\n" +
+        "    \"LOAD:\" + Runtime.phys_eq(kLabels, r1).toString() + \":\" + r1.join(\",\") + \":\" + r2.join(\",\")\n" +
+        "  });\n" +
+        "  print_raw(out.fromSuccess())\n" +
+        "}\n" +
+        "untracked fun main(): void {\n" +
+        "  args = Environ.args().collect(Array);\n" +
+        "  mode = args[1];\n" +
+        "  dbPath = args[2];\n" +
+        "  preOpenLabels = kLabels;\n" +
+        "  invariant(!Runtime.isPersistentHeapOpen());\n" +
+        "  if (mode == \"init\") {\n" +
+        "    Runtime.openPersistentHeap(dbPath){create => true, capacity => Some(16 * 1024 * 1024)};\n" +
+        "    invariant(Runtime.isPersistentHeapOpen());\n" +
+        "    doInit(preOpenLabels)\n" +
+        "  } else {\n" +
+        "    Runtime.openPersistentHeap(dbPath){create => false};\n" +
+        "    invariant(Runtime.isPersistentHeapOpen());\n" +
+        "    doLoad()\n" +
+        "  }\n" +
+        "}\n",
+    );
+    for ((tag, extra) in Array[
+      ("reactive", Array<String>[]),
+      ("legacy", Array["--no-incremental-backend"]),
+    ]) {
+      bin = dir + "/prog-" + tag;
+      db = dir + "/state-" + tag + ".db";
+      compiled = System.subprocess(
+        compile_cmd(Array[source], bin).concat(extra),
+      ).fromSuccess();
+      T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
+      r1 = System.subprocess(Array[bin, "init", db]).fromSuccess();
+      T.expectTrue(r1.success(), `${tag} init: ${r1.stderr}`);
+      T.expectEq(r1.stdout, "INIT:alpha,beta,gamma");
+      r2 = System.subprocess(Array[bin, "load", db]).fromSuccess();
+      T.expectTrue(r2.success(), `${tag} load: ${r2.stderr}`);
+      T.expectEq(r2.stdout, "LOAD:true:alpha,beta,gamma:alpha,beta,gamma");
+    };
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  );
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
     "incremental",
     mutable Vector[
       T.Test{name => "mode_selection", func => () ~> backendModeSelection()},
+      T.Test{
+        name => "deferred_persistent_heap",
+        func => () ~> deferredPersistentHeap(),
+      },
       T.Test{name => "racy_mtime", func => () ~> incrementalRacyMtime()},
       T.Test{
         name => "native_type_identity",
