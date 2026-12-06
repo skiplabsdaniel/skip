@@ -78,9 +78,14 @@ typedef struct sk_obstack {
 static __thread sk_saved_obstack_t init_saved = {NULL, NULL, NULL};
 static __thread uint32_t sk_obstack_region_depth = 0;
 static __thread char* (*sk_obstack_gc_alloc_hook)(size_t) = NULL;
+static __thread void (*sk_obstack_gc_pause_hook)(void) = NULL;
 
 void sk_obstack_set_gc_hook(char* (*hook)(size_t)) {
   sk_obstack_gc_alloc_hook = hook;
+}
+
+void sk_obstack_set_gc_pause_hook(void (*hook)(void)) {
+  sk_obstack_gc_pause_hook = hook;
 }
 
 int sk_obstack_in_region(void) {
@@ -228,6 +233,9 @@ sk_saved_obstack_t* sk_saved_obstack(sk_obstack_t* page) {
 
 sk_saved_obstack_t* SKIP_new_Obstack() {
   sk_obstack_region_depth++;
+  if (sk_obstack_region_depth == 1 && sk_obstack_gc_pause_hook != NULL) {
+    sk_obstack_gc_pause_hook();
+  }
   sk_saved_obstack_t* saved;
   if (head == NULL && page == NULL && end == NULL) {
     saved = &init_saved;
