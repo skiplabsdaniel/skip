@@ -103,6 +103,7 @@ static char* alloc_str(const char* text) {
 
 int main(void) {
   setenv("SK_GC_STRESS", "1", 1);
+  setenv("SK_GC_VERIFY_WB", "1", 1);
   SKIP_gc_enable();
   SKIP_gc_set_threshold(64 * 1024);
 
@@ -144,13 +145,25 @@ int main(void) {
   assert(nblk != sblk && nblk != bblk);
 
   // 2. Allocate > 20 MiB of garbage (small + large + strings + cycles) in a
-  //    loop while keeping `outer` rooted; live_bytes must stay tiny.
+  //    loop while keeping `outer` rooted AND periodically mutating OLD `inner`
+  //    to point to a freshly allocated YOUNG string via write barrier;
+  //    SK_GC_VERIFY_WB=1 verifies zero missed OLD->YOUNG edges on every minor
+  //    GC!
+  SKIP_gc_collect();  // promote outer + inner + bl to OLD
   for (int iter = 0; iter < 50000; iter++) {
     test_node_t* g1 = alloc_node(NULL, NULL, iter);
     test_node_t* g2 = alloc_node(g1, NULL, iter + 1);
     g1->a = g2;  // dead cycle!
     char* gs = alloc_str("ephemeral_garbage_string_payload");
     (void)gs;
+    if (iter % 1000 == 0) {
+      char buf[64];
+      snprintf(buf, sizeof(buf), "old_to_young_%d", iter);
+      char* fresh_s = alloc_str(buf);
+      test_node_t* inner_cur = (test_node_t*)outer->a;
+      inner_cur->b = fresh_s;
+      SKIP_gc_write_barrier(inner_cur, fresh_s);
+    }
     if (iter % 500 == 0) {
       // Large > 16 KiB noscan string
       char* lmem = SKIP_gc_alloc_noscan(sk_string_header_size + 32768 + 1);
@@ -163,19 +176,50 @@ int main(void) {
     }
   }
 
-  assert(SKIP_gc_collections() >= 10);
-  assert(g_gc_heap.freed_blocks > 0);
+  assert(SKIP_gc_minor_collections() >= 10);
+  assert(SKIP_gc_major_collections() >= 2);
   assert(g_gc_heap.freed_large > 0);
+  // Line-hole recycling should keep live blocks tiny during the 50k loop!
+  assert(g_gc_heap.block_set_len <= 8);
+  SKIP_gc_collect();
   assert(SKIP_gc_live_bytes() < 4096);
 
-  // Verify rooted cyclic graph + noscan children are completely intact.
+  // Verify rooted cyclic graph + latest OLD->YOUNG mutated child survived!
   assert(outer->val == 100);
   test_node_t* inner2 = (test_node_t*)outer->a;
   assert(inner2->val == 200);
   assert(inner2->a == outer);
-  assert(strcmp((char*)inner2->b, "survives_gc_noscan") == 0);
+  assert(strcmp((char*)inner2->b, "old_to_young_49000") == 0);
   test_blob_t* bl2 = (test_blob_t*)outer->b;
   assert(bl2->a == 0x1111 && bl2->b == 0x2222);
+
+  // 2b. Allocate a temporary multi-block live chain (> 512 KiB) so extra
+  //     64 KiB blocks are allocated, then drop it and verify full blocks are
+  //     freed/recycled back (`freed_blocks > 0`).
+  {
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } burst_frame;
+    memset(&burst_frame, 0, sizeof(burst_frame));
+    SKIP_gc_push_frame(&burst_frame.hdr, 1);
+    test_node_t* head = NULL;
+    for (int i = 0; i < 20000; i++) {
+      test_node_t* n = alloc_node(head, NULL, i);
+      head = n;
+      burst_frame.f.roots[0] = head;
+    }
+    assert(g_gc_heap.block_set_len >= 8);
+    burst_frame.f.roots[0] = NULL;
+    SKIP_gc_pop_frame(&burst_frame.hdr);
+    SKIP_gc_collect();
+    assert(g_gc_heap.freed_blocks >= 6);
+  }
 
   // 3. Simulated exception unwind: push nested frame, then restore parent.
   union {
@@ -202,8 +246,9 @@ int main(void) {
 
   SKIP_gc_pop_frame(&frame.hdr);
   assert(SKIP_gc_get_frame() == NULL);
-  printf("gc heap stress: OK (collections=%" PRIu64 ", freed_blocks=%" PRIu64
-         ", freed_large=%" PRIu64 ")\n",
-         SKIP_gc_collections(), g_gc_heap.freed_blocks, g_gc_heap.freed_large);
+  printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
+         ", freed_blocks=%" PRIu64 ", freed_large=%" PRIu64 ")\n",
+         SKIP_gc_minor_collections(), SKIP_gc_major_collections(),
+         g_gc_heap.freed_blocks, g_gc_heap.freed_large);
   return 0;
 }
