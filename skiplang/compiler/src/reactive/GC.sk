@@ -558,45 +558,78 @@ fun transformLocalGC(f: IR.Function): IR.Function {
     !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
 
   // Collect every GC pointer (and non-escaping stack box) live at any
-  // allocating point.
+  // allocating point, and record full interference edges (at every safepoint
+  // AND at every definition point where `IR.Spill` runs) so non-overlapping
+  // rooted values safely share `%gcframe` slots (preventing huge stack frames
+  // in large `match` functions like `SkipTyping.expr_`).
   outs = liveOut(f);
   rooted = mutable UnorderedSet<Int>[];
   liveStackBoxes = mutable UnorderedSet<Int>[];
+  cliques = mutable Vector<Array<Int>>[];
+  recordClique = (live: readonly UnorderedSet<Int>) -> {
+    rootsHere = mutable Vector<Int>[];
+    for (id in live) {
+      if (isRoot(id)) {
+        rooted.insert(id);
+        rootsHere.push(id)
+      };
+      if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
+    };
+    if (rootsHere.size() > 1) cliques.push(rootsHere.toArray())
+  };
+  defInterf = mutable Vector<(Int, Array<Int>)>[];
+  recordDefInterf = (defId: Int, live: readonly UnorderedSet<Int>) -> {
+    if (!isRoot(defId)) return void;
+    others = mutable Vector<Int>[];
+    for (id in live) {
+      if (id != defId && isRoot(id)) others.push(id)
+    };
+    if (!others.isEmpty()) defInterf.push((defId, others.toArray()))
+  };
   for (b in f.blocks) {
     live = outs[b.id.id].clone();
     b.terminator match {
     | IR.Invoke(call, _, _) ->
-      for (v in definitionsOf(call)) _ = live.maybeRemove(v.id);
+      defs = definitionsOf(call);
+      for (v in defs) recordDefInterf(v.id, live);
+      if (defs.size() > 1) {
+        defRoots = defs.filter(v -> isRoot(v.id)).map(v -> v.id);
+        if (defRoots.size() > 1) cliques.push(defRoots)
+      };
+      for (v in defs) _ = live.maybeRemove(v.id);
       for (v in ReactiveVerify.usedValues(call)) live.insert(v.id);
-      for (id in live) {
-        if (isRoot(id)) rooted.insert(id);
-        if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
-      }
+      recordClique(live)
     | _ ->
       for (v in ReactiveVerify.terminatorValues(b.terminator)) {
         live.insert(v.id)
       };
       if (hasGC && isExit(b.terminator)) {
-        for (id in live) {
-          if (isRoot(id)) rooted.insert(id);
-          if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
-        }
+        recordClique(live)
       }
     };
     for (index in Range(0, b.instrs.size()).reversed()) {
       i = b.instrs[index];
-      for (v in definitionsOf(i)) _ = live.maybeRemove(v.id);
+      defs = definitionsOf(i);
+      for (v in defs) recordDefInterf(v.id, live);
+      if (defs.size() > 1) {
+        defRoots = defs.filter(v -> isRoot(v.id)).map(v -> v.id);
+        if (defRoots.size() > 1) cliques.push(defRoots)
+      };
+      for (v in defs) _ = live.maybeRemove(v.id);
       if (!(i is IR.DebugValue _)) {
         for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
       };
       if (mayAllocateInstr(i)) {
-        for (id in live) {
-          if (isRoot(id)) rooted.insert(id);
-          if (stackBoxes.contains(id)) liveStackBoxes.insert(id)
-        }
+        recordClique(live)
       }
     }
   };
+  // Function parameters are spilled together at entry block 0.
+  entryParams = mutable Vector<Int>[];
+  for (p in f.params) {
+    if (rooted.contains(p.value.id)) entryParams.push(p.value.id)
+  };
+  if (entryParams.size() > 1) cliques.push(entryParams.toArray());
 
   // Assign shadow-stack slots for GC-pointer fields of live stack boxes.
   boxFieldSlot = mutable UnorderedMap<(Int, String), Int>[];
@@ -638,9 +671,40 @@ fun transformLocalGC(f: IR.Function): IR.Function {
   note = IR.ValueId(nextValue);
   slotOf = mutable UnorderedMap<Int, Int>[];
   slotTypes = mutable Vector<IR.Ty>[];
+  // Greedy interference-graph coloring for `%gcframe` root slots.
+  adj = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
+  addEdge = (a: Int, b: Int) -> {
+    if (a == b) return void;
+    adj.getOrAdd(a, () -> mutable UnorderedSet[]).insert(b);
+    adj.getOrAdd(b, () -> mutable UnorderedSet[]).insert(a)
+  };
+  for (clique in cliques) {
+    n = clique.size();
+    for (i in Range(0, n)) {
+      a = clique[i];
+      for (j in Range(i + 1, n)) addEdge(a, clique[j])
+    }
+  };
+  for ((defId, others) in defInterf) {
+    if (rooted.contains(defId)) {
+      for (o in others) {
+        if (rooted.contains(o)) addEdge(defId, o)
+      }
+    }
+  };
   for (id in rooted.toArray().sorted()) {
-    slotOf.set(id, slotTypes.size());
-    slotTypes.push(types[id])
+    used = mutable UnorderedSet<Int>[];
+    adj.maybeGet(id).each(ns -> {
+      for (nb in ns) {
+        slotOf.maybeGet(nb).each(s -> used.insert(s))
+      }
+    });
+    color = 0;
+    while (used.contains(color)) !color = color + 1;
+    slotOf.set(id, color);
+    if (color == slotTypes.size()) {
+      slotTypes.push(types[id])
+    }
   };
   for (k in boxFieldTys.keys().collect(Array).sorted()) {
     boxFieldSlot.set(k, slotTypes.size());
