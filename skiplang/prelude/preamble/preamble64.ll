@@ -95,8 +95,8 @@ entry:
 align:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
-  %lt16 = icmp ult i64 %aligned, 16
-  %alloc_sz = select i1 %lt16, i64 16, i64 %aligned
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
   %p = load ptr, ptr @sk_gc_scan_ptr, align 8
   %e = load ptr, ptr @sk_gc_scan_end, align 8
   %pi = ptrtoint ptr %p to i64
@@ -123,8 +123,8 @@ entry:
 align:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
-  %lt16 = icmp ult i64 %aligned, 16
-  %alloc_sz = select i1 %lt16, i64 16, i64 %aligned
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
   %p = load ptr, ptr @sk_gc_noscan_ptr, align 8
   %e = load ptr, ptr @sk_gc_noscan_end, align 8
   %pi = ptrtoint ptr %p to i64
