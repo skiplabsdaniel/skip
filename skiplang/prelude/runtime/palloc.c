@@ -112,9 +112,12 @@ pthread_mutex_t* gmutex = (void*)1234;
 
 // This is only used for debugging purposes
 int sk_is_locked = 0;
+// sk_is_locked is process-wide; this says whether the calling thread holds the
+// global lock (available on all platforms so helpers never bypass or deadlock).
+static __thread int sk_thread_has_lock = 0;
 
 void sk_check_has_lock() {
-  if ((ginfo->fileName != NULL) && !sk_is_locked) {
+  if ((ginfo->fileName != NULL) && !sk_thread_has_lock) {
     fprintf(stderr, "INTERNAL ERROR: unsafe operation\n");
     SKIP_throw_cruntime(ERROR_INTERNAL_LOCK);
   }
@@ -129,8 +132,6 @@ void sk_check_has_lock() {
 // shared by all threads, so a process-local mutex serializes threads first.
 static int sk_global_lock_fd = -1;
 static pthread_mutex_t sk_global_thread_lock = PTHREAD_MUTEX_INITIALIZER;
-// sk_is_locked is process-wide; this says whether this thread is the holder.
-static __thread int sk_thread_has_lock = 0;
 
 static int sk_flock(int fd, int operation);
 
@@ -200,15 +201,18 @@ void sk_global_lock() {
   }
 
   int code = pthread_mutex_lock(gmutex);
-  sk_is_locked = 1;
 
   if (code == 0) {
+    sk_is_locked = 1;
+    sk_thread_has_lock = 1;
     return;
   }
 
 #ifndef __APPLE__
   if (code == EOWNERDEAD) {
     pthread_mutex_consistent(gmutex);
+    sk_is_locked = 1;
+    sk_thread_has_lock = 1;
     return;
   }
 #endif
@@ -222,8 +226,9 @@ void sk_global_unlock() {
     return;
   }
 
-  int code = pthread_mutex_unlock(gmutex);
   sk_is_locked = 0;
+  sk_thread_has_lock = 0;
+  int code = pthread_mutex_unlock(gmutex);
 
   if (code == 0) {
     return;
@@ -1192,12 +1197,15 @@ typedef struct {
   uint64_t dup_str_cnt;
   uint64_t dup_str_palloc;
   uint64_t dup_str_payload;
+  void* root_contexts;
+  uint64_t total_palloc;
 } sk_pstats_ctx_t;
 
 static sk_pstats_ctx_t g_pstats = {0};
 
 static void sk_pstats_dedup_grow(void) {
-  size_t new_cap = g_pstats.dedup_cap == 0 ? (1u << 20) : g_pstats.dedup_cap * 2;
+  size_t new_cap =
+      g_pstats.dedup_cap == 0 ? (1u << 20) : g_pstats.dedup_cap * 2;
   sk_str_dedup_entry_t* nt =
       (sk_str_dedup_entry_t*)calloc(new_cap, sizeof(sk_str_dedup_entry_t));
   if (nt == NULL) return;
@@ -1216,9 +1224,13 @@ static void sk_pstats_dedup_grow(void) {
 
 static void sk_pstats_record_string_dedup(char* obj, uint32_t hash,
                                           uint32_t size, size_t palloc_sz) {
-  if (g_pstats.dedup == NULL || g_pstats.dedup_len * 10 >= g_pstats.dedup_cap * 7) {
+  if (g_pstats.dedup == NULL ||
+      g_pstats.dedup_len * 10 >= g_pstats.dedup_cap * 7) {
     sk_pstats_dedup_grow();
-    if (g_pstats.dedup == NULL) return;
+    if (g_pstats.dedup == NULL ||
+        g_pstats.dedup_len * 10 >= g_pstats.dedup_cap * 7) {
+      return;
+    }
   }
   size_t mask = g_pstats.dedup_cap - 1;
   size_t idx = ((size_t)hash ^ ((size_t)size * 2654435761u)) & mask;
@@ -1315,7 +1327,8 @@ static void sk_pstats_walk_internal(void* root, const char* label,
     sk_value_t item = sk_stack_pop(&stack);
     char* obj = (char*)item.value;
     uintptr_t depth = (uintptr_t)item.slot;
-    if (obj == NULL) continue;
+    uintptr_t u = (uintptr_t)obj;
+    if (u < 64 || u >= (uintptr_t)-64) continue;
 
     if (!sk_pstats_is_persistent(obj)) {
       // Allow expanding the transient wrapper (BreakdownRoot / mclone Context)
@@ -1402,13 +1415,23 @@ static void sk_pstats_walk_internal(void* root, const char* label,
   }
 }
 
+static pthread_mutex_t sk_pstats_mutex = PTHREAD_MUTEX_INITIALIZER;
+static __thread int sk_pstats_owner = 0;
+
 void SKIP_palloc_stats_begin(void) {
-  memset(&g_pstats, 0, sizeof(g_pstats));
-  g_pstats.base = (uintptr_t)ginfo;
-  g_pstats.head = (uintptr_t)ginfo->head;
-  size_t span = g_pstats.head > g_pstats.base ? (g_pstats.head - g_pstats.base) : 0;
-  g_pstats.visited_bytes = (span >> 6) + 1;
-  g_pstats.visited = (uint8_t*)calloc(g_pstats.visited_bytes, 1);
+  if (ginfo == NULL || sk_pstats_owner) return;
+  // Snapshot persistent heap metadata under `sk_global_lock` BEFORE taking
+  // `sk_pstats_mutex` so lock ordering is strictly `gmutex` ->
+  // `sk_pstats_mutex` (never AB-BA deadlocking with callers already holding
+  // `sk_global_lock`).
+  int acquired = 0;
+  if (!sk_thread_has_lock) {
+    sk_global_lock();
+    acquired = 1;
+  }
+  uintptr_t base = (uintptr_t)ginfo;
+  uintptr_t head = (uintptr_t)ginfo->head;
+  size_t span = head > base ? (head - base) : 0;
 
   uint64_t free_bytes = 0;
   uint64_t free_chunks = 0;
@@ -1439,12 +1462,30 @@ void SKIP_palloc_stats_begin(void) {
       }
     }
   }
+  uint64_t mapped_end = (uint64_t)(ginfo->end - (char*)ginfo);
+  uint64_t total_palloc = (uint64_t)ginfo->total_palloc_size;
+  void* root_contexts = ginfo->contexts;
+  if (root_contexts != NULL && !sk_is_static(root_contexts)) {
+    sk_incr_ref_count(root_contexts);
+  }
+  if (acquired) {
+    sk_global_unlock();
+  }
+
+  pthread_mutex_lock(&sk_pstats_mutex);
+  sk_pstats_owner = 1;
+  memset(&g_pstats, 0, sizeof(g_pstats));
+  g_pstats.base = base;
+  g_pstats.head = head;
+  g_pstats.visited_bytes = (span >> 6) + 1;
+  g_pstats.visited = (uint8_t*)calloc(g_pstats.visited_bytes, 1);
+  g_pstats.root_contexts = root_contexts;
+  g_pstats.total_palloc = total_palloc;
   fprintf(stderr,
           "##BREAKDOWN_HEAP## bumped=%" PRIu64 " mapped_end=%" PRIu64
           " total_palloc=%" PRIu64 " ftable_free=%" PRIu64
           " ftable_chunks=%" PRIu64 "\n",
-          (uint64_t)span, (uint64_t)(ginfo->end - (char*)ginfo),
-          (uint64_t)ginfo->total_palloc_size, free_bytes, free_chunks);
+          (uint64_t)span, mapped_end, total_palloc, free_bytes, free_chunks);
   for (size_t k = 0; k < 12 && top[k].bytes > 0; k++) {
     fprintf(stderr,
             "##BREAKDOWN_FREESLOT## slot=%zu chunk_sz=%zu count=%" PRIu64
@@ -1454,13 +1495,17 @@ void SKIP_palloc_stats_begin(void) {
 }
 
 void SKIP_palloc_stats_walk(void* root, char* label) {
+  if (ginfo == NULL || !sk_pstats_owner) return;
   size_t len = SKIP_String_byteSize(label);
   sk_pstats_walk_internal(root, label, len);
 }
 
 void SKIP_palloc_stats_end(void) {
-  if (ginfo->contexts != NULL) {
-    sk_pstats_walk_internal(ginfo->contexts, "@gcontexts_other",
+  if (ginfo == NULL || !sk_pstats_owner) return;
+  void* root_contexts = g_pstats.root_contexts;
+  uint64_t total_palloc = g_pstats.total_palloc;
+  if (root_contexts != NULL) {
+    sk_pstats_walk_internal(root_contexts, "@gcontexts_other",
                             strlen("@gcontexts_other"));
   }
   const sk_pstats_t* t = &g_pstats.total;
@@ -1472,22 +1517,26 @@ void SKIP_palloc_stats_end(void) {
   fprintf(stderr,
           "##BREAKDOWN_TOTAL## walked_palloc=%" PRIu64 " total_palloc=%" PRIu64
           " payload=%" PRIu64 " scan=%" PRIu64 " noscan=%" PRIu64
-          " str=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64 ")"
-          " ns_arr=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64 ")"
-          " ns_obj=%" PRIu64 " (cnt=%" PRIu64 ")"
-          " sc_arr=%" PRIu64 " (cnt=%" PRIu64 ")"
+          " str=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64
+          ")"
+          " ns_arr=%" PRIu64 " (cnt=%" PRIu64 " payload=%" PRIu64
+          ")"
+          " ns_obj=%" PRIu64 " (cnt=%" PRIu64
+          ")"
+          " sc_arr=%" PRIu64 " (cnt=%" PRIu64
+          ")"
           " sc_obj=%" PRIu64 " (cnt=%" PRIu64 ")\n",
-          walked, (uint64_t)ginfo->total_palloc_size, payload, scan, noscan,
-          t->str_palloc, t->str_cnt, t->str_payload, t->ns_arr_palloc,
-          t->ns_arr_cnt, t->ns_arr_payload, t->ns_obj_palloc, t->ns_obj_cnt,
-          t->sc_arr_palloc, t->sc_arr_cnt, t->sc_obj_palloc, t->sc_obj_cnt);
+          walked, total_palloc, payload, scan, noscan, t->str_palloc,
+          t->str_cnt, t->str_payload, t->ns_arr_palloc, t->ns_arr_cnt,
+          t->ns_arr_payload, t->ns_obj_palloc, t->ns_obj_cnt, t->sc_arr_palloc,
+          t->sc_arr_cnt, t->sc_obj_palloc, t->sc_obj_cnt);
   fprintf(stderr,
           "##BREAKDOWN_STR_DEDUP## unique_cnt=%zu dup_cnt=%" PRIu64
           " dup_palloc=%" PRIu64 " dup_payload=%" PRIu64 "\n",
           g_pstats.dedup_len, g_pstats.dup_str_cnt, g_pstats.dup_str_palloc,
           g_pstats.dup_str_payload);
-  static const char* bkt_names[SK_BKT_COUNT] = {
-      "<=64B", "65..256B", "257..1K", "1..4K", "4..64K", ">64K"};
+  static const char* bkt_names[SK_BKT_COUNT] = {"<=64B", "65..256B", "257..1K",
+                                                "1..4K", "4..64K",   ">64K"};
   for (size_t i = 0; i < SK_BKT_COUNT; i++) {
     fprintf(stderr,
             "##BREAKDOWN_BKT## %s str_cnt=%" PRIu64 " str_palloc=%" PRIu64
@@ -1498,4 +1547,17 @@ void SKIP_palloc_stats_end(void) {
   free(g_pstats.visited);
   free(g_pstats.dedup);
   memset(&g_pstats, 0, sizeof(g_pstats));
+  sk_pstats_owner = 0;
+  pthread_mutex_unlock(&sk_pstats_mutex);
+  if (root_contexts != NULL && !sk_is_static(root_contexts)) {
+    int acquired = 0;
+    if (!sk_thread_has_lock) {
+      sk_global_lock();
+      acquired = 1;
+    }
+    sk_free_root(root_contexts);
+    if (acquired) {
+      sk_global_unlock();
+    }
+  }
 }
