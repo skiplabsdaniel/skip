@@ -341,4 +341,106 @@ fun testElf64DynamicLibcPrintfMallocAndIncrementalRelink(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testElf64TlsCppExceptionsComdatAndBuildId(): void {
+  tmpDir = `/tmp/opencode/skld-cpp-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Real C++ program exercising:
+  // - Thread-Local Storage (`thread_local` -> `.tdata` + `.tbss` + `PT_TLS` + `TLSLE`/`TLSIE`)
+  // - C++ exceptions (`throw`/`catch` -> `.eh_frame`, `.gcc_except_table`, `PT_GNU_EH_FRAME`, dynamic ABS64 RTTI)
+  // - COMDAT inline template deduplication across two TUs (`SHT_GROUP`)
+  // - GNU build-id (`PT_NOTE` `NT_GNU_BUILD_ID` via `dl_iterate_phdr`)
+  FileSystem.writeTextFile(
+    `${tmpDir}/shared.hpp`,
+    "struct MyErr { int code; };\n" +
+      "template<typename T> inline T dup_add(T a, T b) { return a + b; }\n" +
+      "int helper_throw_or_tls(int x);\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/helper.cpp`,
+    "#include \"shared.hpp\"\n" +
+      "thread_local int tl_init = 10;\n" +
+      "thread_local int tl_zero = 0;\n" +
+      "int helper_throw_or_tls(int x) {\n" +
+      "  tl_zero += x;\n" +
+      "  if (x < 0) throw MyErr{dup_add(tl_init, -x)};\n" +
+      "  return dup_add(tl_init, tl_zero);\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.cpp`,
+    "#include <cstdio>\n" +
+      "#include <link.h>\n" +
+      "#include \"shared.hpp\"\n" +
+      "static int has_build_id = 0;\n" +
+      "static int cb(struct dl_phdr_info* info, size_t, void*) {\n" +
+      "  if (info->dlpi_name[0] != '\\0') return 0;\n" +
+      "  for (int i = 0; i < info->dlpi_phnum; i++) {\n" +
+      "    if (info->dlpi_phdr[i].p_type == PT_NOTE) has_build_id = 1;\n" +
+      "  }\n" +
+      "  return 0;\n" +
+      "}\n" +
+      "int main() {\n" +
+      "  dl_iterate_phdr(cb, nullptr);\n" +
+      "  int a = helper_throw_or_tls(5);\n" +
+      "  int b = helper_throw_or_tls(7);\n" +
+      "  int caught = -1;\n" +
+      "  try { helper_throw_or_tls(-3); } catch (const MyErr& e) { caught = e.code; }\n" +
+      "  printf(\"a=%d,b=%d,caught=%d,comdat=%d,bid=%d\\n\", a, b, caught, dup_add(2, 3), has_build_id);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  for (name in Array["helper", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang++",
+        "--target=aarch64-unknown-linux-gnu",
+        "-O2",
+        "-fno-pie",
+        "-fno-PIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${name}.cpp`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  libgcc = runCmd(Array["clang", "-print-libgcc-file-name"]);
+  context = SKStore.Context::mcreate{};
+  linker = Skld.ElfLinker::create(context);
+  linker.putObject(
+    context,
+    "crt1.o",
+    Skld.readFileBytes("/usr/lib/aarch64-linux-gnu/crt1.o"),
+  );
+  linker.putObject(context, "main.o", Skld.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(
+    context,
+    "helper.o",
+    Skld.readFileBytes(`${tmpDir}/helper.o`),
+  );
+  linker.putArchiveFile(context, libgcc, false);
+
+  elfBytes = linker.link(
+    context,
+    Skld.ElfLinkConfig{
+      entry => "_start",
+      neededLibs => Array["libstdc++.so.6", "libgcc_s.so.1", "libc.so.6"],
+      gcSections => true,
+    },
+  );
+  Skld.writeFileBytes(`${tmpDir}/cpp_app`, elfBytes);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/cpp_app`]);
+
+  out = runCmd(Array[`${tmpDir}/cpp_app`]);
+  T.expectEq("a=15,b=22,caught=13,comdat=5,bid=1", out);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;

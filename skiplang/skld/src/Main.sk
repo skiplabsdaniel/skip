@@ -19,6 +19,7 @@ fun main(): void {
   exports = mutable Vector<String>[];
   neededLibs = mutable Vector<String>[];
   interpreter: ?String = None();
+  slotSlack = 256;
   inputs = mutable Vector<(String, Bool)>[];
   i = 0;
   while (i < args.size()) {
@@ -88,11 +89,16 @@ fun main(): void {
     } else if (a.startsWith("--dynamic-linker=")) {
       !interpreter = Some(a.stripPrefix("--dynamic-linker="));
       !i = i + 1
+    } else if (a.startsWith("--slot-slack=")) {
+      !slotSlack = a.stripPrefix("--slot-slack=").toInt();
+      !i = i + 1
     } else if (a.startsWith("-l")) {
       lib = a.stripPrefix("-l");
       soname = lib match {
       | "c" -> "libc.so.6"
       | "m" -> "libm.so.6"
+      | "stdc++" -> "libstdc++.so.6"
+      | "gcc_s" -> "libgcc_s.so.1"
       | "pthread" -> "libpthread.so.0"
       | "dl" -> "libdl.so.2"
       | s if (s.startsWith(":")) -> s.stripPrefix(":")
@@ -137,6 +143,7 @@ fun main(): void {
       ElfLinkConfig{
         entry => entry.default("_start"),
         gcSections,
+        slotSlack,
         neededLibs => neededLibs.toArray(),
         interpreter,
       },
