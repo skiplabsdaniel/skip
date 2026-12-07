@@ -90,30 +90,54 @@ fun main(): void {
     );
     skipExit(1)
   };
+  // Auto-detect target object format from first input file (`\x7fELF` vs `\0asm`)!
+  firstBytes = readFileBytes(inputs[0].i0);
+  isElf =
+    firstBytes.size() >= 4 &&
+    firstBytes[0].toInt() == 0x7F &&
+    firstBytes[1].toInt() == 0x45 &&
+    firstBytes[2].toInt() == 0x4C &&
+    firstBytes[3].toInt() == 0x46;
+
   context = SKStore.Context::mcreate{};
-  linker = WasmLinker::create(context);
-  for ((path, isWhole) in inputs) {
-    if (path.endsWith(".a") || path.endsWith(".sklib")) {
-      linker.putArchiveFile(context, path, isWhole)
-    } else {
-      linker.putObject(context, path, readFileBytes(path))
-    }
+  outBytes = if (isElf) {
+    linker = ElfLinker::create(context);
+    for ((path, isWhole) in inputs) {
+      if (path.endsWith(".a")) {
+        linker.putArchiveFile(context, path, isWhole)
+      } else {
+        linker.putObject(context, path, readFileBytes(path))
+      }
+    };
+    linker.link(
+      context,
+      ElfLinkConfig{entry => entry.default("_start"), gcSections},
+    )
+  } else {
+    linker = WasmLinker::create(context);
+    for ((path, isWhole) in inputs) {
+      if (path.endsWith(".a") || path.endsWith(".sklib")) {
+        linker.putArchiveFile(context, path, isWhole)
+      } else {
+        linker.putObject(context, path, readFileBytes(path))
+      }
+    };
+    linker.link(
+      context,
+      LinkConfig{
+        exportAll => exportAll || (!exportDynamic && exports.isEmpty()),
+        exportDynamic,
+        exports => exports.toArray(),
+        entry,
+        allowUndefined,
+        gcSections,
+        initialMemoryPages,
+        maxMemoryPages,
+        stackSize,
+      },
+    )
   };
-  wasm = linker.link(
-    context,
-    LinkConfig{
-      exportAll => exportAll || (!exportDynamic && exports.isEmpty()),
-      exportDynamic,
-      exports => exports.toArray(),
-      entry,
-      allowUndefined,
-      gcSections,
-      initialMemoryPages,
-      maxMemoryPages,
-      stackSize,
-    },
-  );
-  writeFileBytes(outPath, wasm);
+  writeFileBytes(outPath, outBytes);
 }
 
 module end;

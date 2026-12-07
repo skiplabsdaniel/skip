@@ -49,12 +49,24 @@ mutable class BinReader(
     b
   }
 
+  mutable fun readU16LE(): Int {
+    b0 = this.readU8();
+    b1 = this.readU8();
+    b0.or(b1.shl(8))
+  }
+
   mutable fun readU32LE(): Int {
     b0 = this.readU8();
     b1 = this.readU8();
     b2 = this.readU8();
     b3 = this.readU8();
     b0.or(b1.shl(8)).or(b2.shl(16)).or(b3.shl(24))
+  }
+
+  mutable fun readU64LE(): Int {
+    lo = this.readU32LE();
+    hi = this.readU32LE();
+    lo.or(hi.shl(32))
   }
 
   mutable fun readUleb(): Int {
@@ -118,11 +130,21 @@ mutable class BinWriter(private buf: mutable Vector<UInt8> = mutable Vector[]) {
     this.buf.push(UInt8::truncate(v))
   }
 
+  mutable fun writeU16LE(v: Int): void {
+    this.writeU8(v.and(0xFF));
+    this.writeU8(v.ushr(8).and(0xFF));
+  }
+
   mutable fun writeU32LE(v: Int): void {
     this.writeU8(v.and(0xFF));
     this.writeU8(v.ushr(8).and(0xFF));
     this.writeU8(v.ushr(16).and(0xFF));
     this.writeU8(v.ushr(24).and(0xFF));
+  }
+
+  mutable fun writeU64LE(v: Int): void {
+    this.writeU32LE(v);
+    this.writeU32LE(v.ushr(32));
   }
 
   mutable fun writeUleb(val: Int): void {
@@ -203,6 +225,21 @@ fun patchU32LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
   buf![offset + 1] = UInt8::truncate(value.ushr(8).and(0xFF));
   buf![offset + 2] = UInt8::truncate(value.ushr(16).and(0xFF));
   buf![offset + 3] = UInt8::truncate(value.ushr(24).and(0xFF));
+}
+
+// Read a 4-byte little-endian u32 from a mutable byte buffer.
+fun readBufU32LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  buf[offset + 0]
+    .toInt()
+    .or(buf[offset + 1].toInt().shl(8))
+    .or(buf[offset + 2].toInt().shl(16))
+    .or(buf[offset + 3].toInt().shl(24))
+}
+
+// Patch an 8-byte little-endian i64 value in place.
+fun patchU64LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  patchU32LE(buf, offset, value);
+  patchU32LE(buf, offset + 4, value.ushr(32));
 }
 
 fun readFileBytes(path: String): Array<UInt8> {

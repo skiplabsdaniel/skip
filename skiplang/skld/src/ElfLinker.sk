@@ -1,0 +1,826 @@
+/*****************************************************************************/
+/* SKStore-powered incremental ELF64 Linux linker (aarch64 & x86_64). */
+/*****************************************************************************/
+
+module Skld;
+
+class ElfObjectFile(obj: ElfObject) extends SKStore.File
+
+class ElfDefinedSymFile(
+  objId: String,
+  symIndex: Int,
+  isWeak: Bool,
+) extends SKStore.File
+
+class ElfLinkConfig{
+  entry: String = "_start",
+  baseAddr: Int = 0x400000,
+  pageAlign: Int = 0x10000, // 64 KiB PT_LOAD alignment (4K/16K/64K Linux safe)
+  // Dev-mode per-section slot slack (bytes) so editing 1 object does not shift
+  // any other object's virtual addresses -> O(|edit|) re-relocation!
+  slotSlack: Int = 256,
+  gcSections: Bool = true,
+}
+
+class ElfRelocPatch(
+  targetSecIdx: Int,
+  offset: Int,
+  relocType: Int,
+  symAddr: Int,
+  addend: Int,
+  placeAddr: Int,
+)
+
+class ElfRelocPlanFile(
+  machine: Int,
+  liveSecMask: Array<Bool>,
+  secVaddrs: Array<Int>,
+  secSlotSizes: Array<Int>,
+  patches: Array<ElfRelocPatch>,
+) extends SKStore.File
+
+class ElfRelocatedObjectFile(
+  // Patched (secIdx, vaddr, slotSize, isExec, isWritable, isNoBits, rawBytes)
+  sections: Array<(Int, Int, Int, Bool, Bool, Bool, Array<UInt8>)>,
+) extends SKStore.File
+
+private fun applyElfReloc(
+  machine: Int,
+  buf: mutable Array<UInt8>,
+  p: ElfRelocPatch,
+): void {
+  s = p.symAddr;
+  a = p.addend;
+  pc = p.placeAddr;
+  off = p.offset;
+
+  if (machine == kEM_AARCH64) {
+    p.relocType match {
+    | 0 ->
+      void // R_AARCH64_NONE
+    | 257 ->
+      patchU64LE(buf, off, s + a) // R_AARCH64_ABS64
+    | 258 ->
+      patchU32LE(buf, off, s + a) // R_AARCH64_ABS32
+    | 260 ->
+      patchU64LE(buf, off, s + a - pc) // R_AARCH64_PREL64
+    | 261 ->
+      patchU32LE(buf, off, s + a - pc) // R_AARCH64_PREL32
+    | 274 -> // R_AARCH64_ADR_PREL_LO21
+      disp = s + a - pc;
+      insn = readBufU32LE(buf, off);
+      immlo = disp.and(0x3).shl(29);
+      immhi = disp.shr(2).and(0x7FFFF).shl(5);
+      patched = insn.and(0x9F00001F).or(immlo).or(immhi);
+      patchU32LE(buf, off, patched)
+    | 275
+    | 311 -> // R_AARCH64_ADR_PREL_PG_HI21 / R_AARCH64_ADR_GOT_PAGE
+      pageDelta = ((s + a).and(-4096) - pc.and(-4096)).shr(12);
+      insn = readBufU32LE(buf, off);
+      immlo = pageDelta.and(0x3).shl(29);
+      immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+      patched = insn.and(0x9F00001F).or(immlo).or(immhi);
+      patchU32LE(buf, off, patched)
+    | 277 -> // R_AARCH64_ADD_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 278 -> // R_AARCH64_LDST8_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 284 -> // R_AARCH64_LDST16_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).ushr(1).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 285 -> // R_AARCH64_LDST32_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).ushr(2).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 286
+    | 312 -> // R_AARCH64_LDST64_ABS_LO12_NC / R_AARCH64_LD64_GOT_LO12_NC
+      imm12 = (s + a).and(0xFFF).ushr(3).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 299 -> // R_AARCH64_LDST128_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).ushr(4).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 282
+    | 283 -> // R_AARCH64_JUMP26 / R_AARCH64_CALL26
+      imm26 = (s + a - pc).shr(2).and(0x03FFFFFF);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFC000000).or(imm26))
+    | other -> linkError(`unsupported AArch64 relocation type ${other}`)
+    }
+  } else if (machine == kEM_X86_64) {
+    p.relocType match {
+    | 0 ->
+      void // R_X86_64_NONE
+    | 1 ->
+      patchU64LE(buf, off, s + a) // R_X86_64_64
+    | 2
+    | 4
+    | 9
+    | 41
+    | 42 -> // PC32 / PLT32 / GOTPCREL*
+      patchU32LE(buf, off, s + a - pc)
+    | 10
+    | 11 -> // R_X86_64_32 / 32S
+      patchU32LE(buf, off, s + a)
+    | other -> linkError(`unsupported x86_64 relocation type ${other}`)
+    }
+  } else {
+    linkError(`unsupported ELF machine ${machine}`)
+  }
+}
+
+private fun relocUsesGot(machine: Int, rtype: Int): Bool {
+  if (machine == kEM_AARCH64) {
+    rtype == kR_AARCH64_ADR_GOT_PAGE || rtype == kR_AARCH64_LD64_GOT_LO12_NC
+  } else if (machine == kEM_X86_64) {
+    rtype == kR_X86_64_GOTPCREL ||
+      rtype == kR_X86_64_GOTPCRELX ||
+      rtype == kR_X86_64_REX_GOTPCRELX
+  } else {
+    false
+  }
+}
+
+class ElfLinker(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  parsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
+  parsedFeed: SKStore.FeedHandle<SKStore.SID, ElfObjectFile>,
+  archiveParsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
+  archiveSymIndex: SKStore.EHandle<SKStore.SID, ElfDefinedSymFile>,
+  relocPlans: SKStore.EHandle<SKStore.SID, ElfRelocPlanFile>,
+  relocated: SKStore.EHandle<SKStore.SID, ElfRelocatedObjectFile>,
+  relocatedFeed: SKStore.FeedHandle<SKStore.SID, ElfRelocatedObjectFile>,
+) {
+  static fun create(context: mutable SKStore.Context): ElfLinker {
+    inputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld_elf/inputs/"),
+      Array[],
+    );
+    archiveInputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld_elf/archive_inputs/"),
+      Array[],
+    );
+    parsed = inputs.map(
+      SKStore.SID::keyType,
+      ElfObjectFile::type,
+      context,
+      SKStore.DirName::create("/skld_elf/parsed/"),
+      (_ctx, writer, key, values) ~> {
+        obj = parseElfObject(key.value, values.first.bytes);
+        writer.set(key, ElfObjectFile(obj))
+      },
+    );
+    parsedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/skld_elf/feeds/parsed/"),
+      parsed,
+      10,
+    );
+    archiveParsed = archiveInputs.map(
+      SKStore.SID::keyType,
+      ElfObjectFile::type,
+      context,
+      SKStore.DirName::create("/skld_elf/archive_parsed/"),
+      (_ctx, writer, key, values) ~> {
+        obj = parseElfObject(key.value, values.first.bytes);
+        writer.set(key, ElfObjectFile(obj))
+      },
+    );
+    archiveSymIndex = archiveParsed.map(
+      SKStore.SID::keyType,
+      ElfDefinedSymFile::type,
+      context,
+      SKStore.DirName::create("/skld_elf/archive_sym_index/"),
+      (_ctx, writer, key, values) ~> {
+        obj = values.first.obj;
+        for ((si, sym) in obj.symbols.items()) {
+          if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+            writer.set(
+              SKStore.SID(sym.name),
+              ElfDefinedSymFile(key.value, si, sym.isWeak()),
+            )
+          }
+        }
+      },
+    );
+    relocPlans = context.mkdir(
+      SKStore.SID::keyType,
+      ElfRelocPlanFile::type,
+      SKStore.DirName::create("/skld_elf/reloc_plans/"),
+      Array[],
+    );
+    relocated = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      ElfRelocatedObjectFile::type,
+      context,
+      Array[
+        (
+          parsed,
+          (
+            (ctx, writer, key, values) ~> {
+              relocPlans.maybeGet(ctx, key).each(plan -> {
+                obj = values.first.obj;
+                mutBufs = mutable UnorderedMap<Int, mutable Array<UInt8>>[];
+                for ((si, sec) in obj.sections.items()) {
+                  if (plan.liveSecMask[si] && !sec.isNoBits()) {
+                    mutBufs.set(si, Array::mcreateFromItems(sec.bytes))
+                  }
+                };
+                for (p in plan.patches) {
+                  mutBufs.maybeGet(p.targetSecIdx).each(buf ->
+                    applyElfReloc(plan.machine, buf, p)
+                  )
+                };
+                outSecs = mutable Vector<
+                  (Int, Int, Int, Bool, Bool, Bool, Array<UInt8>),
+                >[];
+                for ((si, sec) in obj.sections.items()) {
+                  if (plan.liveSecMask[si]) {
+                    raw = mutBufs
+                      .maybeGet(si)
+                      .map(m -> m.chill())
+                      .default(Array<UInt8>[]);
+                    outSecs.push(
+                      (
+                        si,
+                        plan.secVaddrs[si],
+                        plan.secSlotSizes[si],
+                        sec.isExec(),
+                        sec.isWritable(),
+                        sec.isNoBits(),
+                        raw,
+                      ),
+                    )
+                  }
+                };
+                writer.set(key, ElfRelocatedObjectFile(outSecs.toArray()))
+              })
+            },
+            None(),
+          ),
+        ),
+        (
+          archiveParsed,
+          (
+            (ctx, writer, key, values) ~> {
+              relocPlans.maybeGet(ctx, key).each(plan -> {
+                obj = values.first.obj;
+                mutBufs = mutable UnorderedMap<Int, mutable Array<UInt8>>[];
+                for ((si, sec) in obj.sections.items()) {
+                  if (plan.liveSecMask[si] && !sec.isNoBits()) {
+                    mutBufs.set(si, Array::mcreateFromItems(sec.bytes))
+                  }
+                };
+                for (p in plan.patches) {
+                  mutBufs.maybeGet(p.targetSecIdx).each(buf ->
+                    applyElfReloc(plan.machine, buf, p)
+                  )
+                };
+                outSecs = mutable Vector<
+                  (Int, Int, Int, Bool, Bool, Bool, Array<UInt8>),
+                >[];
+                for ((si, sec) in obj.sections.items()) {
+                  if (plan.liveSecMask[si]) {
+                    raw = mutBufs
+                      .maybeGet(si)
+                      .map(m -> m.chill())
+                      .default(Array<UInt8>[]);
+                    outSecs.push(
+                      (
+                        si,
+                        plan.secVaddrs[si],
+                        plan.secSlotSizes[si],
+                        sec.isExec(),
+                        sec.isWritable(),
+                        sec.isNoBits(),
+                        raw,
+                      ),
+                    )
+                  }
+                };
+                writer.set(key, ElfRelocatedObjectFile(outSecs.toArray()))
+              })
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/skld_elf/relocated/"),
+    );
+    relocatedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/skld_elf/feeds/relocated/"),
+      relocated,
+      10,
+    );
+    context.update();
+    ElfLinker(
+      inputs,
+      archiveInputs,
+      parsed,
+      parsedFeed,
+      archiveParsed,
+      archiveSymIndex,
+      relocPlans,
+      relocated,
+      relocatedFeed,
+    )
+  }
+
+  fun putObject(
+    context: mutable SKStore.Context,
+    id: String,
+    bytes: Array<UInt8>,
+  ): void {
+    this.inputs.writeArray(
+      context,
+      SKStore.SID(id),
+      Array[ObjectBytesFile(bytes)],
+    )
+  }
+
+  fun removeObject(context: mutable SKStore.Context, id: String): void {
+    this.inputs.writeArray(context, SKStore.SID(id), Array[])
+  }
+
+  fun putArchiveFile(
+    context: mutable SKStore.Context,
+    archivePath: String,
+    wholeArchive: Bool = false,
+  ): void {
+    file = IO.File::open(archivePath, IO.OpenOptions{read => true});
+    ARParser.Archive::read(file) match {
+    | Failure(err) ->
+      file.close();
+      linkError(`failed reading archive '${archivePath}': ${err}`)
+    | Success(ar) ->
+      for ((hdr, rawBytes) in ar.items()) {
+        arr = rawBytes.toArray();
+        if (
+          arr.size() >= 64 &&
+          arr[0].toInt() == 0x7F &&
+          arr[1].toInt() == 0x45 &&
+          arr[2].toInt() == 0x4C &&
+          arr[3].toInt() == 0x46
+        ) {
+          memberId = `${archivePath}(${hdr.identifier})`;
+          if (wholeArchive) {
+            this.putObject(context, memberId, arr)
+          } else {
+            this.archiveInputs.writeArray(
+              context,
+              SKStore.SID(memberId),
+              Array[ObjectBytesFile(arr)],
+            )
+          }
+        }
+      };
+      file.close()
+    }
+  }
+
+  // Link ELF64 objects into a static Linux executable (`ET_EXEC`).
+  fun link(
+    context: mutable SKStore.Context,
+    config: ElfLinkConfig = ElfLinkConfig{},
+  ): Array<UInt8> {
+    context.update();
+
+    // 1. Gather direct `.o` objects + global definitions.
+    activeIds = mutable Vector<String>[];
+    activeSet = mutable UnorderedSet<String>[];
+    objById = mutable UnorderedMap<String, ElfObject>[];
+    globalDef = mutable UnorderedMap<String, ElfDefinedSymFile>[];
+
+    addObjSyms = (obj: ElfObject) -> {
+      for ((si, sym) in obj.symbols.items()) {
+        if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+          d = ElfDefinedSymFile(obj.id, si, sym.isWeak());
+          globalDef.maybeGet(sym.name) match {
+          | None() -> globalDef.set(sym.name, d)
+          | Some(prev) ->
+            if (prev.isWeak && !d.isWeak) {
+              globalDef.set(sym.name, d)
+            } else if (!prev.isWeak && !d.isWeak && prev.objId != d.objId) {
+              linkError(
+                `duplicate strong ELF symbol '${sym.name}' in '${
+                  prev.objId
+                }' and '${d.objId}'`,
+              )
+            }
+          }
+        }
+      }
+    };
+
+    for ((key, valsIter) in this.parsed.items(context)) {
+      vals = valsIter.collect(Array);
+      if (!vals.isEmpty()) {
+        obj = vals[0].obj;
+        activeIds.push(key.value);
+        activeSet.insert(key.value);
+        objById.set(key.value, obj);
+        addObjSyms(obj)
+      }
+    };
+
+    if (activeIds.isEmpty()) linkError("no ELF input objects");
+
+    // 2. Lazy archive extraction fixpoint.
+    pendingUndefs = mutable Vector<String>[config.entry];
+    for (id in activeIds) {
+      for (sym in objById[id].symbols) {
+        if (sym.isUndefined() && !sym.name.isEmpty()) {
+          pendingUndefs.push(sym.name)
+        }
+      }
+    };
+    checkedUndefs = mutable UnorderedSet<String>[];
+    while (!pendingUndefs.isEmpty()) {
+      symName = pendingUndefs.pop();
+      if (checkedUndefs.contains(symName) || globalDef.containsKey(symName)) {
+        continue
+      };
+      checkedUndefs.insert(symName);
+      this.archiveSymIndex.maybeGet(context, SKStore.SID(symName)).each(def -> {
+        if (!activeSet.contains(def.objId)) {
+          this.archiveParsed.maybeGet(context, SKStore.SID(def.objId)).each(
+            ef -> {
+              obj = ef.obj;
+              activeIds.push(def.objId);
+              activeSet.insert(def.objId);
+              objById.set(def.objId, obj);
+              addObjSyms(obj);
+              for (sym in obj.symbols) {
+                if (sym.isUndefined() && !sym.name.isEmpty()) {
+                  pendingUndefs.push(sym.name)
+                }
+              }
+            },
+          )
+        }
+      })
+    };
+
+    objectIds = activeIds.toArray().sorted();
+    objects = objectIds.map(id -> objById[id]);
+    machine = objects[0].machine;
+    for (obj in objects) {
+      if (obj.machine != machine) {
+        linkError(`incompatible ELF machine in '${obj.id}'`)
+      }
+    };
+
+    // 3. Section reachability (`--gc-sections`) from `config.entry`.
+    liveSecs = mutable UnorderedSet<(String, Int)>[];
+    if (!config.gcSections) {
+      for (obj in objects) {
+        for (sec in obj.sections) {
+          if (sec.isAlloc() && sec.size > 0) {
+            liveSecs.insert((obj.id, sec.index))
+          }
+        }
+      }
+    } else {
+      relasBySec = mutable UnorderedMap<
+        (String, Int),
+        mutable Vector<ElfRela>,
+      >[];
+      for (obj in objects) {
+        for (rel in obj.relas) {
+          relasBySec
+            .getOrAdd((obj.id, rel.targetSecIdx), () -> mutable Vector[])
+            .push(rel)
+        }
+      };
+      q = mutable Vector<(String, Int)>[];
+      markSec = (oid: String, sidx: Int) -> {
+        if (sidx > 0 && sidx < objById[oid].sections.size()) {
+          sec = objById[oid].sections[sidx];
+          if (sec.isAlloc() && !liveSecs.contains((oid, sidx))) {
+            liveSecs.insert((oid, sidx));
+            q.push((oid, sidx))
+          }
+        }
+      };
+      globalDef.maybeGet(config.entry) match {
+      | None() -> linkError(`entry symbol '${config.entry}' not found`)
+      | Some(def) ->
+        defObj = objById[def.objId];
+        markSec(def.objId, defObj.symbols[def.symIndex].shndx)
+      };
+      while (!q.isEmpty()) {
+        (oid, sidx) = q.pop();
+        obj = objById[oid];
+        relasBySec.maybeGet((oid, sidx)).each(rels -> {
+          for (rel in rels) {
+            sym = obj.symbols[rel.symIndex];
+            if (!sym.isUndefined()) {
+              markSec(oid, sym.shndx)
+            } else {
+              globalDef.maybeGet(sym.name).each(def -> {
+                defObj = objById[def.objId];
+                markSec(def.objId, defObj.symbols[def.symIndex].shndx)
+              })
+            }
+          }
+        })
+      }
+    };
+
+    // 4. Layout 2 PT_LOAD segments (RX for code+rodata, RW for data+got+bss)
+    //    with per-section slot slack (`config.slotSlack`) so incremental edits
+    //    within a section's slack never shift any other object's addresses!
+    headerReserve = 64 + 2 * 56; // ELF64 hdr (64) + 2 Phdrs (112) = 176 B
+    rxCursor = config.baseAddr + alignUp(headerReserve, 16);
+    secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
+    secSlotMap = mutable UnorderedMap<(String, Int), Int>[];
+
+    // Pass 4a: Executable (.text) then Read-only (.rodata) in Segment 0 (RX)
+    for (wantExec in Array[true, false]) {
+      for (obj in objects) {
+        for (sec in obj.sections) {
+          if (
+            liveSecs.contains((obj.id, sec.index)) &&
+            !sec.isWritable() &&
+            sec.isExec() == wantExec
+          ) {
+            align = max(16, sec.align);
+            !rxCursor = alignUp(rxCursor, align);
+            slotSize = alignUp(max(sec.size, 1), max(16, config.slotSlack));
+            secVaddrMap.set((obj.id, sec.index), rxCursor);
+            secSlotMap.set((obj.id, sec.index), slotSize);
+            !rxCursor = rxCursor + slotSize
+          }
+        }
+      }
+    };
+    rxEnd = rxCursor;
+
+    // Pass 4b: Writable initialized (.data), GOT, and .bss in Segment 1 (RW)
+    rwStart = alignUp(rxEnd, config.pageAlign);
+    rwCursor = rwStart;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          sec.isWritable() &&
+          !sec.isNoBits()
+        ) {
+          align = max(16, sec.align);
+          !rwCursor = alignUp(rwCursor, align);
+          slotSize = alignUp(max(sec.size, 1), max(16, config.slotSlack));
+          secVaddrMap.set((obj.id, sec.index), rwCursor);
+          secSlotMap.set((obj.id, sec.index), slotSize);
+          !rwCursor = rwCursor + slotSize
+        }
+      }
+    };
+
+    // Reserve .got entries for any GOT-based relocations in live sections.
+    gotAddrStart = alignUp(rwCursor, 8);
+    gotSymbols = mutable Vector<String>[];
+    gotSlotByKey = mutable UnorderedMap<(String, Int), Int>[];
+    gotSlotByGlobal = mutable UnorderedMap<String, Int>[];
+    for (obj in objects) {
+      for (rel in obj.relas) {
+        if (
+          liveSecs.contains((obj.id, rel.targetSecIdx)) &&
+          relocUsesGot(machine, rel.relocType)
+        ) {
+          sym = obj.symbols[rel.symIndex];
+          if (sym.isLocal()) {
+            if (!gotSlotByKey.containsKey((obj.id, rel.symIndex))) {
+              slot = gotSymbols.size();
+              gotSymbols.push(`${obj.id}#${rel.symIndex}`);
+              gotSlotByKey.set((obj.id, rel.symIndex), slot)
+            }
+          } else {
+            if (!gotSlotByGlobal.containsKey(sym.name)) {
+              slot = gotSymbols.size();
+              gotSymbols.push(sym.name);
+              gotSlotByGlobal.set(sym.name, slot)
+            }
+          }
+        }
+      }
+    };
+    !rwCursor = gotAddrStart + gotSymbols.size() * 8;
+    rwFileszEnd = rwCursor;
+
+    // .bss (SHT_NOBITS) follows RW file data in memory (zero-filled by kernel).
+    bssCursor = rwFileszEnd;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          sec.isWritable() &&
+          sec.isNoBits()
+        ) {
+          align = max(16, sec.align);
+          !bssCursor = alignUp(bssCursor, align);
+          secVaddrMap.set((obj.id, sec.index), bssCursor);
+          secSlotMap.set((obj.id, sec.index), sec.size);
+          !bssCursor = bssCursor + sec.size
+        }
+      }
+    };
+    rwMemszEnd = bssCursor;
+
+    // Helper: resolve exact virtual address of symbol `(obj, symIdx)`.
+    resolveSymVaddr = (obj: ElfObject, symIdx: Int) -> {
+      sym = obj.symbols[symIdx];
+      if (!sym.isUndefined()) {
+        if (sym.shndx == kSHN_ABS) {
+          sym.value
+        } else {
+          secVaddrMap[(obj.id, sym.shndx)] + sym.value
+        }
+      } else {
+        globalDef.maybeGet(sym.name) match {
+        | Some(def) ->
+          defObj = objById[def.objId];
+          defSym = defObj.symbols[def.symIndex];
+          if (defSym.shndx == kSHN_ABS) {
+            defSym.value
+          } else {
+            secVaddrMap[(def.objId, defSym.shndx)] + defSym.value
+          }
+        | None() -> linkError(`undefined ELF symbol '${sym.name}'`)
+        }
+      }
+    };
+
+    // Populate .got table bytes (8-byte absolute target virtual addresses).
+    gotBytes = Array::mfill(gotSymbols.size() * 8, UInt8::truncate(0));
+    for (obj in objects) {
+      for (rel in obj.relas) {
+        if (
+          liveSecs.contains((obj.id, rel.targetSecIdx)) &&
+          relocUsesGot(machine, rel.relocType)
+        ) {
+          sym = obj.symbols[rel.symIndex];
+          slot = if (sym.isLocal()) {
+            gotSlotByKey[(obj.id, rel.symIndex)]
+          } else {
+            gotSlotByGlobal[sym.name]
+          };
+          targetAddr = resolveSymVaddr(obj, rel.symIndex);
+          patchU64LE(gotBytes, slot * 8, targetAddr)
+        }
+      }
+    };
+
+    // 5. Write per-object relocation plans into SKStore -> reactive `relocated`
+    //    re-patches ONLY objects whose bytes or resolved addresses changed!
+    for (obj in objects) {
+      liveMask = Array::fillBy(obj.sections.size(), si ->
+        liveSecs.contains((obj.id, si))
+      );
+      vaddrs = Array::fillBy(obj.sections.size(), si ->
+        secVaddrMap.maybeGet((obj.id, si)).default(0)
+      );
+      slotSzs = Array::fillBy(obj.sections.size(), si ->
+        secSlotMap.maybeGet((obj.id, si)).default(0)
+      );
+      patches = mutable Vector<ElfRelocPatch>[];
+      for (rel in obj.relas) {
+        if (!liveMask[rel.targetSecIdx]) continue;
+        sym = obj.symbols[rel.symIndex];
+        symAddr = if (relocUsesGot(machine, rel.relocType)) {
+          slot = if (sym.isLocal()) {
+            gotSlotByKey[(obj.id, rel.symIndex)]
+          } else {
+            gotSlotByGlobal[sym.name]
+          };
+          gotAddrStart + slot * 8
+        } else {
+          resolveSymVaddr(obj, rel.symIndex)
+        };
+        placeAddr = vaddrs[rel.targetSecIdx] + rel.offset;
+        patches.push(
+          ElfRelocPatch(
+            rel.targetSecIdx,
+            rel.offset,
+            rel.relocType,
+            symAddr,
+            rel.addend,
+            placeAddr,
+          ),
+        )
+      };
+      this.relocPlans.writeArray(
+        context,
+        SKStore.SID(obj.id),
+        Array[
+          ElfRelocPlanFile(
+            machine,
+            liveMask,
+            vaddrs,
+            slotSzs,
+            patches.toArray(),
+          ),
+        ],
+      )
+    };
+    context.update();
+
+    entryAddr = globalDef.maybeGet(config.entry) match {
+    | None() -> linkError(`entry symbol '${config.entry}' not found`)
+    | Some(def) ->
+      defObj = objById[def.objId];
+      resolveSymVaddr(defObj, def.symIndex)
+    };
+
+    // 6. Assemble static ELF64 executable image (2 PT_LOAD segments).
+    rxFileSize = rxEnd - config.baseAddr;
+    rwFileOffset = alignUp(rxFileSize, config.pageAlign);
+    rwFileSize = rwFileszEnd - rwStart;
+    rwMemSize = rwMemszEnd - rwStart;
+    totalFileSize = rwFileOffset + rwFileSize;
+
+    img = Array::mfill(totalFileSize, UInt8::truncate(0));
+
+    // Write ELF64 header (64 bytes at offset 0)
+    hdr = mutable BinWriter();
+    hdr.writeU8(0x7F);
+    hdr.writeU8(0x45);
+    hdr.writeU8(0x4C);
+    hdr.writeU8(0x46);
+    hdr.writeU8(2); // ELFCLASS64
+    hdr.writeU8(1); // ELFDATA2LSB
+    hdr.writeU8(1); // EV_CURRENT
+    hdr.writeU8(0); // ELFOSABI_NONE
+    for (_ in Range(0, 8)) hdr.writeU8(0);
+    hdr.writeU16LE(2); // ET_EXEC
+    hdr.writeU16LE(machine);
+    hdr.writeU32LE(1); // EV_CURRENT
+    hdr.writeU64LE(entryAddr);
+    hdr.writeU64LE(64); // e_phoff
+    hdr.writeU64LE(0); // e_shoff
+    hdr.writeU32LE(0); // e_flags
+    hdr.writeU16LE(64); // e_ehsize
+    hdr.writeU16LE(56); // e_phentsize
+    hdr.writeU16LE(2); // e_phnum (RX + RW)
+    hdr.writeU16LE(0); // e_shentsize
+    hdr.writeU16LE(0); // e_shnum
+    hdr.writeU16LE(0); // e_shstrndx
+
+    // Program Header 0: PT_LOAD (PF_R | PF_X = 5)
+    hdr.writeU32LE(1); // PT_LOAD
+    hdr.writeU32LE(5); // PF_R | PF_X
+    hdr.writeU64LE(0); // p_offset
+    hdr.writeU64LE(config.baseAddr); // p_vaddr
+    hdr.writeU64LE(config.baseAddr); // p_paddr
+    hdr.writeU64LE(rxFileSize); // p_filesz
+    hdr.writeU64LE(rxFileSize); // p_memsz
+    hdr.writeU64LE(config.pageAlign); // p_align
+
+    // Program Header 1: PT_LOAD (PF_R | PF_W = 6)
+    hdr.writeU32LE(1); // PT_LOAD
+    hdr.writeU32LE(6); // PF_R | PF_W
+    hdr.writeU64LE(rwFileOffset); // p_offset
+    hdr.writeU64LE(rwStart); // p_vaddr
+    hdr.writeU64LE(rwStart); // p_paddr
+    hdr.writeU64LE(rwFileSize); // p_filesz
+    hdr.writeU64LE(rwMemSize); // p_memsz
+    hdr.writeU64LE(config.pageAlign); // p_align
+
+    hdrArr = hdr.toArray();
+    for ((i, b) in hdrArr.items()) img![i] = b;
+
+    // Blit pre-relocated sections from SKStore into the image!
+    for (id in objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      for (sec in ro.sections) {
+        (_, vaddr, _, _, isWritable, isNoBits, rawBytes) = sec;
+        if (isNoBits || rawBytes.isEmpty()) continue;
+        fileOff = if (isWritable) {
+          rwFileOffset + (vaddr - rwStart)
+        } else {
+          vaddr - config.baseAddr
+        };
+        for ((bi, b) in rawBytes.items()) img![fileOff + bi] = b
+      }
+    };
+
+    // Blit .got
+    gotFileOff = rwFileOffset + (gotAddrStart - rwStart);
+    for ((bi, b) in gotBytes.items()) img![gotFileOff + bi] = b;
+
+    img.chill()
+  }
+}
+
+module end;

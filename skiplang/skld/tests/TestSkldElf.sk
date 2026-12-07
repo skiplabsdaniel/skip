@@ -1,0 +1,218 @@
+/*****************************************************************************/
+/* End-to-end native Linux ELF64 (aarch64 + x86_64) tests for skld. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SkldTest;
+
+@test
+fun testElf64Aarch64NativeExecutableIncrementalSlackAndArchive(): void {
+  tmpDir = `/tmp/opencode/skld-elf-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. math.c: mutable .data, .bss, function pointer table, and dead function (--gc-sections!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int dead_external_sym(void);\n" +
+      "int factor = 3;\n" +
+      "int bss_acc;\n" +
+      "int compute(int x) { bss_acc += x; return x * factor + bss_acc; }\n" +
+      "int dead_fn(void) { return dead_external_sym(); }\n",
+  );
+
+  // 2. msg.c (packed in static archive libmsg.a with a dead member!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/msg.c`,
+    "const char banner[] = \"SKLD-ELF64-OK\\n\";\n" +
+      "const char* get_banner(void) { return banner; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/msg_dead.c`,
+    "extern int never_exists(void);\n" +
+      "int unused_archive_fn(void) { return never_exists(); }\n",
+  );
+
+  // 3. start.c: freestanding Linux aarch64 `_start` using raw `write(1, ...)` & `exit(code)` syscalls!
+  FileSystem.writeTextFile(
+    `${tmpDir}/start.c`,
+    "extern int compute(int x);\n" +
+      "extern const char* get_banner(void);\n" +
+      "typedef int (*fn_t)(int);\n" +
+      "fn_t dispatch_ptr = compute;\n" +
+      "static inline long sys_write(int fd, const char* buf, long len) {\n" +
+      "  register long x0 __asm__(\"x0\") = fd;\n" +
+      "  register long x1 __asm__(\"x1\") = (long)buf;\n" +
+      "  register long x2 __asm__(\"x2\") = len;\n" +
+      "  register long x8 __asm__(\"x8\") = 64;\n" +
+      "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n" +
+      "  return x0;\n" +
+      "}\n" +
+      "static inline void sys_exit(int code) {\n" +
+      "  register long x0 __asm__(\"x0\") = code;\n" +
+      "  register long x8 __asm__(\"x8\") = 93;\n" +
+      "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n" +
+      "  __builtin_unreachable();\n" +
+      "}\n" +
+      "void _start(void) {\n" +
+      "  const char* s = get_banner();\n" +
+      "  sys_write(1, s, 14);\n" +
+      "  int r = dispatch_ptr(10);\n" +
+      "  sys_exit(r);\n" +
+      "}\n",
+  );
+
+  for (name in Array["math", "msg", "msg_dead", "start"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=aarch64-unknown-linux-gnu",
+        "-O2",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-PIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libmsg.a`,
+      `${tmpDir}/msg.o`,
+      `${tmpDir}/msg_dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.ElfLinker::create(context);
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  linker.putObject(context, "start.o", Skld.readFileBytes(`${tmpDir}/start.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libmsg.a`, false);
+
+  elf1 = linker.link(context);
+  Skld.writeFileBytes(`${tmpDir}/prog1`, elf1);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/prog1`]);
+
+  // Execute the REAL Linux aarch64 ELF64 binary natively on this host!
+  // compute(10) = 10 * 3 + 10 = 40!
+  p1 = System.subprocess(Array[`${tmpDir}/prog1`]).fromSuccess();
+  T.expectEq("SKLD-ELF64-OK\n", p1.stdout);
+  T.expectEq(40, p1.exitcode());
+
+  // Incremental edit: change ONLY math.c (`compute(x)` adds +5 -> 45),
+  // leaving `start.o` and `libmsg.a` completely untouched!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int dead_external_sym(void);\n" +
+      "int factor = 3;\n" +
+      "int bss_acc;\n" +
+      "int compute(int x) { bss_acc += x; return x * factor + bss_acc + 5; }\n" +
+      "int dead_fn(void) { return dead_external_sym(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=aarch64-unknown-linux-gnu",
+      "-O2",
+      "-ffreestanding",
+      "-fno-pie",
+      "-fno-PIC",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-c",
+      `${tmpDir}/math.c`,
+      "-o",
+      `${tmpDir}/math.o`,
+    ],
+  );
+
+  tEdit = context.getTick();
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  elf2 = linker.link(context);
+
+  // Verify O(|edit|) incrementality WITH SLACK:
+  // ONLY "math.o" was re-parsed AND ONLY "math.o" was re-relocated!
+  // (`start.o` and `msg.o` addresses never shifted because `math.o` stayed within its slot!)
+  linker.parsedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on parsed")
+  };
+  linker.relocatedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on relocated")
+  };
+
+  Skld.writeFileBytes(`${tmpDir}/prog2`, elf2);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/prog2`]);
+  p2 = System.subprocess(Array[`${tmpDir}/prog2`]).fromSuccess();
+  T.expectEq("SKLD-ELF64-OK\n", p2.stdout);
+  T.expectEq(45, p2.exitcode());
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64X86_64CrossLink(): void {
+  tmpDir = `/tmp/opencode/skld-x64-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/helper.c`,
+    "int gval = 99;\nint add_g(int x) { return x + gval; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/entry.c`,
+    "extern int add_g(int x);\nvoid _start(void) { volatile int r = add_g(1); (void)r; }\n",
+  );
+
+  for (name in Array["helper", "entry"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=x86_64-unknown-linux-gnu",
+        "-O2",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-PIC",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.ElfLinker::create(context);
+  linker.putObject(
+    context,
+    "helper.o",
+    Skld.readFileBytes(`${tmpDir}/helper.o`),
+  );
+  linker.putObject(context, "entry.o", Skld.readFileBytes(`${tmpDir}/entry.o`));
+  elf = linker.link(context);
+
+  // Verify ELF64 magic, ET_EXEC (2), EM_X86_64 (62), and valid entry vaddr >= 0x400000!
+  r = Skld.BinReader::create(elf);
+  T.expectEq(0x464C457F, r.readU32LE());
+  r.skip(12);
+  T.expectEq(2, r.readU16LE()); // ET_EXEC
+  T.expectEq(Skld.kEM_X86_64, r.readU16LE());
+  _ = r.readU32LE();
+  entryVaddr = r.readU64LE();
+  T.expectTrue(entryVaddr >= 0x400000);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

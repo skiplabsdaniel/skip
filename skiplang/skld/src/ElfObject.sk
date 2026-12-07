@@ -1,0 +1,263 @@
+/*****************************************************************************/
+/* ELF64 relocatable object (`.o`) parser (aarch64 & x86_64 little-endian). */
+/*****************************************************************************/
+
+module Skld;
+
+// ELF machine architectures
+const kEM_X86_64: Int = 62;
+const kEM_AARCH64: Int = 183;
+
+// ELF section types
+const kSHT_NULL: Int = 0;
+const kSHT_PROGBITS: Int = 1;
+const kSHT_SYMTAB: Int = 2;
+const kSHT_STRTAB: Int = 3;
+const kSHT_RELA: Int = 4;
+const kSHT_NOBITS: Int = 8;
+
+// ELF section flags
+const kSHF_WRITE: Int = 0x1;
+const kSHF_ALLOC: Int = 0x2;
+const kSHF_EXECINSTR: Int = 0x4;
+
+// ELF symbol bindings & special section indices
+const kSTB_LOCAL: Int = 0;
+const kSTB_GLOBAL: Int = 1;
+const kSTB_WEAK: Int = 2;
+const kSHN_UNDEF: Int = 0;
+const kSHN_ABS: Int = 0xFFF1;
+const kSHN_COMMON: Int = 0xFFF2;
+
+// x86_64 relocations
+const kR_X86_64_NONE: Int = 0;
+const kR_X86_64_64: Int = 1;
+const kR_X86_64_PC32: Int = 2;
+const kR_X86_64_PLT32: Int = 4;
+const kR_X86_64_GOTPCREL: Int = 9;
+const kR_X86_64_32: Int = 10;
+const kR_X86_64_32S: Int = 11;
+const kR_X86_64_GOTPCRELX: Int = 41;
+const kR_X86_64_REX_GOTPCRELX: Int = 42;
+
+// aarch64 relocations
+const kR_AARCH64_NONE: Int = 0;
+const kR_AARCH64_ABS64: Int = 257;
+const kR_AARCH64_ABS32: Int = 258;
+const kR_AARCH64_PREL64: Int = 260;
+const kR_AARCH64_PREL32: Int = 261;
+const kR_AARCH64_ADR_PREL_LO21: Int = 274;
+const kR_AARCH64_ADR_PREL_PG_HI21: Int = 275;
+const kR_AARCH64_ADD_ABS_LO12_NC: Int = 277;
+const kR_AARCH64_LDST8_ABS_LO12_NC: Int = 278;
+const kR_AARCH64_JUMP26: Int = 282;
+const kR_AARCH64_CALL26: Int = 283;
+const kR_AARCH64_LDST16_ABS_LO12_NC: Int = 284;
+const kR_AARCH64_LDST32_ABS_LO12_NC: Int = 285;
+const kR_AARCH64_LDST64_ABS_LO12_NC: Int = 286;
+const kR_AARCH64_LDST128_ABS_LO12_NC: Int = 299;
+const kR_AARCH64_ADR_GOT_PAGE: Int = 311;
+const kR_AARCH64_LD64_GOT_LO12_NC: Int = 312;
+
+class ElfSection(
+  index: Int,
+  name: String,
+  shType: Int,
+  flags: Int,
+  align: Int,
+  size: Int,
+  bytes: Array<UInt8>, // empty for SHT_NOBITS (.bss)
+) {
+  fun isAlloc(): Bool {
+    this.flags.and(kSHF_ALLOC) != 0
+  }
+
+  fun isExec(): Bool {
+    this.flags.and(kSHF_EXECINSTR) != 0
+  }
+
+  fun isWritable(): Bool {
+    this.flags.and(kSHF_WRITE) != 0
+  }
+
+  fun isNoBits(): Bool {
+    this.shType == kSHT_NOBITS
+  }
+}
+
+class ElfSym(
+  name: String,
+  bind: Int,
+  symType: Int,
+  shndx: Int,
+  value: Int,
+  size: Int,
+) {
+  fun isUndefined(): Bool {
+    this.shndx == kSHN_UNDEF
+  }
+
+  fun isLocal(): Bool {
+    this.bind == kSTB_LOCAL
+  }
+
+  fun isWeak(): Bool {
+    this.bind == kSTB_WEAK
+  }
+}
+
+class ElfRela(
+  targetSecIdx: Int,
+  offset: Int,
+  symIndex: Int,
+  relocType: Int,
+  addend: Int,
+)
+
+class ElfObject(
+  id: String,
+  machine: Int,
+  sections: Array<ElfSection>,
+  symbols: Array<ElfSym>,
+  relas: Array<ElfRela>,
+)
+
+private fun readCStr(bytes: Array<UInt8>, start: Int): String {
+  if (start < 0 || start >= bytes.size()) return "";
+  end = start;
+  while (end < bytes.size() && bytes[end].toInt() != 0) !end = end + 1;
+  String::fromUtf8(bytes.slice(start, end))
+}
+
+fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
+  if (bytes.size() < 64) {
+    linkError(`ELF object '${id}' too small (${bytes.size()} bytes)`)
+  };
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46
+  ) {
+    linkError(`object '${id}' is not an ELF file`)
+  };
+  if (bytes[4].toInt() != 2 || bytes[5].toInt() != 1) {
+    linkError(`object '${id}' must be ELF64 little-endian`)
+  };
+
+  r = BinReader::create(bytes, 16, 64);
+  eType = r.readU16LE();
+  if (eType != 1) {
+    linkError(`ELF object '${id}' is not relocatable (e_type=${eType})`)
+  };
+  machine = r.readU16LE();
+  _eVersion = r.readU32LE();
+  _eEntry = r.readU64LE();
+  _ePhoff = r.readU64LE();
+  eShoff = r.readU64LE();
+  _eFlags = r.readU32LE();
+  _eEhsize = r.readU16LE();
+  _ePhentsize = r.readU16LE();
+  _ePhnum = r.readU16LE();
+  eShentsize = r.readU16LE();
+  eShnum = r.readU16LE();
+  eShstrndx = r.readU16LE();
+
+  // Read raw section header tuples:
+  // (shNameOff, shType, shFlags, shOffset, shSize, shLink, shInfo, shAlign, shEntsize)
+  rawShdrs = Array::fillBy(eShnum, i -> {
+    sr = BinReader::create(bytes, eShoff + i * eShentsize);
+    shName = sr.readU32LE();
+    shType = sr.readU32LE();
+    shFlags = sr.readU64LE();
+    _shAddr = sr.readU64LE();
+    shOffset = sr.readU64LE();
+    shSize = sr.readU64LE();
+    shLink = sr.readU32LE();
+    shInfo = sr.readU32LE();
+    shAlign = sr.readU64LE();
+    shEntsize = sr.readU64LE();
+    (
+      shName,
+      shType,
+      shFlags,
+      shOffset,
+      shSize,
+      shLink,
+      shInfo,
+      shAlign,
+      shEntsize,
+    )
+  });
+
+  shstrOff = if (eShstrndx < eShnum) rawShdrs[eShstrndx].i3 else 0;
+  shstrSize = if (eShstrndx < eShnum) rawShdrs[eShstrndx].i4 else 0;
+  shstrBytes = bytes.slice(shstrOff, shstrOff + shstrSize);
+
+  sections = Array::fillBy(eShnum, i -> {
+    (shName, shType, shFlags, shOffset, shSize, _, _, shAlign, _) = rawShdrs[i];
+    sName = readCStr(shstrBytes, shName);
+    secBytes = if (
+      shType == kSHT_NOBITS ||
+      shType == kSHT_NULL ||
+      shSize == 0
+    ) {
+      Array<UInt8>[]
+    } else {
+      bytes.slice(shOffset, shOffset + shSize)
+    };
+    ElfSection(i, sName, shType, shFlags, max(1, shAlign), shSize, secBytes)
+  });
+
+  // Parse symbol table (`SHT_SYMTAB`) and relocations (`SHT_RELA`).
+  symbols = mutable Vector<ElfSym>[];
+  relas = mutable Vector<ElfRela>[];
+
+  for ((si, sh) in rawShdrs.items()) {
+    (_, shType, _, shOffset, shSize, shLink, shInfo, _, shEntsize) = sh;
+    if (shType == kSHT_SYMTAB) {
+      strOff = rawShdrs[shLink].i3;
+      strSize = rawShdrs[shLink].i4;
+      strBytes = bytes.slice(strOff, strOff + strSize);
+      entSz = if (shEntsize > 0) shEntsize else 24;
+      count = shSize / entSz;
+      for (k in Range(0, count)) {
+        sr = BinReader::create(bytes, shOffset + k * entSz);
+        stName = sr.readU32LE();
+        stInfo = sr.readU8();
+        _stOther = sr.readU8();
+        stShndx = sr.readU16LE();
+        stValue = sr.readU64LE();
+        stSize = sr.readU64LE();
+        symbols.push(
+          ElfSym(
+            readCStr(strBytes, stName),
+            stInfo.ushr(4),
+            stInfo.and(0xF),
+            stShndx,
+            stValue,
+            stSize,
+          ),
+        )
+      }
+    } else if (shType == kSHT_RELA) {
+      entSz = if (shEntsize > 0) shEntsize else 24;
+      count = shSize / entSz;
+      targetSecIdx = shInfo;
+      for (k in Range(0, count)) {
+        sr = BinReader::create(bytes, shOffset + k * entSz);
+        rOffset = sr.readU64LE();
+        rInfo = sr.readU64LE();
+        rAddend = sr.readU64LE();
+        rSym = rInfo.ushr(32);
+        rType = rInfo.and(0xFFFFFFFF);
+        relas.push(ElfRela(targetSecIdx, rOffset, rSym, rType, rAddend))
+      }
+    };
+    _ = si
+  };
+
+  ElfObject(id, machine, sections, symbols.toArray(), relas.toArray())
+}
+
+module end;
