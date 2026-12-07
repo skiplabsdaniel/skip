@@ -1,0 +1,235 @@
+/*****************************************************************************/
+/* Wasm32 binary LEB128 / SLEB128 reader, writer, and fixed-width patchers. */
+/*****************************************************************************/
+
+module Skld;
+
+class LinkError(msg: String) extends Exception {
+  fun getMessage(): String {
+    `skld: ${this.msg}`
+  }
+}
+
+fun linkError<T>(msg: String): T {
+  throw LinkError(msg)
+}
+
+mutable class BinReader(
+  bytes: Array<UInt8>,
+  mutable pos: Int = 0,
+  endPos: Int = -1,
+) {
+  static fun create(
+    bytes: Array<UInt8>,
+    start: Int = 0,
+    end: Int = -1,
+  ): mutable BinReader {
+    limit = if (end < 0 || end > bytes.size()) bytes.size() else end;
+    mutable BinReader(bytes, start, limit)
+  }
+
+  readonly fun limit(): Int {
+    if (this.endPos < 0) this.bytes.size() else this.endPos
+  }
+
+  readonly fun remaining(): Int {
+    this.limit() - this.pos
+  }
+
+  readonly fun eof(): Bool {
+    this.pos >= this.limit()
+  }
+
+  mutable fun readU8(): Int {
+    if (this.pos >= this.limit()) {
+      linkError(`unexpected EOF at offset ${this.pos}`)
+    };
+    b = this.bytes[this.pos].toInt();
+    this.!pos = this.pos + 1;
+    b
+  }
+
+  mutable fun readU32LE(): Int {
+    b0 = this.readU8();
+    b1 = this.readU8();
+    b2 = this.readU8();
+    b3 = this.readU8();
+    b0.or(b1.shl(8)).or(b2.shl(16)).or(b3.shl(24))
+  }
+
+  mutable fun readUleb(): Int {
+    result = 0;
+    shift = 0;
+    loop {
+      b = this.readU8();
+      !result = result.or(b.and(0x7F).shl(shift));
+      if (b.and(0x80) == 0) break result;
+      !shift = shift + 7;
+      if (shift > 63) linkError("ULEB128 overflow")
+    }
+  }
+
+  mutable fun readSleb(): Int {
+    result = 0;
+    shift = 0;
+    loop {
+      b = this.readU8();
+      !result = result.or(b.and(0x7F).shl(shift));
+      !shift = shift + 7;
+      if (b.and(0x80) == 0) {
+        if (shift < 64 && b.and(0x40) != 0) {
+          !result = result.or((-1).shl(shift))
+        };
+        break result
+      };
+      if (shift > 63) linkError("SLEB128 overflow")
+    }
+  }
+
+  mutable fun readBytes(n: Int): Array<UInt8> {
+    if (n < 0 || this.pos + n > this.limit()) {
+      linkError(`cannot read ${n} bytes at offset ${this.pos}`)
+    };
+    start = this.pos;
+    this.!pos = start + n;
+    this.bytes.slice(start, start + n)
+  }
+
+  mutable fun readString(): String {
+    len = this.readUleb();
+    raw = this.readBytes(len);
+    String::fromUtf8(raw)
+  }
+
+  mutable fun skip(n: Int): void {
+    if (n < 0 || this.pos + n > this.limit()) {
+      linkError(`cannot skip ${n} bytes at offset ${this.pos}`)
+    };
+    this.!pos = this.pos + n
+  }
+}
+
+mutable class BinWriter(private buf: mutable Vector<UInt8> = mutable Vector[]) {
+  readonly fun size(): Int {
+    this.buf.size()
+  }
+
+  mutable fun writeU8(v: Int): void {
+    this.buf.push(UInt8::truncate(v))
+  }
+
+  mutable fun writeU32LE(v: Int): void {
+    this.writeU8(v.and(0xFF));
+    this.writeU8(v.ushr(8).and(0xFF));
+    this.writeU8(v.ushr(16).and(0xFF));
+    this.writeU8(v.ushr(24).and(0xFF));
+  }
+
+  mutable fun writeUleb(val: Int): void {
+    v = val;
+    loop {
+      byte = v.and(0x7F);
+      !v = v.ushr(7);
+      if (v != 0) {
+        this.writeU8(byte.or(0x80))
+      } else {
+        this.writeU8(byte);
+        break void
+      }
+    }
+  }
+
+  mutable fun writeSleb(val: Int): void {
+    v = val;
+    loop {
+      byte = v.and(0x7F);
+      !v = v.shr(7);
+      done =
+        (v == 0 && byte.and(0x40) == 0) ||
+        (v == -1 && byte.and(0x40) != 0);
+      if (done) {
+        this.writeU8(byte);
+        break void
+      } else {
+        this.writeU8(byte.or(0x80))
+      }
+    }
+  }
+
+  mutable fun writeBytes(data: readonly Array<UInt8>): void {
+    for (b in data) this.buf.push(b)
+  }
+
+  mutable fun writeString(s: String): void {
+    utf8 = s.utf8();
+    this.writeUleb(utf8.size());
+    for (b in utf8) this.buf.push(b)
+  }
+
+  mutable fun writeSection(sectionId: Int, payload: Array<UInt8>): void {
+    this.writeU8(sectionId);
+    this.writeUleb(payload.size());
+    this.writeBytes(payload);
+  }
+
+  readonly fun toArray(): Array<UInt8> {
+    this.buf.toArray()
+  }
+}
+
+// Patch a 5-byte padded unsigned LEB128 value in place (standard Wasm reloc slot).
+fun patchUleb5(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  v = value;
+  for (i in Range(0, 4)) {
+    buf![offset + i] = UInt8::truncate(v.and(0x7F).or(0x80));
+    !v = v.ushr(7);
+  };
+  buf![offset + 4] = UInt8::truncate(v.and(0x7F));
+}
+
+// Patch a 5-byte padded signed LEB128 value in place (standard Wasm reloc slot).
+fun patchSleb5(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  v = value;
+  for (i in Range(0, 4)) {
+    buf![offset + i] = UInt8::truncate(v.and(0x7F).or(0x80));
+    !v = v.shr(7);
+  };
+  buf![offset + 4] = UInt8::truncate(v.and(0x7F));
+}
+
+// Patch a 4-byte little-endian i32 value in place.
+fun patchU32LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  buf![offset + 0] = UInt8::truncate(value.and(0xFF));
+  buf![offset + 1] = UInt8::truncate(value.ushr(8).and(0xFF));
+  buf![offset + 2] = UInt8::truncate(value.ushr(16).and(0xFF));
+  buf![offset + 3] = UInt8::truncate(value.ushr(24).and(0xFF));
+}
+
+fun readFileBytes(path: String): Array<UInt8> {
+  file = IO.File::open(path, IO.OpenOptions{read => true});
+  vec = mutable Vector<UInt8>[];
+  file.read_to_end(vec) match {
+  | Success _ -> void
+  | Failure(err) ->
+    file.close();
+    linkError(`failed reading '${path}': ${err}`)
+  };
+  file.close();
+  vec.toArray()
+}
+
+fun writeFileBytes(path: String, bytes: Array<UInt8>): void {
+  file = IO.File::open(
+    path,
+    IO.OpenOptions{write => true, create => true, truncate => true},
+  );
+  file.write_all(bytes.bytes()) match {
+  | Success _ -> void
+  | Failure(err) ->
+    file.close();
+    linkError(`failed writing '${path}': ${err}`)
+  };
+  file.close()
+}
+
+module end;

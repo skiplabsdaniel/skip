@@ -1,0 +1,174 @@
+/*****************************************************************************/
+/* Unit & end-to-end tests for skld (Wasm32 incremental linker on SKStore). */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SkldTest;
+
+@test
+fun testLeb128AndPatchers(): void {
+  w = mutable Skld.BinWriter();
+  w.writeUleb(0);
+  w.writeUleb(127);
+  w.writeUleb(128);
+  w.writeUleb(65536);
+  w.writeSleb(-1);
+  w.writeSleb(-12345);
+  w.writeSleb(12345);
+  w.writeU32LE(0x12345678);
+
+  r = Skld.BinReader::create(w.toArray());
+  T.expectEq(0, r.readUleb());
+  T.expectEq(127, r.readUleb());
+  T.expectEq(128, r.readUleb());
+  T.expectEq(65536, r.readUleb());
+  T.expectEq(-1, r.readSleb());
+  T.expectEq(-12345, r.readSleb());
+  T.expectEq(12345, r.readSleb());
+  T.expectEq(0x12345678, r.readU32LE());
+
+  // 5-byte padded ULEB / SLEB patchers
+  buf = Array::mfill(5, UInt8::truncate(0));
+  Skld.patchUleb5(buf, 0, 70000);
+  T.expectEq(70000, Skld.BinReader::create(buf.chill()).readUleb());
+
+  Skld.patchSleb5(buf, 0, -4242);
+  T.expectEq(-4242, Skld.BinReader::create(buf.chill()).readSleb());
+}
+
+private fun runCmd(cmd: Array<String>): String {
+  p = System.subprocess(cmd).fromSuccess();
+  if (!p.success()) {
+    invariant_violation(`command failed: ${cmd.join(" ")}\n${p.stderr}`)
+  };
+  p.stdout.trim()
+}
+
+@test
+fun testIncrementalWasmLinkArchiveAndNodeExecution(): void {
+  tmpDir = `/tmp/opencode/skld-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int host_bonus(int x);\n" +
+      "int multiplier = 3;\n" +
+      "int compute_scale(int x) { return x * multiplier + host_bonus(x); }\n" +
+      "int square(int x) { return x * x; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dispatch.c`,
+    "extern int compute_scale(int x);\n" +
+      "extern int square(int x);\n" +
+      "typedef int (*op_fn)(int);\n" +
+      "op_fn ops[2] = { compute_scale, square };\n" +
+      "const char msg[] = \"hello-skld\";\n" +
+      "const char* msg_ptr = msg;\n" +
+      "int run_op(int which, int x) { return ops[which](x); }\n" +
+      "int msg_first_char(void) { return (int)msg_ptr[0]; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "extern int run_op(int which, int x);\n" +
+      "extern int msg_first_char(void);\n" +
+      "extern int multiplier;\n" +
+      "int entry(int x) {\n" +
+      "  int a = run_op(0, x);\n" +
+      "  int b = run_op(1, x);\n" +
+      "  multiplier = 4;\n" +
+      "  int c = run_op(0, x);\n" +
+      "  return a + b + c + msg_first_char();\n" +
+      "}\n",
+  );
+
+  for (name in Array["math", "dispatch", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  // Pack dispatch.o into a static archive libdispatch.a to test ARParser support!
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libdispatch.a`, `${tmpDir}/dispatch.o`],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.WasmLinker::create(context);
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libdispatch.a`);
+  linker.putObject(context, "main.o", Skld.readFileBytes(`${tmpDir}/main.o`));
+
+  wasm1 = linker.link(context);
+  Skld.writeFileBytes(`${tmpDir}/out1.wasm`, wasm1);
+
+  out1 = runCmd(
+    Array[
+      "node",
+      "-e",
+      `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out1.wasm'));const i=new WebAssembly.Instance(m,{env:{host_bonus:(x)=>x+10}});console.log(i.exports.entry(5));`,
+    ],
+  );
+  T.expectEq("194", out1);
+
+  // Incremental edit: modify ONLY math.c (square returns x*x + 1000), keep
+  // main.o and libdispatch.a completely untouched!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int host_bonus(int x);\n" +
+      "int multiplier = 3;\n" +
+      "int compute_scale(int x) { return x * multiplier + host_bonus(x); }\n" +
+      "int square(int x) { return x * x + 1000; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/math.c`,
+      "-o",
+      `${tmpDir}/math.o`,
+    ],
+  );
+
+  tEdit = context.getTick();
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  wasm2 = linker.link(context);
+
+  // Verify O(|delta|) incrementality via FeedDir:
+  // ONLY "math.o" was re-parsed AND ONLY "math.o" was re-relocated!
+  linker.parsedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on parsed")
+  };
+  linker.relocatedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on relocated")
+  };
+
+  Skld.writeFileBytes(`${tmpDir}/out2.wasm`, wasm2);
+  out2 = runCmd(
+    Array[
+      "node",
+      "-e",
+      `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out2.wasm'));const i=new WebAssembly.Instance(m,{env:{host_bonus:(x)=>x+10}});console.log(i.exports.entry(5));`,
+    ],
+  );
+  // 194 + 1000 = 1194!
+  T.expectEq("1194", out2);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

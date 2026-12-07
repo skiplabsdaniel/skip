@@ -1,0 +1,15 @@
+[package]
+name = "skld"
+version = "0.1.0"
+
+[[bin]]
+name = "skld"
+main = "Skld.main"
+
+[dependencies]
+std = { path = "../prelude" }
+arparser = { path = "../arparser" }
+cli = { path = "../cli" }
+
+[dev-dependencies]
+sktest = { path = "../sktest" }

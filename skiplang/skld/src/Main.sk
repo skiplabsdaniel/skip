@@ -1,0 +1,60 @@
+/*****************************************************************************/
+/* skld CLI entrypoint (Wasm32 incremental linker). */
+/*****************************************************************************/
+
+module Skld;
+
+fun main(): void {
+  args = Environ.args().collect(Array).drop(1);
+  outPath = "a.wasm";
+  exportAll = false;
+  exports = mutable Vector<String>[];
+  inputs = mutable Vector<String>[];
+  i = 0;
+  while (i < args.size()) {
+    a = args[i];
+    if (a == "-o" && i + 1 < args.size()) {
+      !outPath = args[i + 1];
+      !i = i + 2
+    } else if (a == "--export-all") {
+      !exportAll = true;
+      !i = i + 1
+    } else if (a == "--export" && i + 1 < args.size()) {
+      exports.push(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--export=")) {
+      exports.push(a.stripPrefix("--export="));
+      !i = i + 1
+    } else if (!a.startsWith("-")) {
+      inputs.push(a);
+      !i = i + 1
+    } else {
+      !i = i + 1
+    }
+  };
+  if (inputs.isEmpty()) {
+    print_error(
+      "Usage: skld -o <out.wasm> [--export-all] [--export <sym>] <obj.o>...",
+    );
+    skipExit(1)
+  };
+  context = SKStore.Context::mcreate{};
+  linker = WasmLinker::create(context);
+  for (path in inputs) {
+    if (path.endsWith(".a") || path.endsWith(".sklib")) {
+      linker.putArchiveFile(context, path)
+    } else {
+      linker.putObject(context, path, readFileBytes(path))
+    }
+  };
+  wasm = linker.link(
+    context,
+    LinkConfig{
+      exportAll => exportAll || exports.isEmpty(),
+      exports => exports.toArray(),
+    },
+  );
+  writeFileBytes(outPath, wasm);
+}
+
+module end;
