@@ -366,9 +366,23 @@ class TLazyDir{
               | _ -> void
               };
               !dir.data = dir.data.remove(key);
-              shouldRecompute =
-                oldValue is Some(LDefined _) ||
-                (dir.storage == DSTransientHashed() && oldDigest.isSome());
+              shouldRecompute = if (oldValue is Some(LDefined _)) {
+                true
+              } else if (
+                dir.storage == DSTransientHashed() &&
+                oldDigest.isSome()
+              ) {
+                if (ctx.hasReaders(Path::create(dir.dirName, key))) {
+                  true
+                } else {
+                  // No downstream readers remain: retire stale digest instead
+                  // of recomputing an unused LRemoved entry forever.
+                  !dir.digests = dir.digests.remove(key);
+                  false
+                }
+              } else {
+                false
+              };
               changed = if (shouldRecompute) {
                 // Eagerly recompute and compare. Skip when the old value was
                 // LRemoved (GC'd) without a digest — no point recomputing an
@@ -395,8 +409,13 @@ class TLazyDir{
                 | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
                   !equalFileArrays(old, new_)
                 | (_, Some(prevDigest), LDefined(new_, _)) ->
-                  nextDigest = canonicalBlake3(new_);
-                  !dir.digests = dir.digests.set(key, nextDigest);
+                  nextDigest = dir.digests.maybeGet(key) match {
+                  | Some(d) -> d
+                  | None() ->
+                    d = canonicalBlake3(new_);
+                    !dir.digests = dir.digests.set(key, d);
+                    d
+                  };
                   nextDigest != prevDigest
                 | (Some(LDefined _), _, LAbsent())
                 | (_, Some _, LAbsent())
@@ -609,16 +628,29 @@ class TLazyDir{
       if (context.debugMode) {
         print_string(`REUSING: ${dirName}`);
       };
-      oldBytes = context
-        .unsafeMaybeGetLazyDir(dirName)
-        .map(d -> d.totalEntryBytes())
-        .default(0);
-      newBytes = if (ldir.isCollect()) ldir.totalEntryBytes() else 0;
-      if (newBytes != oldBytes) {
-        context.adjustLazyCachedBytes(newBytes - oldBytes)
-      };
-      context.setDir(ldir);
-      ldir
+      if (context.getLazyByteBudget().isSome()) {
+        oldBytes = context
+          .unsafeMaybeGetLazyDir(dirName)
+          .map(d -> d.totalEntryBytes())
+          .default(0);
+        (reused, newBytes) = if (ldir.isCollect()) {
+          if (ldir.totalEntryBytes() == 0) {
+            ldir.recomputeEntryBytes()
+          } else {
+            (ldir, ldir.totalEntryBytes())
+          }
+        } else {
+          (ldir, 0)
+        };
+        if (newBytes != oldBytes) {
+          context.adjustLazyCachedBytes(newBytes - oldBytes)
+        };
+        context.setDir(reused);
+        reused
+      } else {
+        context.setDir(ldir);
+        ldir
+      }
     | _ ->
       context.unsafeMaybeGetLazyDir(dirName).each(oldDir -> {
         oldBytes = oldDir.totalEntryBytes();

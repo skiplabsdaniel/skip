@@ -100,8 +100,10 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
       } catch (const skip::SkipException& error) {
         // Preserve a Skip exception even if allocation while constructing the
         // normal outcome caused it to escape the Skip-side catch boundary.
-        throw skip::SkipException(
-            SKIP_transfer_Obstack(worker.arena, error.m_skipException));
+        void* transferred_exn =
+            SKIP_transfer_Obstack(worker.arena, error.m_skipException);
+        SKIP_gc_set_exn_root(transferred_exn);
+        throw skip::SkipException(transferred_exn);
       }
     }
   }

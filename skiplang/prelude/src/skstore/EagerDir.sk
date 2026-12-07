@@ -2232,11 +2232,10 @@ base class EagerDir protected {
       for (parentName => parentArr in this.parents) {
         parent = context.unsafeGetEagerDir(parentName);
         beforeParent = out.size();
-        parentKeys = parent.keys();
-        // Only probe the parent with `key` directly when parent keys share the
-        // same dynamic Key class (avoiding cross-type `Key.compare` violations).
-        sameKeyClass = parentKeys
-          .min()
+        // Probe a single sample key from `parent` in O(1) to verify dynamic Key
+        // class compatibility without calling O(N log N) `parent.keys()`.
+        sameKeyClass = parent
+          .sampleKey()
           .map(pk -> pk.getClassName() == keyCls)
           .default(false);
         if (sameKeyClass) {
@@ -2269,7 +2268,7 @@ base class EagerDir protected {
         // Fallback for non-key-preserving mappers if fast path produced nothing
         // for this parent.
         if (out.size() == beforeParent) {
-          for (pk in parentKeys) {
+          for (pk in parent.keys()) {
             if (!sameKeyClass || pk != key) {
               vals = parent.getArrayOrRecomputeRaw(context, pk);
               if (!vals.isEmpty()) {
@@ -2656,10 +2655,20 @@ base class EagerDir protected {
     };
   }
 
+  fun sampleKey(): ?Key {
+    if (this.fixedData.data.size() > 0) {
+      return Some(this.fixedData.data.getKey(0))
+    };
+    for (k => _ in this.data) {
+      return Some(k)
+    };
+    this.purgedKeys.min()
+  }
+
   fun keys(): SortedSet<Key> {
     fixedData = this.fixedData.data;
     current = 0;
-    keys = SortedSet[];
+    keys = if (this.purged) this.purgedKeys else SortedSet[];
     for (newKey => newValues in this.data) {
       while (current < fixedData.size() && fixedData[current].key < newKey) {
         row = fixedData[current];

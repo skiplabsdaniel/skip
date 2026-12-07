@@ -674,6 +674,10 @@ value class Deps private (
     this.data.maybeGet(path).map(readers -> readers.toSet())
   }
 
+  fun hasReaders(path: Path): Bool {
+    this.data.containsKey(path)
+  }
+
   // Reuse the reverse index's live representative, including its directory
   // and key. This adds no interning table or lifetime beyond existing readers.
   // Logical ordering defines dependency identity, even for structurally unequal
@@ -1243,7 +1247,9 @@ mutable class Context private {
     this.!memoryStrategy = strategy;
     this.!lazyCapacity = strategy.defaultLazyCapacity();
     this.!lazyByteBudget = strategy.defaultLazyByteBudget();
-    if (wasNone && this.lazyByteBudget.isSome()) {
+    if (this.lazyByteBudget.isNone()) {
+      this.!lazyCachedBytes = 0
+    } else if (wasNone) {
       this.resyncLazyByteBudget()
     }
   }
@@ -1256,7 +1262,9 @@ mutable class Context private {
     this.requireWritable();
     wasNone = this.lazyByteBudget.isNone();
     this.!lazyByteBudget = bytes;
-    if (wasNone && bytes.isSome()) {
+    if (bytes.isNone()) {
+      this.!lazyCachedBytes = 0
+    } else if (wasNone) {
       this.resyncLazyByteBudget()
     }
   }
@@ -1316,6 +1324,11 @@ mutable class Context private {
       this.!transientDirs = this.transientDirs.remove(dirName);
       this.!lazyGets = this.lazyGets.remove(dirName);
       this.!lazyGetsRefCount = this.lazyGetsRefCount.remove(dirName);
+      this.!lazyGetsQueue = Queue::createFromItems(
+        this.lazyGetsQueue.values()
+          .map(batch -> batch.remove(dirName))
+          .collect(Array),
+      );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
       this.setDir(DeletedDir::ofDir(ldir));
@@ -1387,14 +1400,26 @@ mutable class Context private {
     from.unsafeGetDir(dirName) match {
     | DeletedDir _ -> false
     | lazy @ LazyDir _ ->
-      oldBytes = this.unsafeMaybeGetLazyDir(dirName)
-        .map(d -> d.totalEntryBytes())
-        .default(0);
-      newBytes = if (lazy.isCollect()) lazy.totalEntryBytes() else 0;
-      if (newBytes != oldBytes) {
-        this.adjustLazyCachedBytes(newBytes - oldBytes)
+      if (this.lazyByteBudget.isSome()) {
+        oldBytes = this.unsafeMaybeGetLazyDir(dirName)
+          .map(d -> d.totalEntryBytes())
+          .default(0);
+        (imported, newBytes) = if (lazy.isCollect()) {
+          if (lazy.totalEntryBytes() == 0) {
+            lazy.recomputeEntryBytes()
+          } else {
+            (lazy, lazy.totalEntryBytes())
+          }
+        } else {
+          (lazy, 0)
+        };
+        if (newBytes != oldBytes) {
+          this.adjustLazyCachedBytes(newBytes - oldBytes)
+        };
+        this.setDir(imported)
+      } else {
+        this.setDir(lazy)
       };
-      this.setDir(lazy);
       true
     | eager @ EagerDir _ ->
       if (eager.input) {
@@ -1411,6 +1436,10 @@ mutable class Context private {
     child: DirName,
   ): SortedMap<ArrowKey, SortedSet<Path>> {
     this.depsWithPending().maybeGetReads(parent, child)
+  }
+
+  readonly fun hasReaders(path: Path): Bool {
+    this.depsWithPending().hasReaders(path)
   }
 
   readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
@@ -1888,6 +1917,7 @@ mutable class Context private {
   ): void {
     if (newBatch.isEmpty() && deadBatch.isEmpty()) return void;
 
+    this.flushDeps();
     this.!lazyGetsRefCount = this.lazyGetsRefCount.mergeWith2(
       newBatch,
       deadBatch,
@@ -1901,12 +1931,11 @@ mutable class Context private {
         | Some(d) -> d
         | None() -> return None()
         };
-        depsSnapshot = this.depsWithPending();
         (!refCountsOpt, dirOpt, freedBytes) = dir.updateLazyGets(
           refCountsOpt,
           newKeysOpt,
           deadKeysOpt,
-          k -> depsSnapshot.maybeGet(Path::create(dirName, k)).isSome(),
+          k -> this.deps.hasReaders(Path::create(dirName, k)),
         );
         if (freedBytes > 0) this.adjustLazyCachedBytes(-freedBytes);
         dirOpt.each(this.setDir);
@@ -2092,7 +2121,10 @@ mutable class Context private {
         withChanges = withPostponables || withPre;
         if (!withChanges) {
           this.purgeTransientDirs();
-          if (this.lazyByteBudget == Some(0) && !this.lazyGets.isEmpty()) {
+          if (
+            this.lazyByteBudget.maybe(false, limit -> limit <= 0) &&
+            !this.lazyGets.isEmpty()
+          ) {
             this.updateLazyGets()
           }
         };
@@ -3364,6 +3396,10 @@ fun runWithGcIntern(
         destroyObstack(pos)
       }
     | CStop(underLockF) ->
+      compactThreshold = newContext.getMemoryStrategy() match {
+      | MSPersistent{compactThreshold => t} -> t
+      | _ -> 0.0
+      };
       synchronizer match {
       | None() ->
         new = gContextSyncNoLock(
@@ -3381,10 +3417,8 @@ fun runWithGcIntern(
         !contexts = new.contexts;
         gUnsafeFree(contexts);
         destroyObstack(pos);
-        newContext.getMemoryStrategy() match {
-        | MSPersistent{compactThreshold} if (compactThreshold > 0.0) ->
+        if (compactThreshold > 0.0) {
           _ = Context::compactPersistentHeap(compactThreshold)
-        | _ -> void
         };
         if (profile) {
           print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
@@ -3405,10 +3439,8 @@ fun runWithGcIntern(
         !contexts = new.contexts;
         gUnsafeFree(contexts);
         destroyObstack(pos);
-        newContext.getMemoryStrategy() match {
-        | MSPersistent{compactThreshold} if (compactThreshold > 0.0) ->
+        if (compactThreshold > 0.0) {
           _ = Context::compactPersistentHeap(compactThreshold)
-        | _ -> void
         };
         if (profile) {
           print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
