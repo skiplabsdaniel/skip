@@ -897,11 +897,12 @@ base class EagerDir protected {
         }
       }
     };
+    // Preserve `old` and `fixedOld` (structural metadata: emitted keys,
+    // read deps, owned subdirs) so subsequent updates properly delete removed
+    // keys and retire stale dependencies.
     this with {
       fixedData => FixedDataMap::create(mutable Vector[]),
       data => DataMap::empty(),
-      old => SortedMap[],
-      fixedOld => FixedSourceMap::empty(),
       totalSize => 0,
       purged => true,
       digests,
@@ -2055,7 +2056,7 @@ base class EagerDir protected {
               ctx,
               writer,
               key,
-              parent.getIterRaw(key),
+              parent.getIterForUpdate(ctx, key),
             );
             writer.writes
           } else {
@@ -2063,7 +2064,7 @@ base class EagerDir protected {
             mvalues = SortedMap<Key, mutable Vector<File>>[];
             for (p in preparedMaps) {
               writer = mutable Writer{};
-              p.mapper.map(ctx, writer, key, parent.getIterRaw(key));
+              p.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
               for (k => rvalues in writer.writes) {
                 if (!mvalues.containsKey(k)) {
                   !mvalues = mvalues.set(k, mutable Vector[]);
@@ -2199,46 +2200,79 @@ base class EagerDir protected {
     }
   }
 
+  private static fun keyInRanges(
+    rangesOpt: ?Array<KeyRange<Key>>,
+    key: Key,
+  ): Bool {
+    rangesOpt match {
+    | None() -> true
+    | Some(ranges) -> ranges.any(r -> r.start <= key && key <= r.end)
+    }
+  }
+
   protected fun recomputeTransientKey(
     context: mutable Context,
     key: Key,
   ): Array<File> {
     context.incTransientRecomputes();
+    readsCopy = context.reads;
+    newDirsCopy = context.newDirs;
+    context.!reads = SortedSet<Path>[];
+    context.!newDirs = SortedSet<DirName>[];
     out = mutable Vector<File>[];
-    for (parentName => parentArr in this.parents) {
-      parent = context.unsafeGetEagerDir(parentName);
-      // Fast O(1) path for key-preserving (1-to-1) mappers.
-      pVals = parent.getArray(context, key);
-      if (!pVals.isEmpty()) {
-        for (p in parentArr) {
-          writer = mutable Writer{};
-          p.mapper.map(context, writer, key, pVals.iterator());
-          writer.writes.maybeGet(key).each(wvals ->
-            for (v in wvals) out.push(v)
-          )
-        }
-      };
-      // Fallback for non-key-preserving mappers if fast path produced nothing.
-      if (out.isEmpty()) {
-        for (pk in parent.keys()) {
-          if (pk == key) continue;
-          vals = parent.getArray(context, pk);
-          if (vals.isEmpty()) continue;
+    try {
+      for (parentName => parentArr in this.parents) {
+        parent = context.unsafeGetEagerDir(parentName);
+        beforeParent = out.size();
+        // Fast O(1) path for key-preserving (1-to-1) mappers.
+        pVals = parent.getArrayOrRecomputeRaw(context, key);
+        if (!pVals.isEmpty()) {
           for (p in parentArr) {
-            writer = mutable Writer{};
-            p.mapper.map(context, writer, pk, vals.iterator());
-            writer.writes.maybeGet(key).each(wvals ->
-              for (v in wvals) out.push(v)
-            )
+            if (static::keyInRanges(p.ranges, key)) {
+              writer = mutable Writer{};
+              p.mapper.map(context, writer, key, pVals.iterator());
+              writer.writes.maybeGet(key).each(wvals ->
+                for (v in wvals) out.push(v)
+              )
+            }
+          }
+        };
+        // Fallback for non-key-preserving mappers if fast path produced nothing
+        // for this parent.
+        if (out.size() == beforeParent) {
+          for (pk in parent.keys()) {
+            if (pk != key) {
+              vals = parent.getArrayOrRecomputeRaw(context, pk);
+              if (!vals.isEmpty()) {
+                for (p in parentArr) {
+                  if (static::keyInRanges(p.ranges, pk)) {
+                    writer = mutable Writer{};
+                    p.mapper.map(context, writer, pk, vals.iterator());
+                    writer.writes.maybeGet(key).each(wvals ->
+                      for (v in wvals) out.push(v)
+                    )
+                  }
+                }
+              }
+            }
           }
         }
-      }
-    };
-    out.toArray()
+      };
+      context.!reads = readsCopy;
+      context.!newDirs = newDirsCopy;
+      out.toArray()
+    } catch {
+    | exn ->
+      context.!reads = readsCopy;
+      context.!newDirs = newDirsCopy;
+      throw exn
+    }
   }
 
-  fun getArray(context: mutable Context, key: Key): Array<File> {
-    context.addRead(Path::create(this.dirName, key));
+  protected fun getArrayOrRecomputeRaw(
+    context: mutable Context,
+    key: Key,
+  ): Array<File> {
     arr = this.getArrayRaw(key);
     if (arr.isEmpty() && this.purged && this.storage != DSPersisted()) {
       this.recomputeTransientKey(context, key)
@@ -2247,12 +2281,28 @@ base class EagerDir protected {
     }
   }
 
+  protected fun getIterForUpdate(
+    context: mutable Context,
+    key: Key,
+  ): mutable Iterator<File> {
+    if (this.purged && this.storage != DSPersisted()) {
+      this.getArrayOrRecomputeRaw(context, key).iterator()
+    } else {
+      this.getIterRaw(key)
+    }
+  }
+
+  fun getArray(context: mutable Context, key: Key): Array<File> {
+    context.addRead(Path::create(this.dirName, key));
+    this.getArrayOrRecomputeRaw(context, key)
+  }
+
   fun getArrayFilter<R: File>(
     context: mutable Context,
     key: Key,
     project: File ~> R,
   ): Array<R> {
-    values = this.getArrayRaw(key).map(project);
+    values = this.getArrayOrRecomputeRaw(context, key).map(project);
     context.addFilteredDep(Path::create(this.dirName, key), project, values);
     // A replaced collection can change its implementation without a row write.
     context.addRead(Path::dirTag(this.dirName));
@@ -2262,7 +2312,7 @@ base class EagerDir protected {
   fun getIter(context: mutable Context, key: Key): mutable Iterator<File> {
     path = Path::create(this.dirName, key);
     context.addRead(path);
-    this.getIterRaw(key)
+    this.getIterForUpdate(context, key)
   }
 
   fun writeEntry(
@@ -2275,7 +2325,13 @@ base class EagerDir protected {
   ): this {
     oldValues = this.getArraySourceKey(origSource, k);
 
-    if (equalFileArrays(rvalues, oldValues)) {
+    // When a transient directory was purged, oldValues is empty even for keys
+    // that existed before the purge. Never short-circuit tombstone writes
+    // (`rvalues.isEmpty()`) before checking digests / notifying downstream.
+    if (
+      equalFileArrays(rvalues, oldValues) &&
+      !(this.purged && this.storage != DSPersisted() && rvalues.isEmpty())
+    ) {
       return this;
     };
 
@@ -2959,6 +3015,10 @@ class TEagerDir extends EagerDir, TDir {
     unsafeSkipInit: Bool = false,
     storage: DirStorage = DSPersisted(),
   ): void {
+    invariant(
+      reducerOpt.isNone() || storage == DSPersisted(),
+      "Transient EagerDir storage is not supported with reducers",
+    );
     (context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetEagerDir(childName)
     ) match {

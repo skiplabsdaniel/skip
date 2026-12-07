@@ -257,4 +257,62 @@ fun testEphemeralStrategyAndDropDir(): void {
   _ = ctx.compactPersistentIfNeeded();
 }
 
+@test
+fun testTransientDeleteAndLazyDropDir(): void {
+  ctx = SKStore.Context::mcreate{};
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/tr_del_in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  mid = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/tr_del_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  out = mid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/tr_del_out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  ctx.update();
+  T.expectEq(out.getArray(ctx, SKStore.IID(1))[0].value, 31);
+  T.expectEq(out.getArray(ctx, SKStore.IID(2))[0].value, 61);
+
+  // Deleting key 1 after transient mid was purged must remove out[1] (no ghost row).
+  input.writeArray(ctx, SKStore.IID(1), Array[]);
+  ctx.update();
+  T.expectTrue(out.getArray(ctx, SKStore.IID(1)).isEmpty());
+  T.expectEq(out.getArray(ctx, SKStore.IID(2))[0].value, 61);
+
+  // dropDir on a LazyDir must not crash, and subsequent updateLazyGets must skip it.
+  ldir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/tr_del_lazy/"),
+    (_c, _self, k) ~> Array[SKStore.IntFile(k.value + 100)],
+  );
+  T.expectEq(ldir.get(ctx, SKStore.IID(5)).value, 105);
+  ctx.dropDir(SKStore.DirName::create("/tr_del_lazy/"));
+  T.expectTrue(
+    ctx
+      .unsafeMaybeGetLazyDir(SKStore.DirName::create("/tr_del_lazy/"))
+      .isNone(),
+  );
+  ctx.update();
+  ctx.update();
+}
+
 module end;
