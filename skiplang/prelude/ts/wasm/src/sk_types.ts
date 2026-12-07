@@ -304,7 +304,16 @@ export class Utils {
 
   runCheckError = <T>(fn: () => T) => {
     this.clearMainEnvironment();
-    const res = fn();
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    let res: T;
+    try {
+      res = fn();
+    } catch (exn) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
+      throw exn;
+    }
     if (this.stddebug.length > 0) {
       console.log(this.stddebug.join(""));
     }
@@ -319,6 +328,7 @@ export class Utils {
   main = (new_args: string[], new_stdin: string) => {
     let exitCode = 0;
     this.clearMainEnvironment(new_args, new_stdin);
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
     try {
       if (!this.mainFn) {
         this.exports.skip_main();
@@ -329,6 +339,9 @@ export class Utils {
         mainFn();
       }
     } catch (exn) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
       if (exn instanceof SkRuntimeExit) {
         exitCode = exn.code;
       } else {
@@ -505,16 +518,32 @@ export class Utils {
   call = <Ret>(
     fnId: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
   ): ptr<Internal.T<Ret>> => {
-    return this.exports.SKIP_call0(fnId);
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    try {
+      return this.exports.SKIP_call0(fnId);
+    } catch (exn) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
+      throw exn;
+    }
   };
   callWithException = <Ret>(
     fnId: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
     exception: Exception | null,
   ): ptr<Internal.T<Ret>> => {
-    return this.exports.SKIP_callWithException(
-      fnId,
-      exception ? exception.id : 0,
-    );
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    try {
+      return this.exports.SKIP_callWithException(
+        fnId,
+        exception ? exception.id : 0,
+      );
+    } catch (exn) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
+      throw exn;
+    }
   };
   getBytesFromBuffer = (dataPtr: ptr<Internal.T<any>>, length: int) => {
     return new Uint8ClampedArray(this.exports.memory.buffer, dataPtr, length);
@@ -522,9 +551,17 @@ export class Utils {
   init = () => {
     const heapBase = this.exports.__heap_base.valueOf();
     const size = this.exports.memory.buffer.byteLength - heapBase;
-    this.exports.SKIP_skstore_init(size);
-    this.exports.SKIP_initializeSkip();
-    this.exports.SKIP_skstore_end_of_init();
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    try {
+      this.exports.SKIP_skstore_init(size);
+      this.exports.SKIP_initializeSkip();
+      this.exports.SKIP_skstore_end_of_init();
+    } catch (exn) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
+      throw exn;
+    }
   };
   etry = <Ret>(
     f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
@@ -692,12 +729,16 @@ export class Utils {
   runWithGc = <T>(fn: () => T) => {
     this.stddebug = [];
     const obsPos = this.exports.SKIP_new_Obstack();
+    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
     try {
       // clone must be done before SKIP_destroy_Obstack
       const res = cloneIfProxy(fn());
       this.exports.SKIP_destroy_Obstack(obsPos);
       return res;
     } catch (ex) {
+      if (savedGCFrame !== undefined) {
+        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
       this.exports.SKIP_destroy_Obstack(obsPos);
       throw ex;
     } finally {

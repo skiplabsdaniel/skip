@@ -68,6 +68,7 @@ sk_gc_frame_t* SKIP_gc_get_frame(void) {
 
 void SKIP_gc_restore_frame(sk_gc_frame_t* frame) {
   sk_gc_stack_top = frame;
+  sk_gc_in_collect = 0;
 }
 
 void SKIP_gc_set_exn_root(void* exn) {
@@ -685,7 +686,9 @@ static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
     *out_is_string = 1;
     *out_ty = NULL;
     size_t sz = get_sk_string(obj)->size;
-    *out_total_bytes = sk_string_header_size + sz + 1;
+    size_t total = sk_string_header_size + sz + 1;
+    if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
+    *out_total_bytes = total;
     return obj - sk_string_header_size;
   }
   *out_is_string = 0;
@@ -863,6 +866,12 @@ static void sk_gc_collect_minor_internal(void) {
   }
   if (sk_gc_exn_root != NULL) {
     sk_stack_push(&stack, (void**)sk_gc_exn_root, NULL);
+  }
+  {
+    void* active_exn = SKIP_getExn();
+    if (active_exn != NULL && active_exn != sk_gc_exn_root) {
+      sk_stack_push(&stack, (void**)active_exn, NULL);
+    }
   }
   // Push children of every OLD object in the remembered set.
   for (size_t i = 0; i < g_gc_heap.remset_list_len; i++) {
@@ -1164,6 +1173,7 @@ static void sk_gc_collect_major_internal(void) {
 
   // 4. Sweep all large objects and promote survivors to OLD.
   int large_changed = 0;
+  size_t surviving_large = 0;
   for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL;) {
     sk_gc_large_t* next_lg = lg->next;
     if (!lg->marked) {
@@ -1182,12 +1192,13 @@ static void sk_gc_collect_major_internal(void) {
     } else {
       lg->gen = SK_GC_GEN_OLD;
       live_bytes += lg->payload_size;
+      surviving_large++;
     }
     lg = next_lg;
   }
   if (large_changed) {
     size_t target = 64;
-    while (target * 7 < (g_gc_heap.large_set_len + 1) * 10) target *= 2;
+    while (target * 7 < (surviving_large + 1) * 10) target *= 2;
     sk_gc_large_set_rebuild(target);
   }
 
@@ -1261,8 +1272,14 @@ static inline void sk_gc_set_cursor(uint8_t kind, char* ptr, char* end) {
 }
 
 static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
+  if (sk_gc_in_collect) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   if (!sk_gc_is_active()) {
     return SKIP_Obstack_alloc(alloc_sz);
+  }
+  if (alloc_sz > SIZE_MAX - sizeof(sk_gc_large_t) - 7) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
   }
 
   // Trigger minor GC when nursery budget is exhausted.
@@ -1341,6 +1358,9 @@ char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
 }
 
 static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
+  if (__builtin_expect(size > SIZE_MAX - sizeof(sk_gc_large_t) - 7, 0)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   size_t alloc_sz = (size + 7) & ~(size_t)7;
   if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
   char* p = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_ptr : sk_gc_noscan_ptr;

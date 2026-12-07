@@ -89,6 +89,9 @@ define linkonce_odr void @SKIP_gc_pop_frame_inl(ptr %frame) alwaysinline nounwin
 
 define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) alwaysinline allocsize(0) {
 entry:
+  %ovf = icmp ugt i64 %size, -8
+  br i1 %ovf, label %ovf_slow, label %align
+align:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
   %lt16 = icmp ult i64 %aligned, 16
@@ -107,10 +110,16 @@ fast:
 slow:
   %res = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %alloc_sz)
   ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %size)
+  ret ptr %ores
 }
 
 define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) alwaysinline allocsize(0) {
 entry:
+  %ovf = icmp ugt i64 %size, -8
+  br i1 %ovf, label %ovf_slow, label %align
+align:
   %sz7 = add i64 %size, 7
   %aligned = and i64 %sz7, -8
   %lt16 = icmp ult i64 %aligned, 16
@@ -129,6 +138,9 @@ fast:
 slow:
   %res = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %alloc_sz)
   ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %size)
+  ret ptr %ores
 }
 
 define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) alwaysinline nounwind willreturn {
@@ -139,7 +151,9 @@ chk:
   %oi = ptrtoint ptr %owner to i64
   %base = and i64 %oi, -65536
   %yblk = load i64, ptr @sk_gc_young_scan_blk, align 8
-  %is_young = icmp eq i64 %base, %yblk
+  %ynz = icmp ne i64 %yblk, 0
+  %eq = icmp eq i64 %base, %yblk
+  %is_young = and i1 %ynz, %eq
   br i1 %is_young, label %done, label %slow
 slow:
   tail call void @SKIP_gc_write_barrier_slow(ptr %owner, ptr %val)
