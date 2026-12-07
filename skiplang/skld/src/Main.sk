@@ -17,6 +17,8 @@ fun main(): void {
   maxMemoryPages: ?Int = None();
   stackSize = 65536;
   exports = mutable Vector<String>[];
+  neededLibs = mutable Vector<String>[];
+  interpreter: ?String = None();
   inputs = mutable Vector<(String, Bool)>[];
   i = 0;
   while (i < args.size()) {
@@ -77,6 +79,27 @@ fun main(): void {
         !stackSize = zarg.stripPrefix("stack-size=").toInt()
       };
       !i = i + 2
+    } else if (
+      (a == "-dynamic-linker" || a == "--dynamic-linker") &&
+      i + 1 < args.size()
+    ) {
+      !interpreter = Some(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("--dynamic-linker=")) {
+      !interpreter = Some(a.stripPrefix("--dynamic-linker="));
+      !i = i + 1
+    } else if (a.startsWith("-l")) {
+      lib = a.stripPrefix("-l");
+      soname = lib match {
+      | "c" -> "libc.so.6"
+      | "m" -> "libm.so.6"
+      | "pthread" -> "libpthread.so.0"
+      | "dl" -> "libdl.so.2"
+      | s if (s.startsWith(":")) -> s.stripPrefix(":")
+      | s -> `lib${s}.so`
+      };
+      neededLibs.push(soname);
+      !i = i + 1
     } else if (!a.startsWith("-")) {
       inputs.push((a, wholeArchive));
       !i = i + 1
@@ -111,7 +134,12 @@ fun main(): void {
     };
     linker.link(
       context,
-      ElfLinkConfig{entry => entry.default("_start"), gcSections},
+      ElfLinkConfig{
+        entry => entry.default("_start"),
+        gcSections,
+        neededLibs => neededLibs.toArray(),
+        interpreter,
+      },
     )
   } else {
     linker = WasmLinker::create(context);

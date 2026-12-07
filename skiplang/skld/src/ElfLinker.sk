@@ -20,6 +20,12 @@ class ElfLinkConfig{
   // any other object's virtual addresses -> O(|edit|) re-relocation!
   slotSlack: Int = 256,
   gcSections: Bool = true,
+  // Shared libraries (`DT_NEEDED`, e.g. `Array["libc.so.6"]`). When non-empty,
+  // `skld` emits a dynamic ELF64 executable (`PT_PHDR`, `PT_INTERP`,
+  // `PT_DYNAMIC`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.got`)
+  // with `DF_BIND_NOW` + `R_*_GLOB_DAT`.
+  neededLibs: Array<String> = Array[],
+  interpreter: ?String = None(),
 }
 
 class ElfRelocPatch(
@@ -144,6 +150,52 @@ private fun relocUsesGot(machine: Int, rtype: Int): Bool {
       rtype == kR_X86_64_REX_GOTPCRELX
   } else {
     false
+  }
+}
+
+// Build a 16-byte direct-GOT PLT stub (used with DF_BIND_NOW / R_*_GLOB_DAT).
+private fun buildPltStub(
+  machine: Int,
+  pltVaddr: Int,
+  gotVaddr: Int,
+): Array<UInt8> {
+  w = mutable BinWriter();
+  if (machine == kEM_AARCH64) {
+    // adrp x16, page(gotVaddr)
+    pageDelta = (gotVaddr.and(-4096) - pltVaddr.and(-4096)).shr(12);
+    immlo = pageDelta.and(0x3).shl(29);
+    immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+    w.writeU32LE(0x90000010.or(immlo).or(immhi));
+    // ldr x17, [x16, #lo12(gotVaddr)]
+    lo12Scaled = gotVaddr.and(0xFFF).ushr(3).shl(10);
+    w.writeU32LE(0xF9400211.or(lo12Scaled));
+    // add x16, x16, #lo12(gotVaddr)
+    lo12 = gotVaddr.and(0xFFF).shl(10);
+    w.writeU32LE(0x91000210.or(lo12));
+    // br x17
+    w.writeU32LE(0xD61F0220)
+  } else if (machine == kEM_X86_64) {
+    // jmp qword ptr [rip + (gotVaddr - (pltVaddr + 6))]
+    disp = gotVaddr - (pltVaddr + 6);
+    w.writeU8(0xFF);
+    w.writeU8(0x25);
+    w.writeU32LE(disp);
+    for (_ in Range(0, 10)) {
+      w.writeU8(0x90) // NOP pad to 16 bytes
+    }
+  } else {
+    linkError(`unsupported machine ${machine} for PLT stub`)
+  };
+  w.toArray()
+}
+
+private fun defaultInterpreter(machine: Int): String {
+  if (machine == kEM_AARCH64) {
+    "/lib/ld-linux-aarch64.so.1"
+  } else if (machine == kEM_X86_64) {
+    "/lib64/ld-linux-x86-64.so.2"
+  } else {
+    linkError(`no default ELF interpreter for machine ${machine}`)
   }
 }
 
@@ -539,15 +591,92 @@ class ElfLinker(
       }
     };
 
-    // 4. Layout 2 PT_LOAD segments (RX for code+rodata, RW for data+got+bss)
-    //    with per-section slot slack (`config.slotSlack`) so incremental edits
-    //    within a section's slack never shift any other object's addresses!
-    headerReserve = 64 + 2 * 56; // ELF64 hdr (64) + 2 Phdrs (112) = 176 B
+    // 4. Discover dynamic imported symbols when `neededLibs` is non-empty!
+    isDynamic = !config.neededLibs.isEmpty();
+    dynSymNames = mutable Vector<String>[];
+    dynSymIsWeak = mutable Vector<Bool>[];
+    dynSymIdxByName = mutable UnorderedMap<String, Int>[]; // 1-based dynsym index
+    if (isDynamic) {
+      for (obj in objects) {
+        for (rel in obj.relas) {
+          if (!liveSecs.contains((obj.id, rel.targetSecIdx))) continue;
+          sym = obj.symbols[rel.symIndex];
+          if (
+            sym.isUndefined() &&
+            !sym.name.isEmpty() &&
+            !globalDef.containsKey(sym.name) &&
+            !dynSymIdxByName.containsKey(sym.name)
+          ) {
+            idx = dynSymNames.size() + 1; // 0 is STN_UNDEF
+            dynSymNames.push(sym.name);
+            dynSymIsWeak.push(sym.isWeak());
+            dynSymIdxByName.set(sym.name, idx)
+          }
+        }
+      }
+    };
+
+    interpBytes = if (isDynamic) {
+      interpStr = config.interpreter.default(defaultInterpreter(machine));
+      w = mutable BinWriter();
+      for (b in interpStr.utf8()) w.writeU8(b.toInt());
+      w.writeU8(0);
+      w.toArray()
+    } else {
+      Array<UInt8>[]
+    };
+
+    dynstrW = mutable BinWriter();
+    dynstrW.writeU8(0); // offset 0 = ""
+    neededNameOffs = mutable Vector<Int>[];
+    dynSymNameOffs = mutable Vector<Int>[];
+    if (isDynamic) {
+      for (lib in config.neededLibs) {
+        neededNameOffs.push(dynstrW.size());
+        for (b in lib.utf8()) dynstrW.writeU8(b.toInt());
+        dynstrW.writeU8(0)
+      };
+      for (nm in dynSymNames) {
+        dynSymNameOffs.push(dynstrW.size());
+        for (b in nm.utf8()) dynstrW.writeU8(b.toInt());
+        dynstrW.writeU8(0)
+      }
+    };
+    dynstrBytes = dynstrW.toArray();
+
+    // 5. Layout PT_LOAD segments (RX for headers+dyn tables+PLT+code+rodata,
+    //    RW for .dynamic+.got+.data+.bss) with per-section slot slack!
+    numPhdrs = if (isDynamic) 5 else 2;
+    headerReserve = 64 + numPhdrs * 56;
     rxCursor = config.baseAddr + alignUp(headerReserve, 16);
+
+    interpVaddr = rxCursor;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + interpBytes.size(), 8);
+
+    hashVaddr = rxCursor;
+    numDynSyms = dynSymNames.size() + 1;
+    hashSize = if (isDynamic) (2 + 1 + numDynSyms) * 4 else 0;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + hashSize, 8);
+
+    dynsymVaddr = rxCursor;
+    dynsymSize = if (isDynamic) numDynSyms * 24 else 0;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + dynsymSize, 8);
+
+    dynstrVaddr = rxCursor;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + dynstrBytes.size(), 8);
+
+    relaDynVaddr = rxCursor;
+    relaDynSize = if (isDynamic) dynSymNames.size() * 24 else 0;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + relaDynSize, 16);
+
+    pltVaddr = rxCursor;
+    pltSize = if (isDynamic) dynSymNames.size() * 16 else 0;
+    if (isDynamic) !rxCursor = alignUp(rxCursor + pltSize, 16);
+
     secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
     secSlotMap = mutable UnorderedMap<(String, Int), Int>[];
 
-    // Pass 4a: Executable (.text) then Read-only (.rodata) in Segment 0 (RX)
+    // Pass 5a: Executable (.text) then Read-only (.rodata) in Segment 0 (RX)
     for (wantExec in Array[true, false]) {
       for (obj in objects) {
         for (sec in obj.sections) {
@@ -568,9 +697,20 @@ class ElfLinker(
     };
     rxEnd = rxCursor;
 
-    // Pass 4b: Writable initialized (.data), GOT, and .bss in Segment 1 (RW)
+    // Pass 5b: Segment 1 (RW): .dynamic + .got (dynamic + local) + .data + .bss
     rwStart = alignUp(rxEnd, config.pageAlign);
     rwCursor = rwStart;
+
+    dynamicVaddr = rwCursor;
+    numDynamicEntries = if (isDynamic) config.neededLibs.size() + 12 else 0;
+    dynamicSize = numDynamicEntries * 16;
+    if (isDynamic) !rwCursor = alignUp(rwCursor + dynamicSize, 16);
+
+    dynGotVaddr = alignUp(rwCursor, 8);
+    if (isDynamic) {
+      !rwCursor = alignUp(dynGotVaddr + dynSymNames.size() * 8, 16)
+    };
+
     for (obj in objects) {
       for (sec in obj.sections) {
         if (
@@ -588,7 +728,7 @@ class ElfLinker(
       }
     };
 
-    // Reserve .got entries for any GOT-based relocations in live sections.
+    // Reserve local .got entries for any GOT-based relocations targeting non-dynamic symbols.
     gotAddrStart = alignUp(rwCursor, 8);
     gotSymbols = mutable Vector<String>[];
     gotSlotByKey = mutable UnorderedMap<(String, Int), Int>[];
@@ -606,7 +746,7 @@ class ElfLinker(
               gotSymbols.push(`${obj.id}#${rel.symIndex}`);
               gotSlotByKey.set((obj.id, rel.symIndex), slot)
             }
-          } else {
+          } else if (!dynSymIdxByName.containsKey(sym.name)) {
             if (!gotSlotByGlobal.containsKey(sym.name)) {
               slot = gotSymbols.size();
               gotSymbols.push(sym.name);
@@ -638,7 +778,6 @@ class ElfLinker(
     };
     rwMemszEnd = bssCursor;
 
-    // Helper: resolve exact virtual address of symbol `(obj, symIdx)`.
     resolveSymVaddr = (obj: ElfObject, symIdx: Int) -> {
       sym = obj.symbols[symIdx];
       if (!sym.isUndefined()) {
@@ -657,12 +796,18 @@ class ElfLinker(
           } else {
             secVaddrMap[(def.objId, defSym.shndx)] + defSym.value
           }
-        | None() -> linkError(`undefined ELF symbol '${sym.name}'`)
+        | None() ->
+          dynSymIdxByName.maybeGet(sym.name) match {
+          | Some(didx) -> pltVaddr + (didx - 1) * 16
+          | None() ->
+            if (sym.isWeak()) 0 else {
+              linkError(`undefined ELF symbol '${sym.name}'`)
+            }
+          }
         }
       }
     };
 
-    // Populate .got table bytes (8-byte absolute target virtual addresses).
     gotBytes = Array::mfill(gotSymbols.size() * 8, UInt8::truncate(0));
     for (obj in objects) {
       for (rel in obj.relas) {
@@ -671,18 +816,18 @@ class ElfLinker(
           relocUsesGot(machine, rel.relocType)
         ) {
           sym = obj.symbols[rel.symIndex];
-          slot = if (sym.isLocal()) {
-            gotSlotByKey[(obj.id, rel.symIndex)]
-          } else {
-            gotSlotByGlobal[sym.name]
-          };
-          targetAddr = resolveSymVaddr(obj, rel.symIndex);
-          patchU64LE(gotBytes, slot * 8, targetAddr)
+          if (sym.isLocal()) {
+            slot = gotSlotByKey[(obj.id, rel.symIndex)];
+            patchU64LE(gotBytes, slot * 8, resolveSymVaddr(obj, rel.symIndex))
+          } else if (!dynSymIdxByName.containsKey(sym.name)) {
+            slot = gotSlotByGlobal[sym.name];
+            patchU64LE(gotBytes, slot * 8, resolveSymVaddr(obj, rel.symIndex))
+          }
         }
       }
     };
 
-    // 5. Write per-object relocation plans into SKStore -> reactive `relocated`
+    // 6. Write per-object relocation plans into SKStore -> reactive `relocated`
     //    re-patches ONLY objects whose bytes or resolved addresses changed!
     for (obj in objects) {
       liveMask = Array::fillBy(obj.sections.size(), si ->
@@ -699,12 +844,14 @@ class ElfLinker(
         if (!liveMask[rel.targetSecIdx]) continue;
         sym = obj.symbols[rel.symIndex];
         symAddr = if (relocUsesGot(machine, rel.relocType)) {
-          slot = if (sym.isLocal()) {
-            gotSlotByKey[(obj.id, rel.symIndex)]
+          if (sym.isLocal()) {
+            gotAddrStart + gotSlotByKey[(obj.id, rel.symIndex)] * 8
           } else {
-            gotSlotByGlobal[sym.name]
-          };
-          gotAddrStart + slot * 8
+            dynSymIdxByName.maybeGet(sym.name) match {
+            | Some(didx) -> dynGotVaddr + (didx - 1) * 8
+            | None() -> gotAddrStart + gotSlotByGlobal[sym.name] * 8
+            }
+          }
         } else {
           resolveSymVaddr(obj, rel.symIndex)
         };
@@ -743,7 +890,7 @@ class ElfLinker(
       resolveSymVaddr(defObj, def.symIndex)
     };
 
-    // 6. Assemble static ELF64 executable image (2 PT_LOAD segments).
+    // 7. Assemble ELF64 executable image (static or dynamic with PT_INTERP/PT_DYNAMIC).
     rxFileSize = rxEnd - config.baseAddr;
     rwFileOffset = alignUp(rxFileSize, config.pageAlign);
     rwFileSize = rwFileszEnd - rwStart;
@@ -751,8 +898,10 @@ class ElfLinker(
     totalFileSize = rwFileOffset + rwFileSize;
 
     img = Array::mfill(totalFileSize, UInt8::truncate(0));
+    blitAt = (off: Int, data: readonly Array<UInt8>) -> {
+      for ((i, b) in data.items()) img![off + i] = b
+    };
 
-    // Write ELF64 header (64 bytes at offset 0)
     hdr = mutable BinWriter();
     hdr.writeU8(0x7F);
     hdr.writeU8(0x45);
@@ -772,35 +921,141 @@ class ElfLinker(
     hdr.writeU32LE(0); // e_flags
     hdr.writeU16LE(64); // e_ehsize
     hdr.writeU16LE(56); // e_phentsize
-    hdr.writeU16LE(2); // e_phnum (RX + RW)
-    hdr.writeU16LE(0); // e_shentsize
-    hdr.writeU16LE(0); // e_shnum
-    hdr.writeU16LE(0); // e_shstrndx
+    hdr.writeU16LE(numPhdrs);
+    hdr.writeU16LE(0);
+    hdr.writeU16LE(0);
+    hdr.writeU16LE(0);
 
-    // Program Header 0: PT_LOAD (PF_R | PF_X = 5)
-    hdr.writeU32LE(1); // PT_LOAD
-    hdr.writeU32LE(5); // PF_R | PF_X
-    hdr.writeU64LE(0); // p_offset
-    hdr.writeU64LE(config.baseAddr); // p_vaddr
-    hdr.writeU64LE(config.baseAddr); // p_paddr
-    hdr.writeU64LE(rxFileSize); // p_filesz
-    hdr.writeU64LE(rxFileSize); // p_memsz
-    hdr.writeU64LE(config.pageAlign); // p_align
+    writePhdr = (
+      pType: Int,
+      pFlags: Int,
+      pOffset: Int,
+      pVaddr: Int,
+      pFilesz: Int,
+      pMemsz: Int,
+      pAlign: Int,
+    ) -> {
+      hdr.writeU32LE(pType);
+      hdr.writeU32LE(pFlags);
+      hdr.writeU64LE(pOffset);
+      hdr.writeU64LE(pVaddr);
+      hdr.writeU64LE(pVaddr);
+      hdr.writeU64LE(pFilesz);
+      hdr.writeU64LE(pMemsz);
+      hdr.writeU64LE(pAlign);
+    };
 
-    // Program Header 1: PT_LOAD (PF_R | PF_W = 6)
-    hdr.writeU32LE(1); // PT_LOAD
-    hdr.writeU32LE(6); // PF_R | PF_W
-    hdr.writeU64LE(rwFileOffset); // p_offset
-    hdr.writeU64LE(rwStart); // p_vaddr
-    hdr.writeU64LE(rwStart); // p_paddr
-    hdr.writeU64LE(rwFileSize); // p_filesz
-    hdr.writeU64LE(rwMemSize); // p_memsz
-    hdr.writeU64LE(config.pageAlign); // p_align
+    if (isDynamic) {
+      writePhdr(
+        6,
+        4,
+        64,
+        config.baseAddr + 64,
+        numPhdrs * 56,
+        numPhdrs * 56,
+        8,
+      );
+      writePhdr(
+        3,
+        4,
+        interpVaddr - config.baseAddr,
+        interpVaddr,
+        interpBytes.size(),
+        interpBytes.size(),
+        1,
+      );
+    };
+    writePhdr(
+      1,
+      5,
+      0,
+      config.baseAddr,
+      rxFileSize,
+      rxFileSize,
+      config.pageAlign,
+    );
+    writePhdr(
+      1,
+      6,
+      rwFileOffset,
+      rwStart,
+      rwFileSize,
+      rwMemSize,
+      config.pageAlign,
+    );
+    if (isDynamic) {
+      writePhdr(
+        2,
+        6,
+        rwFileOffset + (dynamicVaddr - rwStart),
+        dynamicVaddr,
+        dynamicSize,
+        dynamicSize,
+        8,
+      );
+    };
+    blitAt(0, hdr.toArray());
 
-    hdrArr = hdr.toArray();
-    for ((i, b) in hdrArr.items()) img![i] = b;
+    if (isDynamic) {
+      blitAt(interpVaddr - config.baseAddr, interpBytes);
 
-    // Blit pre-relocated sections from SKStore into the image!
+      hw = mutable BinWriter();
+      hw.writeU32LE(1);
+      hw.writeU32LE(numDynSyms);
+      hw.writeU32LE(0);
+      for (_ in Range(0, numDynSyms)) hw.writeU32LE(0);
+      blitAt(hashVaddr - config.baseAddr, hw.toArray());
+
+      sw = mutable BinWriter();
+      for (_ in Range(0, 24)) sw.writeU8(0);
+      for ((i, nameOff) in dynSymNameOffs.items()) {
+        bind = if (dynSymIsWeak[i]) kSTB_WEAK else kSTB_GLOBAL;
+        sw.writeU32LE(nameOff);
+        sw.writeU8(bind.shl(4));
+        sw.writeU8(0);
+        sw.writeU16LE(0);
+        sw.writeU64LE(0);
+        sw.writeU64LE(0);
+      };
+      blitAt(dynsymVaddr - config.baseAddr, sw.toArray());
+
+      blitAt(dynstrVaddr - config.baseAddr, dynstrBytes);
+
+      globDatType = if (machine == kEM_AARCH64) 1025 else 6;
+      rw = mutable BinWriter();
+      for (i in Range(0, dynSymNames.size())) {
+        symIdx = i + 1;
+        rw.writeU64LE(dynGotVaddr + i * 8);
+        rw.writeU64LE(symIdx.shl(32).or(globDatType));
+        rw.writeU64LE(0);
+      };
+      blitAt(relaDynVaddr - config.baseAddr, rw.toArray());
+
+      for (i in Range(0, dynSymNames.size())) {
+        stub = buildPltStub(machine, pltVaddr + i * 16, dynGotVaddr + i * 8);
+        blitAt((pltVaddr - config.baseAddr) + i * 16, stub)
+      };
+
+      dw = mutable BinWriter();
+      writeDyn = (tag: Int, val: Int) -> {
+        dw.writeU64LE(tag);
+        dw.writeU64LE(val)
+      };
+      for (nOff in neededNameOffs) writeDyn(1, nOff);
+      writeDyn(4, hashVaddr);
+      writeDyn(5, dynstrVaddr);
+      writeDyn(6, dynsymVaddr);
+      writeDyn(7, relaDynVaddr);
+      writeDyn(8, relaDynSize);
+      writeDyn(9, 24);
+      writeDyn(10, dynstrBytes.size());
+      writeDyn(11, 24);
+      writeDyn(30, 8);
+      writeDyn(0x6FFFFFFB, 1);
+      writeDyn(0, 0);
+      blitAt(rwFileOffset + (dynamicVaddr - rwStart), dw.toArray());
+    };
+
     for (id in objectIds) {
       ro = this.relocated.get(context, SKStore.SID(id));
       for (sec in ro.sections) {
@@ -811,13 +1066,11 @@ class ElfLinker(
         } else {
           vaddr - config.baseAddr
         };
-        for ((bi, b) in rawBytes.items()) img![fileOff + bi] = b
+        blitAt(fileOff, rawBytes)
       }
     };
 
-    // Blit .got
-    gotFileOff = rwFileOffset + (gotAddrStart - rwStart);
-    for ((bi, b) in gotBytes.items()) img![gotFileOff + bi] = b;
+    blitAt(rwFileOffset + (gotAddrStart - rwStart), gotBytes);
 
     img.chill()
   }
