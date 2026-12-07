@@ -572,4 +572,128 @@ fun testElf64LibSearchDashLSharedSonameLinkerScriptAndRunpath(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testElf64IncrementalLinkToFileAndSymbolMovePropagation(): void {
+  tmpDir = `/tmp/opencode/skld-inc-file-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Compile `lib.c` WITHOUT `-ffunction-sections` so `first_fn` and `second_fn` share
+  // one `.text` section -> growing `first_fn` shifts `second_fn`'s address!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 1; }\n" +
+      "int second_fn(int x) { return x * 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "#include <stdio.h>\n" +
+      "extern int first_fn(int);\n" +
+      "extern int second_fn(int);\n" +
+      "int main() { printf(\"%d,%d\\n\", first_fn(5), second_fn(5)); return 0; }\n",
+  );
+
+  compile = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=aarch64-unknown-linux-gnu",
+        "-O2",
+        "-fno-pie",
+        "-fno-PIC",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  compile(`${tmpDir}/app.c`, `${tmpDir}/app.o`);
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.ElfLinker::create(context);
+  linker.putObject(
+    context,
+    "crt1.o",
+    Skld.readFileBytes("/usr/lib/aarch64-linux-gnu/crt1.o"),
+  );
+  linker.putObject(context, "app.o", Skld.readFileBytes(`${tmpDir}/app.o`));
+  linker.putObject(context, "lib.o", Skld.readFileBytes(`${tmpDir}/lib.o`));
+
+  cfg = Skld.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    slotSlack => 256,
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/prog`;
+
+  // Cold link to disk
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("6,50", runCmd(Array[binPath]));
+
+  // Edit 1: same size & symbol offsets -> O(1) incremental pwrite of ONLY `lib.o`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 2; }\n" +
+      "int second_fn(int x) { return x * 20; }\n",
+  );
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  t1 = context.getTick();
+  linker.putObject(context, "lib.o", Skld.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.parsedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("lib.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  linker.relocatedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("lib.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  T.expectEq("7,100", runCmd(Array[binPath]));
+
+  // Edit 2: grow `first_fn` so `second_fn` shifts offset (still within 256 B slotSlack!)
+  // -> SKStore `symAddrs["second_fn"]` propagates ONLY to caller `app.o` (NOT `crt1.o`)!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) {\n" +
+      "  volatile int y = x * 3 + 7;\n" +
+      "  y += (y ^ 0x55) & 7;\n" +
+      "  return y;\n" +
+      "}\n" +
+      "int second_fn(int x) { return x * 30; }\n",
+  );
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  t2 = context.getTick();
+  linker.putObject(context, "lib.o", Skld.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.relocatedFeed.changesAfter(context, t2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    arr = ks.collect(Array).map(k -> k.value).sorted();
+    T.expectEq(Array["app.o", "lib.o"], arr)
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  T.expectEq("25,150", runCmd(Array[binPath]));
+
+  // Edit 3: overflow `slotSlack = 256` -> automatic full re-layout fallback!
+  bigBody = mutable Vector<String>["int first_fn(int x) { volatile int a = x;"];
+  for (i in Range(0, 64)) bigBody.push(` a = a * 3 + ${i};`);
+  bigBody.push(" return a & 255; }\nint second_fn(int x) { return x * 40; }\n");
+  FileSystem.writeTextFile(`${tmpDir}/lib.c`, bigBody.toArray().join(""));
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  linker.putObject(context, "lib.o", Skld.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  out3 = runCmd(Array[binPath]);
+  T.expectTrue(out3.endsWith(",200"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;

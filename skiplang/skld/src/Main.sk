@@ -166,7 +166,7 @@ fun main(): void {
     firstBytes[3].toInt() == 0x46;
 
   context = SKStore.Context::mcreate{};
-  outBytes = if (isElf) {
+  if (isElf) {
     fullSearchDirs = searchDirs.toArray().concat(defaultElfSearchDirs());
     resolved = mutable Vector<ResolvedInput>[];
     visited = mutable UnorderedSet<String>[];
@@ -206,8 +206,9 @@ fun main(): void {
     } else {
       Some(rpaths.toArray().join(":"))
     };
-    linker.link(
+    linker.linkToFile(
       context,
+      outPath,
       ElfLinkConfig{
         entry => entry.default("_start"),
         gcSections,
@@ -243,7 +244,7 @@ fun main(): void {
         }
       }
     };
-    linker.link(
+    outBytes = linker.link(
       context,
       LinkConfig{
         exportAll => exportAll || (!exportDynamic && exports.isEmpty()),
@@ -256,9 +257,9 @@ fun main(): void {
         maxMemoryPages,
         stackSize,
       },
-    )
-  };
-  writeFileBytes(outPath, outBytes);
+    );
+    writeFileBytes(outPath, outBytes)
+  }
 }
 
 module end;
