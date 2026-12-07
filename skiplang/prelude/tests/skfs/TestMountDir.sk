@@ -313,4 +313,281 @@ fun testNamedContextsRegistryWithMountDir(): void {
   T.expectEq(true, SKStore.maybeGetNamedContext("std").isNone());
 }
 
+@test
+fun testMountDirIncrementalLazyMHandleFilterAndReadFilter(): void {
+  // Producer Context A with 50 keys: key i -> i * 10
+  ctxA = SKStore.Context::mcreate{};
+  initRows = Array::fillBy(50, i -> (SKStore.IID(i), SKStore.IntFile(i * 10)));
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inc_a/src/"),
+    initRows,
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/inc_a/feeds/src/"),
+    srcA,
+    20,
+  );
+  ctxA.update();
+
+  // Consumer Context B mounts feedA and wires:
+  // - doubled map (with a FeedDir on it to verify ONLY modified keys change)
+  // - LazyDir reading mountB.get(ctx, k)
+  // - MHandle computing (mountB.get(ctx, k).value / 100) -> cuts off changes within same century
+  // - getArrayFilter reader projecting (v.value % 2) -> cuts off same-parity changes
+  // - reactive top-3 filter (capacity = 3)
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/inc_b/mount/"),
+    ctxA,
+    feedA,
+  );
+  doubled = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/doubled/"),
+    (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  doubledFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/doubled/"),
+    doubled,
+    10,
+  );
+  lazyB = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/lazy/"),
+    (ctx, _self, k) ~> Array[SKStore.IntFile(mountB.get(ctx, k).value + 5)],
+  );
+  memoB = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/memo/"),
+    (ctx, _self, k) ~> Array[SKStore.IntFile(mountB.get(ctx, k).value / 100)],
+  );
+  trigger = ctxB.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inc_b/trigger/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  memoOut = trigger.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/memo_out/"),
+    (ctx, w, k, _) ~> w.set(k, memoB.get(ctx, SKStore.IID(12))),
+  );
+  memoOutFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/memo_out/"),
+    memoOut,
+    10,
+  );
+  parityOut = trigger.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/inc_b/parity_out/"),
+    (ctx, w, k, _) ~> {
+      arr = mountB.getArrayFilter(ctx, SKStore.IID(7), v ~>
+        SKStore.IntFile(v.value % 2)
+      );
+      if (!arr.isEmpty()) w.set(k, arr[0])
+    },
+  );
+  parityFeed = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/inc_b/feeds/parity/"),
+    parityOut,
+    10,
+  );
+  top3 = mountB.filter(
+    ctxB,
+    SKStore.DirName::create("/inc_b/top3/"),
+    3,
+    (_ctx, _k, _v) ~> true,
+    _v ~> 1,
+    (v, _n) ~> v,
+  );
+  ctxB.update();
+
+  // Warm LazyDir on keys 5 and 20
+  T.expectEq(SKStore.IntFile(55), lazyB.get(ctxB, SKStore.IID(5)));
+  T.expectEq(SKStore.IntFile(205), lazyB.get(ctxB, SKStore.IID(20)));
+  T.expectEq(Some(SKStore.IntFile(1)), memoOut.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(
+    Some(SKStore.IntFile(0)),
+    parityOut.maybeGet(ctxB, SKStore.IID(0)),
+  );
+  // Top-3 smallest keys are 0, 1, 2
+  T.expectEq(3, top3.size(ctxB));
+  T.expectEq(Some(SKStore.IntFile(0)), top3.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(Some(SKStore.IntFile(20)), top3.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(None(), top3.maybeGet(ctxB, SKStore.IID(3)));
+
+  // Edit ONLY 3 keys in A:
+  // - key 5: 50 -> 500 (invalidates lazy[5], doubled[5])
+  // - key 12: 120 -> 199 (same century 1 -> MHandle cuts off memoOut!)
+  // - key 7: 70 -> 72 (same parity 0 -> getArrayFilter cuts off parityOut!)
+  tB1 = ctxB.getTick();
+  srcA.writeArray(ctxA, SKStore.IID(5), Array[SKStore.IntFile(500)]);
+  srcA.writeArray(ctxA, SKStore.IID(12), Array[SKStore.IntFile(199)]);
+  srcA.writeArray(ctxA, SKStore.IID(7), Array[SKStore.IntFile(72)]);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  // Verify O(|delta|): doubledFeed reports ONLY keys {5, 7, 12} out of 50!
+  doubledFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.IID(5), SKStore.IID(7), SKStore.IID(12)],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on doubled")
+  };
+  // LazyDir reflects updated key 5 while untouched key 20 stays valid
+  T.expectEq(SKStore.IntFile(505), lazyB.get(ctxB, SKStore.IID(5)));
+  T.expectEq(SKStore.IntFile(205), lazyB.get(ctxB, SKStore.IID(20)));
+  // MHandle cut off propagation (century still 1)
+  memoOutFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array<SKStore.IID>[], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on memoOut")
+  };
+  // getArrayFilter cut off propagation (parity still 0)
+  parityFeed.changesAfter(ctxB, tB1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array<SKStore.IID>[], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected reset on parity")
+  };
+
+  // Now cross century on key 12 (199 -> 205), flip parity on key 7 (72 -> 73),
+  // and delete key 0 so top-3 shifts to {1, 2, 3}!
+  tB2 = ctxB.getTick();
+  srcA.writeArray(ctxA, SKStore.IID(12), Array[SKStore.IntFile(205)]);
+  srcA.writeArray(ctxA, SKStore.IID(7), Array[SKStore.IntFile(73)]);
+  srcA.writeArray(ctxA, SKStore.IID(0), Array[]);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  T.expectEq(Some(SKStore.IntFile(2)), memoOut.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(
+    Some(SKStore.IntFile(1)),
+    parityOut.maybeGet(ctxB, SKStore.IID(0)),
+  );
+  T.expectEq(None(), top3.maybeGet(ctxB, SKStore.IID(0)));
+  T.expectEq(Some(SKStore.IntFile(30)), top3.maybeGet(ctxB, SKStore.IID(3)));
+  _ = tB2;
+}
+
+@test
+fun testMountDirOverflowResetTargetRemovedAndFeedOnMount(): void {
+  // Small maxJournalKeys = 3 so writing 5 keys forces FeedReset!
+  ctxA = SKStore.Context::mcreate{};
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_a/src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/ov_a/feed/"),
+    srcA,
+    1,
+    3,
+  );
+  ctxA.update();
+
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/ov_b/mount/"),
+    ctxA,
+    feedA,
+  );
+  // Attach a FeedDir directly onto `mountB` to test re-publishing a mount!
+  mountFeedName = SKStore.FeedDir::bindForTarget(ctxB, mountB.dirName, 10);
+  sumB = mountB.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/ov_b/sum/"),
+    (_ctx, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  ctxB.update();
+  T.expectEq(
+    Some(SKStore.IntFile(30)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+
+  // Trigger overflow in A (> 3 keys across 2 ticks without syncing B)
+  srcA.writeArray(ctxA, SKStore.IID(1), Array[]);
+  srcA.writeArray(ctxA, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  ctxA.update();
+  srcA.writeArray(ctxA, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  srcA.writeArray(ctxA, SKStore.IID(5), Array[SKStore.IntFile(50)]);
+  ctxA.update();
+
+  // Sync B handles FeedReset cleanly and notifies feed attached directly to mountB!
+  tMount = ctxB.getTick();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  // Remaining keys in A: 2(20), 3(30), 4(40), 5(50) -> sum = 140
+  T.expectEq(
+    Some(SKStore.IntFile(140)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  T.expectEq(true, ctxB.getChangedFeeds().contains(mountFeedName));
+  (isR, ch) = ctxB.feedChangesAfter(mountB.dirName, tMount);
+  T.expectEq(false, isR);
+  T.expectEq(true, ch.contains(SKStore.IID(1)));
+  T.expectEq(true, ch.contains(SKStore.IID(5)));
+
+  // Remove target dir in A -> mountB empties cleanly on sync!
+  ctxA.removeDir(srcA.dirName);
+  ctxA.update();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(0, mountB.size(ctxB));
+  T.expectEq(true, mountB.isEmpty(ctxB));
+  T.expectEq(
+    Some(SKStore.IntFile(0)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+
+  // Rebind feedA to a fresh dir -> mountB recovers seamlessly!
+  srcA2 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_a/src2/"),
+    Array[(SKStore.IID(9), SKStore.IntFile(99))],
+  );
+  feedA.rebind(ctxA, srcA2);
+  ctxA.update();
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(1, mountB.size(ctxB));
+  T.expectEq(
+    Some(SKStore.IntFile(99)),
+    sumB.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+}
+
 module end;

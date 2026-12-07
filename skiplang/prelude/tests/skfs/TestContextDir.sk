@@ -181,6 +181,318 @@ fun testContextDirParallelUpdatesMapFeedsAndTeardown(): void {
     Some(SKStore.IntFile(767)),
     grandTotal.maybeGet(parentCtx, SKStore.UnitID::singleton),
   );
+
+  // 6. syncMountFeed on a removed child unmounts cleanly!
+  tenants.remove(parentCtx, SKStore.SID("tenant_3"));
+  parentCtx.update();
+  T.expectEq(
+    true,
+    tenants.syncMountFeed(parentCtx, SKStore.SID("tenant_3"), mountT3),
+  );
+  T.expectEq(true, parentCtx.maybeGetMount(mountT3.dirName).isNone());
+}
+
+@test
+fun testContextDirChildrenMountingSharedCatalogInParallel(): void {
+  // Shared catalog context (like `std` in skc or global tables in SKDB)
+  catCtx = SKStore.Context::mcreate{};
+  catDir = catCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/catalog/prices/"),
+    Array::fillBy(20, i -> (SKStore.IID(i), SKStore.IntFile((i + 1) * 10))),
+  );
+  catFeed = SKStore.FeedHandle::create(
+    catCtx,
+    SKStore.DirName::create("/catalog/feeds/prices/"),
+    catDir,
+    20,
+  );
+  catCtx.update();
+  catSnap1 = catCtx.clone();
+
+  // Parent manages 12 isolated child contexts, each mounting `catalog` zero-copy!
+  parentCtx = SKStore.Context::mcreate{};
+  pkgs = SKStore.ContextDir::create(
+    parentCtx,
+    SKStore.DirName::create("/pkgs/"),
+    SKStore.IID::keyType,
+  );
+  mountName = SKStore.DirName::create("/child/mount_catalog/");
+  outName = SKStore.DirName::create("/child/out/");
+  outFeedName = SKStore.DirName::create("/child/feeds/out/");
+  mountHdl = SKStore.MountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    mountName,
+  );
+  outFeedHdl = SKStore.FeedHandle(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    outFeedName,
+  );
+
+  pkgs.updateKeysParallel(
+    parentCtx,
+    Array::fillBy(12, i -> {
+      key = SKStore.IID(i);
+      itemIdx = SKStore.IID(i % 20);
+      multiplier = i + 1;
+      (
+        key,
+        (c: mutable SKStore.Context) ~> {
+          m = SKStore.MountHandle::mount(c, mountName, catSnap1, catFeed);
+          local = c.mkdir(
+            SKStore.UnitID::keyType,
+            SKStore.IntFile::type,
+            SKStore.DirName::create("/child/local/"),
+            Array[(SKStore.UnitID::singleton, SKStore.IntFile(multiplier))],
+          );
+          out = local.map(
+            SKStore.UnitID::keyType,
+            SKStore.IntFile::type,
+            c,
+            outName,
+            (ctx, w, k, vs) ~> {
+              price = m.get(ctx, itemIdx).value;
+              w.set(k, SKStore.IntFile(price * vs.first.value))
+            },
+          );
+          _ = SKStore.FeedHandle::create(c, outFeedName, out, 10);
+          c.update();
+        },
+      )
+    }),
+  );
+
+  agg = pkgs.mapFeeds(
+    parentCtx,
+    SKStore.DirName::create("/parent/agg/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    outFeedName,
+    (_p, w, k, snap, _f) ~> {
+      outFeedHdl.maybeGet(snap, SKStore.UnitID::singleton).each(v ->
+        w.set(k, v)
+      )
+    },
+  );
+  parentCtx.update();
+
+  // Child 5: itemIdx = 5 -> price = 60, multiplier = 6 -> 360
+  T.expectEq(
+    Some(SKStore.IntFile(360)),
+    agg.maybeGet(parentCtx, SKStore.IID(5)),
+  );
+  // Child 0: itemIdx = 0 -> price = 10, multiplier = 1 -> 10
+  T.expectEq(
+    Some(SKStore.IntFile(10)),
+    agg.maybeGet(parentCtx, SKStore.IID(0)),
+  );
+
+  // Update ONLY price[5] in catalog (60 -> 100), then sync all 12 children in parallel!
+  catDir.writeArray(catCtx, SKStore.IID(5), Array[SKStore.IntFile(100)]);
+  catCtx.update();
+  catSnap2 = catCtx.clone();
+
+  pkgs.updateKeysParallel(
+    parentCtx,
+    Array::fillBy(12, i ->
+      (
+        SKStore.IID(i),
+        (c: mutable SKStore.Context) ~> {
+          _ = mountHdl.sync(c, catSnap2);
+          c.update();
+        },
+      )
+    ),
+  );
+  parentCtx.update();
+
+  // Child 5 updated to 100 * 6 = 600; child 0 unchanged at 10.
+  T.expectEq(
+    Some(SKStore.IntFile(600)),
+    agg.maybeGet(parentCtx, SKStore.IID(5)),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(10)),
+    agg.maybeGet(parentCtx, SKStore.IID(0)),
+  );
+}
+
+@test
+fun testContextDirParallelExceptionAndRandomizedStress(): void {
+  parentCtx = SKStore.Context::mcreate{};
+  shards = SKStore.ContextDir::create(
+    parentCtx,
+    SKStore.DirName::create("/shards/"),
+    SKStore.IID::keyType,
+  );
+  dataName = SKStore.DirName::create("/data/");
+  sumName = SKStore.DirName::create("/sum/");
+  sumFeedName = SKStore.DirName::create("/feeds/sum/");
+  dataHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dataName,
+  );
+  sumFeedHdl = SKStore.FeedHandle(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    sumFeedName,
+  );
+
+  // 1. Exception in one parallel worker surfaces cleanly without corrupting parent.
+  shards.updateKey(parentCtx, SKStore.IID(0), c -> {
+    d = c.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      dataName,
+      Array[(SKStore.IID(0), SKStore.IntFile(7))],
+    );
+    s = d.mapReduce(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      c,
+      sumName,
+      (_c, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+      SKStore.sumReducer(),
+    );
+    _ = SKStore.FeedHandle::create(c, sumFeedName, s, 5);
+    c.update();
+  });
+  parentCtx.update();
+
+  threw = false;
+  try {
+    shards.updateKeysParallel(
+      parentCtx,
+      Array[
+        (SKStore.IID(0), (_c: mutable SKStore.Context) ~> void),
+        (
+          SKStore.IID(1),
+          (_c: mutable SKStore.Context) ~> invariant_violation("worker boom"),
+        ),
+      ],
+    )
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectEq(true, threw);
+  // Shard 0 stayed intact and shard 1 was never committed!
+  T.expectEq(1, shards.size(parentCtx));
+  T.expectEq(
+    Some(SKStore.IntFile(7)),
+    sumFeedHdl.maybeGet(
+      shards.get(parentCtx, SKStore.IID(0)),
+      SKStore.UnitID::singleton,
+    ),
+  );
+
+  // 2. Randomized 20-round multi-shard stress test matching exact reference sum!
+  shardTotals = shards.mapFeeds(
+    parentCtx,
+    SKStore.DirName::create("/parent/shard_totals/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    sumFeedName,
+    (_p, w, k, snap, _f) ~> {
+      sumFeedHdl.maybeGet(snap, SKStore.UnitID::singleton).each(v ->
+        w.set(k, v)
+      )
+    },
+  );
+  grandSum = shardTotals.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    parentCtx,
+    SKStore.DirName::create("/parent/grand_sum/"),
+    (_c, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  parentCtx.update();
+
+  // Ground-truth model: shardId -> (rowId -> Int)
+  expected = mutable UnorderedMap<Int, mutable UnorderedMap<Int, Int>>[];
+  m0 = mutable UnorderedMap<Int, Int>[];
+  m0.set(0, 7);
+  expected.set(0, m0);
+
+  rand = Random::mcreate(42);
+  for (_round in Range(0, 20)) {
+    // Pick 1..4 distinct shards to mutate in parallel
+    nUpd = rand.random(1, 5);
+    chosen = mutable UnorderedSet<Int>[];
+    batch = mutable Vector<(SKStore.IID, mutable SKStore.Context ~> void)>[];
+    for (_ in Range(0, nUpd)) {
+      sid = rand.random(0, 8);
+      if (chosen.contains(sid)) continue;
+      chosen.insert(sid);
+      rowId = rand.random(0, 6);
+      val = rand.random(0, 50); // 0 = delete
+      if (!expected.containsKey(sid)) {
+        expected.set(sid, mutable UnorderedMap[])
+      };
+      if (val == 0) {
+        _ = expected[sid].maybeRemove(rowId)
+      } else {
+        expected[sid].set(rowId, val)
+      };
+      batch.push(
+        (
+          SKStore.IID(sid),
+          (c: mutable SKStore.Context) ~> {
+            if (c.unsafeMaybeGetEagerDir(dataName).isNone()) {
+              d = c.mkdir(
+                SKStore.IID::keyType,
+                SKStore.IntFile::type,
+                dataName,
+                Array[],
+              );
+              s = d.mapReduce(
+                SKStore.UnitID::keyType,
+                SKStore.IntFile::type,
+                c,
+                sumName,
+                (_c, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+                SKStore.sumReducer(),
+              );
+              _ = SKStore.FeedHandle::create(c, sumFeedName, s, 5);
+            };
+            if (val == 0) {
+              dataHdl.writeArray(c, SKStore.IID(rowId), Array[])
+            } else {
+              dataHdl.writeArray(
+                c,
+                SKStore.IID(rowId),
+                Array[SKStore.IntFile(val)],
+              )
+            };
+            c.update();
+          },
+        ),
+      )
+    };
+    shards.updateKeysParallel(parentCtx, batch.toArray());
+
+    // Occasionally tear down a random shard in O(1)
+    if (rand.random(0, 4) == 0) {
+      delId = rand.random(0, 8);
+      _ = expected.maybeRemove(delId);
+      shards.remove(parentCtx, SKStore.IID(delId))
+    };
+    parentCtx.update();
+
+    expectedGrand = 0;
+    for (_ => rows in expected) {
+      for (_ => v in rows) !expectedGrand = expectedGrand + v
+    };
+    actualGrand = grandSum
+      .maybeGet(parentCtx, SKStore.UnitID::singleton)
+      .map(x -> x.value)
+      .default(0);
+    T.expectEq(expectedGrand, actualGrand);
+  }
 }
 
 module end;
