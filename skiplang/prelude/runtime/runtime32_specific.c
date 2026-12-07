@@ -283,6 +283,11 @@ SkipInt SKIP_get_persistent_punched_bytes(void) {
   return 0;
 }
 
+void SKIP_palloc_register_pinned_types(void* mutex_sample, void* cond_sample) {
+  (void)mutex_sample;
+  (void)cond_sample;
+}
+
 SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   (void)threshold;
   return 0;

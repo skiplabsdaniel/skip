@@ -312,12 +312,20 @@ void sk_global_unlock() {
 static SKIP_gc_type_t* sk_mutex_ty = NULL;
 static SKIP_gc_type_t* sk_cond_ty = NULL;
 
+void SKIP_palloc_register_pinned_types(void* mutex_sample, void* cond_sample) {
+  if (sk_mutex_ty == NULL && mutex_sample != NULL) {
+    sk_mutex_ty = get_gc_type((char*)mutex_sample);
+  }
+  if (sk_cond_ty == NULL && cond_sample != NULL) {
+    sk_cond_ty = get_gc_type((char*)cond_sample);
+  }
+}
+
 #ifdef __APPLE__
 // Darwin's pthread_mutex_t (64 bytes) does not fit in a Skip Mutex object, so
 // the object holds a pointer to a mutex in the persistent heap, which
 // SKIP_unfreeze_lock follows. The mutex lives as long as the heap.
 void SKIP_mutex_init(pthread_mutex_t** handle) {
-  if (sk_mutex_ty == NULL) sk_mutex_ty = get_gc_type((char*)handle);
   int was_locked = sk_thread_has_lock;
   if (!was_locked) {
     sk_global_lock();
@@ -329,7 +337,6 @@ void SKIP_mutex_init(pthread_mutex_t** handle) {
   *handle = lock;
 #else
 void SKIP_mutex_init(pthread_mutex_t* lock) {
-  if (sk_mutex_ty == NULL) sk_mutex_ty = get_gc_type((char*)lock);
   if (sizeof(pthread_mutex_t) > 48) {
     fprintf(stderr, "Internal error: mutex object too large for this arch\n");
   }
@@ -374,7 +381,6 @@ void SKIP_mutex_unlock(pthread_mutex_t* lock) {
 }
 
 void SKIP_cond_init(pthread_cond_t* cond) {
-  if (sk_cond_ty == NULL) sk_cond_ty = get_gc_type((char*)cond);
 #ifdef __APPLE__
   _Static_assert(sizeof(pthread_cond_t) <= 48,
                  "pthread_cond_t must fit in a Skip Condition object");
@@ -2373,7 +2379,7 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   if (ginfo == NULL) return 0;
   if (!(threshold > 0.0)) return 0;  // rejects <= 0 and NaN
   int acquired = 0;
-  if (!sk_is_locked) {
+  if (!sk_thread_has_lock) {
     sk_global_lock();
     acquired = 1;
   }

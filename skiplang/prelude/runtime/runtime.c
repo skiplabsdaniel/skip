@@ -292,7 +292,11 @@ static sk_b3_memo_entry_t* sk_b3_memo_insert(sk_b3_memo_t* m, uintptr_t key,
   size_t mask = m->cap - 1;
   size_t idx = sk_b3_memo_hash(key) & mask;
   while (m->entries[idx].state != 0) {
-    if (m->entries[idx].key == key) return &m->entries[idx];
+    if (m->entries[idx].key == key) {
+      m->entries[idx].state = 1;
+      m->entries[idx].depth = depth;
+      return &m->entries[idx];
+    }
     idx = (idx + 1) & mask;
   }
   m->entries[idx].key = key;
@@ -308,6 +312,7 @@ typedef struct {
   size_t len;
   size_t elem;
   size_t word;
+  int has_cycle;
   sk_blake3_stream_t st;
 } sk_b3_frame_t;
 
@@ -358,7 +363,12 @@ char* SKIP_canonical_blake3(char* root) {
         continue;
       }
       SKIP_gc_type_t* ty = get_gc_type(cur);
-      if (ty != NULL && ty == epointer_ty) {
+      if (ty == NULL) {
+        uint8_t tag = 0x08;
+        sk_blake3_stream_update(dst_st, &tag, 1);
+        continue;
+      }
+      if (ty == epointer_ty) {
         uint8_t hdr[9];
         hdr[0] = 0x05;
         uint64_t tid = (uint64_t)ty->m_typeIdentity;
@@ -385,14 +395,18 @@ char* SKIP_canonical_blake3(char* root) {
       }
 
       // Reference-bearing object: check structural digest memo / cycle guard.
+      // Only strictly acyclic subgraphs are cached in state 2; cyclic frames
+      // transition to state 3 so they are re-traversed from each entry point
+      // (preserving canonicality and avoiding collisions on cyclic graphs).
       sk_b3_memo_entry_t* hit = sk_b3_memo_find(&memo, key);
-      if (hit != NULL) {
+      if (hit != NULL && hit->state != 3) {
         if (hit->state == 2) {
           uint8_t buf[33];
           buf[0] = 0x06;
           memcpy(buf + 1, hit->digest, 32);
           sk_blake3_stream_update(dst_st, buf, 33);
         } else {
+          if (sp > 0) frames[sp - 1].has_cycle = 1;
           uint8_t buf[5];
           buf[0] = 0x07;
           uint32_t rel = (uint32_t)(sp - (size_t)hit->depth);
@@ -418,6 +432,7 @@ char* SKIP_canonical_blake3(char* root) {
       nf->len = len;
       nf->elem = 0;
       nf->word = 0;
+      nf->has_cycle = 0;
       sk_blake3_stream_init(&nf->st);
       uint8_t hdr[17];
       hdr[0] = ty_is_array(ty) ? 0x02 : 0x03;
@@ -466,12 +481,20 @@ char* SKIP_canonical_blake3(char* root) {
       sk_blake3_stream_update(&f->st, &end_tag, 1);
       uint8_t sub_digest[32];
       sk_blake3_stream_finalize256(&f->st, sub_digest);
+      int cyclic = f->has_cycle;
       sk_b3_memo_entry_t* entry = sk_b3_memo_find(&memo, (uintptr_t)f->obj);
       if (entry != NULL) {
-        memcpy(entry->digest, sub_digest, 32);
-        entry->state = 2;
+        if (cyclic) {
+          entry->state = 3;
+        } else {
+          memcpy(entry->digest, sub_digest, 32);
+          entry->state = 2;
+        }
       }
       sp--;
+      if (cyclic && sp > 0) {
+        frames[sp - 1].has_cycle = 1;
+      }
       sk_blake3_stream_t* parent_st = sp > 0 ? &frames[sp - 1].st : &root_st;
       uint8_t buf[33];
       buf[0] = 0x06;

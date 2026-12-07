@@ -598,8 +598,11 @@ static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
 static int sk_gc_owns_ptr(const void* ptr) {
   if (ptr == NULL) return 0;
   if (sk_gc_enabled && sk_gc_heap_owns_ptr(&g_gc_heap, ptr)) return 1;
+  // Return 2 for parent-thread GC heap pointers: read-only shared across
+  // concurrent `parallel_map` workers so `SKIP_intern_shared` must NOT mutate
+  // their headers in place.
   if (g_gc_parent_heap != NULL && sk_gc_heap_owns_ptr(g_gc_parent_heap, ptr)) {
-    return 1;
+    return 2;
   }
   return 0;
 }
