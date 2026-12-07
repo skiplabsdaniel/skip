@@ -1252,6 +1252,8 @@ fun link(
       config.output,
       "--no-entry",
       "-allow-undefined",
+      "--export-if-defined=SKIP_gc_get_frame",
+      "--export-if-defined=SKIP_gc_restore_frame",
     ].concat(kWasmLinkEHArgs)
       .concat(stripArgs)
       .concat(ltoArgs)

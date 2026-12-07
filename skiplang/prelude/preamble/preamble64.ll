@@ -45,8 +45,8 @@ define void @SKIP_awaitableThrow(ptr, ptr) {
 
 ; Obstack
 
-declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
-declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
+declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_calloc_scan(i64) allocsize(0)
@@ -73,7 +73,7 @@ define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysi
 declare void @SKIP_Obstack_collect0(ptr) nounwind willreturn
 declare ptr @SKIP_Obstack_collect1(ptr, ptr) nounwind willreturn
 declare void @SKIP_Obstack_collect(ptr, ptr, i64) nounwind willreturn
-declare noalias align 8 ptr @SKIP_Obstack_shallowClone(i64, ptr readonly captures(none) nonnull) nofree
+declare noalias align 8 ptr @SKIP_Obstack_shallowClone(i64, ptr readonly captures(none) nonnull)
 
 define void @SKIP_Obstack_inl_collect(ptr, ptr, i64) alwaysinline nounwind uwtable {
   ret void
@@ -98,10 +98,10 @@ define void @SKIP_Obstack_store(ptr %obj, ptr %val) alwaysinline nounwind uwtabl
 
 ; String
 
-declare noalias align 8 ptr @SKIP_String_concat2(ptr readonly captures(none), ptr readonly captures(none)) nofree willreturn
+declare noalias align 8 ptr @SKIP_String_concat2(ptr readonly captures(none), ptr readonly captures(none)) willreturn
 declare i64 @SKIP_String_cmp(ptr captures(none), ptr captures(none)) memory(argmem: read) willreturn nounwind
 declare i64 @SKIP_String_hash(ptr captures(none)) memory(argmem: read) willreturn nounwind
-declare align 8 ptr @SKIP_Float_toString(double) nofree
+declare align 8 ptr @SKIP_Float_toString(double)
 
 define i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) nounwind willreturn memory(argmem: read) {
   %3 = call i64 @SKIP_String_cmp(ptr %0, ptr %1)

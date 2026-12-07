@@ -186,6 +186,8 @@ interface Exported {
     addr: ptr<Internal.Raw>,
     size: int,
   ) => ptr<Internal.String>;
+  sk_string_alloc?: (size: int) => ptr<Internal.String>;
+  sk_string_set_hash?: (strPtr: ptr<Internal.String>) => void;
   SKIP_createByteArray: (size: int) => ptr<Internal.Array<Internal.Byte>>;
   SKIP_createFloatArray: (size: int) => ptr<Internal.Array<Internal.Float>>;
   SKIP_createUInt32Array: (size: int) => ptr<Internal.Array<Internal.UInt32>>;
@@ -386,17 +388,16 @@ export class Utils {
     return this.env.decodeUTF8(utf8);
   };
   exportString = (s: string): ptr<Internal.String> => {
-    const data = new Uint8Array(this.exports.memory.buffer);
+    const tmp = new Uint8Array(s.length * 3);
     let i = 0;
-    const addr = this.exports.SKIP_Obstack_alloc(s.length * 4);
     for (let ci = 0; ci != s.length; ci++) {
       let c = s.charCodeAt(ci);
       if (c < 128) {
-        data[addr + i++] = c;
+        tmp[i++] = c;
         continue;
       }
       if (c < 2048) {
-        data[addr + i++] = (c >> 6) | 192;
+        tmp[i++] = (c >> 6) | 192;
       } else {
         if (c > 0xd7ff && c < 0xdc00) {
           if (++ci >= s.length)
@@ -407,13 +408,26 @@ export class Utils {
               `UTF-8 encode: second surrogate character 0x${c2.toString(16)} at index ${ci} out of range`,
             );
           c = 0x10000 + ((c & 0x03ff) << 10) + (c2 & 0x03ff);
-          data[addr + i++] = (c >> 18) | 240;
-          data[addr + i++] = ((c >> 12) & 63) | 128;
-        } else data[addr + i++] = (c >> 12) | 224;
-        data[addr + i++] = ((c >> 6) & 63) | 128;
+          tmp[i++] = (c >> 18) | 240;
+          tmp[i++] = ((c >> 12) & 63) | 128;
+        } else tmp[i++] = (c >> 12) | 224;
+        tmp[i++] = ((c >> 6) & 63) | 128;
       }
-      data[addr + i++] = (c & 63) | 128;
+      tmp[i++] = (c & 63) | 128;
     }
+    // Allocate a valid Skip String directly (single allocation, no unrooted
+    // headerless scratch buffer in the local-GC heap) when the Wasm module
+    // exports `sk_string_alloc` + `sk_string_set_hash`.
+    if (this.exports.sk_string_alloc && this.exports.sk_string_set_hash) {
+      const strPtr = this.exports.sk_string_alloc(i);
+      new Uint8Array(this.exports.memory.buffer, strPtr, i).set(
+        tmp.subarray(0, i),
+      );
+      this.exports.sk_string_set_hash(strPtr);
+      return strPtr;
+    }
+    const addr = this.exports.SKIP_Obstack_alloc(i);
+    new Uint8Array(this.exports.memory.buffer, addr, i).set(tmp.subarray(0, i));
     return this.exports.sk_string_create(addr, i);
   };
   importBytes = (

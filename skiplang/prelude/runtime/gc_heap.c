@@ -32,6 +32,7 @@
 
 static __thread sk_gc_frame_t* sk_gc_stack_top = NULL;
 static __thread void* sk_gc_exn_root = NULL;
+extern void* SKIP_getExn(void);
 static __thread int sk_gc_enabled = 0;
 static __thread int sk_gc_in_collect = 0;
 
@@ -73,7 +74,8 @@ static int sk_gc_is_active(void) {
 #define SK_GC_SMALL_SLOTS 128
 #define SK_GC_BITMAP_WORDS 64  // 4096 bits: covers >= 16 B slots in 64 KiB
 #define SK_GC_HDR_SIZE ((size_t)64)
-#define SK_GC_DATA_START (SK_GC_HDR_SIZE + SK_GC_BITMAP_WORDS * sizeof(uint64_t))
+#define SK_GC_DATA_START \
+  (SK_GC_HDR_SIZE + SK_GC_BITMAP_WORDS * sizeof(uint64_t))
 
 #define SK_GC_KIND_SCAN 0
 #define SK_GC_KIND_NOSCAN 1
@@ -268,7 +270,8 @@ static void sk_gc_block_set_rebuild(size_t new_cap) {
 static void sk_gc_block_set_insert(sk_gc_block_t* blk) {
   if (g_gc_heap.block_set == NULL ||
       (g_gc_heap.block_set_len + 1) * 10 >= g_gc_heap.block_set_cap * 7) {
-    size_t nc = g_gc_heap.block_set_cap == 0 ? 256 : g_gc_heap.block_set_cap * 2;
+    size_t nc =
+        g_gc_heap.block_set_cap == 0 ? 256 : g_gc_heap.block_set_cap * 2;
     sk_gc_block_set_rebuild(nc);
     return;
   }
@@ -453,6 +456,10 @@ void SKIP_gc_collect(void) {
   }
   if (sk_gc_exn_root != NULL) {
     sk_stack_push(&stack, (void**)sk_gc_exn_root, NULL);
+  }
+  void* active_exn = SKIP_getExn();
+  if (active_exn != NULL && active_exn != sk_gc_exn_root) {
+    sk_stack_push(&stack, (void**)active_exn, NULL);
   }
 
   while (stack.head > 0) {

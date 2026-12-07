@@ -43,6 +43,9 @@ char* sk_get_external_pointer(void) {
 void SKIP_destroy_Obstack(void* p) {
   (void)p;
 }
+void SKIP_gc_set_exn_root(void* exc) {
+  (void)exc;
+}
 
 char* SKIP_Obstack_alloc(size_t size) {
   return (char*)sk_malloc(size);

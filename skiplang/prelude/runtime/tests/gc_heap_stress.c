@@ -33,6 +33,9 @@ void SKIP_throw_cruntime(int32_t code) {
   fprintf(stderr, "SKIP_throw_cruntime(%" PRId32 ")\n", code);
   exit(code);
 }
+void* SKIP_getExn(void) {
+  return NULL;
+}
 void SKIP_invalid_utf8(void) {
   abort();
 }

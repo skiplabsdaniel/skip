@@ -394,6 +394,8 @@ void sk_persist_consts();
 void sk_pfree_size(void*, size_t);
 void sk_print_int(SkipInt);
 void sk_staging();
+char* sk_string_alloc(uint32_t size);
+void sk_string_set_hash(char* obj);
 char* sk_string_create(const char* buffer, uint32_t size);
 void sk_string_check_c_safe(char* str);
 void throw_Invalid_utf8();
