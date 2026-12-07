@@ -553,10 +553,54 @@ static void sk_gc_remset_clear(void) {
 /* Space-aware generational write barrier. */
 /*****************************************************************************/
 
+static __thread const sk_gc_heap_t* g_gc_parent_heap = NULL;
+
+const void* sk_gc_get_current_heap(void) {
+  return sk_gc_enabled ? (const void*)&g_gc_heap : NULL;
+}
+
+void sk_gc_set_parent_heap(const void* parent) {
+  g_gc_parent_heap = (const sk_gc_heap_t*)parent;
+}
+
+static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
+  if (h == NULL || ptr == NULL) return 0;
+  if (h->block_set != NULL) {
+    uintptr_t base = (uintptr_t)ptr & ~SK_GC_BLOCK_MASK;
+    size_t mask = h->block_set_cap - 1;
+    size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
+    while (h->block_set[idx] != 0) {
+      if (h->block_set[idx] == base) return 1;
+      idx = (idx + 1) & mask;
+    }
+  }
+  if (h->large_set != NULL && h->large_set_len > 0) {
+    uintptr_t p = (uintptr_t)ptr;
+    if (p < sizeof(sk_array_t)) return 0;
+    size_t mask = h->large_set_cap - 1;
+    const size_t offs[3] = {
+        offsetof(sk_class_inst_t, data),
+        offsetof(sk_array_t, data),
+        sk_string_header_size,
+    };
+    for (size_t i = 0; i < 3; i++) {
+      uintptr_t key = p - offs[i];
+      size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
+      while (h->large_set[idx] != NULL) {
+        if ((uintptr_t)(h->large_set[idx] + 1) == key) return 1;
+        idx = (idx + 1) & mask;
+      }
+    }
+  }
+  return 0;
+}
+
 static int sk_gc_owns_ptr(const void* ptr) {
-  if (!sk_gc_enabled || ptr == NULL) return 0;
-  if (sk_gc_find_block(ptr) != NULL) return 1;
-  if (sk_gc_find_large_obj(ptr) != NULL) return 1;
+  if (ptr == NULL) return 0;
+  if (sk_gc_enabled && sk_gc_heap_owns_ptr(&g_gc_heap, ptr)) return 1;
+  if (g_gc_parent_heap != NULL && sk_gc_heap_owns_ptr(g_gc_parent_heap, ptr)) {
+    return 1;
+  }
   return 0;
 }
 

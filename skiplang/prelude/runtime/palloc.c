@@ -309,11 +309,15 @@ void sk_global_unlock() {
 /* Mutexes/Condition variables. */
 /*****************************************************************************/
 
+static SKIP_gc_type_t* sk_mutex_ty = NULL;
+static SKIP_gc_type_t* sk_cond_ty = NULL;
+
 #ifdef __APPLE__
 // Darwin's pthread_mutex_t (64 bytes) does not fit in a Skip Mutex object, so
 // the object holds a pointer to a mutex in the persistent heap, which
 // SKIP_unfreeze_lock follows. The mutex lives as long as the heap.
 void SKIP_mutex_init(pthread_mutex_t** handle) {
+  if (sk_mutex_ty == NULL) sk_mutex_ty = get_gc_type((char*)handle);
   int was_locked = sk_thread_has_lock;
   if (!was_locked) {
     sk_global_lock();
@@ -325,6 +329,7 @@ void SKIP_mutex_init(pthread_mutex_t** handle) {
   *handle = lock;
 #else
 void SKIP_mutex_init(pthread_mutex_t* lock) {
+  if (sk_mutex_ty == NULL) sk_mutex_ty = get_gc_type((char*)lock);
   if (sizeof(pthread_mutex_t) > 48) {
     fprintf(stderr, "Internal error: mutex object too large for this arch\n");
   }
@@ -369,6 +374,7 @@ void SKIP_mutex_unlock(pthread_mutex_t* lock) {
 }
 
 void SKIP_cond_init(pthread_cond_t* cond) {
+  if (sk_cond_ty == NULL) sk_cond_ty = get_gc_type((char*)cond);
 #ifdef __APPLE__
   _Static_assert(sizeof(pthread_cond_t) <= 48,
                  "pthread_cond_t must fit in a Skip Condition object");
@@ -2253,8 +2259,10 @@ static void* sk_compact_clone_graph(void* root) {
     }
 
     SKIP_gc_type_t* ty = get_gc_type(src);
-    // Never duplicate ExternalPointer objects (destructor must run once).
-    if (ty == epointer_ty) {
+    // Never duplicate ExternalPointer, Mutex, or Condition objects in place:
+    // destructors must run once and POSIX mutexes/condvars cannot be memcpy'd.
+    if (ty == epointer_ty || (sk_mutex_ty != NULL && ty == sk_mutex_ty) ||
+        (sk_cond_ty != NULL && ty == sk_cond_ty)) {
       sk_incr_ref_count(src);
       *cell.slot = src;
       continue;
@@ -2313,6 +2321,10 @@ static size_t sk_detach_partial_segs(sk_pool_t* pool, sk_seg_t*** out_list) {
   size_t cap = 64;
   size_t len = 0;
   sk_seg_t** list = (sk_seg_t**)malloc(cap * sizeof(sk_seg_t*));
+  if (list == NULL) {
+    fprintf(stderr, "Error: out of memory detaching segments for compaction\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
     sk_seg_t* seg = pool->partial[s];
     pool->partial[s] = NULL;
@@ -2323,7 +2335,14 @@ static size_t sk_detach_partial_segs(sk_pool_t* pool, sk_seg_t*** out_list) {
       seg->in_partial = 0;
       if (len == cap) {
         cap *= 2;
-        list = (sk_seg_t**)realloc(list, cap * sizeof(sk_seg_t*));
+        sk_seg_t** nl = (sk_seg_t**)realloc(list, cap * sizeof(sk_seg_t*));
+        if (nl == NULL) {
+          free(list);
+          fprintf(stderr,
+                  "Error: out of memory growing compaction segment list\n");
+          exit(ERROR_OUT_OF_MEMORY);
+        }
+        list = nl;
       }
       list[len++] = seg;
       seg = next;
@@ -2352,9 +2371,19 @@ static void sk_reattach_surviving_partials(sk_pool_t* pool, sk_seg_t** list,
 // via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED`. Returns 1 if compacted, else 0.
 SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   if (ginfo == NULL) return 0;
-  sk_global_lock();
-  if (ginfo->contexts == NULL) {
-    sk_global_unlock();
+  if (!(threshold > 0.0)) return 0;  // rejects <= 0 and NaN
+  int acquired = 0;
+  if (!sk_is_locked) {
+    sk_global_lock();
+    acquired = 1;
+  }
+  void* old_root = ginfo->contexts;
+  // Bail out if there is no root or if another reader/transaction holds a
+  // borrowed reference (cloning while refcount > 1 would double live memory
+  // without freeing old segments).
+  if (old_root == NULL || sk_is_static(old_root) ||
+      sk_get_ref_count(old_root) != 1) {
+    if (acquired) sk_global_unlock();
     return 0;
   }
   size_t live = (size_t)SKIP_get_persistent_live_bytes();
@@ -2363,7 +2392,7 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   size_t active_file = mapped > punched ? (mapped - punched) : 0;
   if (active_file == 0 ||
       (threshold < 1.0 && (double)live / (double)active_file >= threshold)) {
-    sk_global_unlock();
+    if (acquired) sk_global_unlock();
     return 0;
   }
 
@@ -2373,15 +2402,18 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   size_t b_saved_len =
       binfo != NULL ? sk_detach_partial_segs(&binfo->pool, &b_saved) : 0;
 
-  void* old_root = ginfo->contexts;
   void* new_root = sk_compact_clone_graph(old_root);
-  ginfo->contexts = new_root;
+  if (ginfo->fileName != NULL) {
+    sk_commit((Contexts)new_root, 1);
+  } else {
+    ginfo->contexts = new_root;
+  }
   sk_free_root(old_root);
 
   sk_reattach_surviving_partials(&ginfo->pool, g_saved, g_saved_len);
   if (binfo != NULL) {
     sk_reattach_surviving_partials(&binfo->pool, b_saved, b_saved_len);
   }
-  sk_global_unlock();
+  if (acquired) sk_global_unlock();
   return 1;
 }

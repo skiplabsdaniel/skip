@@ -66,13 +66,15 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   std::vector<ParallelMapWorker> state(workers);
   ParallelMapThreads pool;
   pool.threads.reserve(workers);
+  const void* parent_gc = sk_gc_get_current_heap();
   for (int64_t i = 0; i < workers; i++) {
     auto& worker = state[i];
     worker.start = count * i / workers;
     worker.end = count * (i + 1) / workers;
-    pool.threads.emplace_back([&worker, job, i]() {
+    pool.threads.emplace_back([&worker, job, i, parent_gc]() {
       in_parallel_map = true;
       parallel_map_worker_id = i + 1;
+      sk_gc_set_parent_heap(parent_gc);
       SKIP_new_Obstack();
       try {
         worker.results =
@@ -81,6 +83,7 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
         worker.error = std::current_exception();
       }
       worker.arena = SKIP_detach_Obstack();
+      sk_gc_set_parent_heap(nullptr);
       in_parallel_map = false;
       parallel_map_worker_id = 0;
     });

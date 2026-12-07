@@ -269,8 +269,10 @@ uint32_t SKIP_get_persistent_size() {
   return (uint32_t)bump_pointer;
 }
 
+extern unsigned long total_size;
+
 SkipInt SKIP_get_persistent_live_bytes(void) {
-  return (SkipInt)SKIP_get_persistent_size();
+  return (SkipInt)total_size;
 }
 
 SkipInt SKIP_get_persistent_mapped_bytes(void) {

@@ -171,6 +171,8 @@ void SKIP_Unsafe_array_set_byte(uint8_t* arr, SkipInt index, uint8_t value) {
 // Bounded structural byte-size estimator (native 64-bit & Wasm32).
 // Walks up to 512 unique objects using stack-only buffers (zero allocation) so
 // LazyDir can enforce a byte budget without user-supplied size callbacks.
+extern SKIP_gc_type_t* epointer_ty;
+
 SkipInt SKIP_estimate_bytes(char* root) {
   if (root == NULL) return 0;
   char* work[512];
@@ -185,8 +187,8 @@ SkipInt SKIP_estimate_bytes(char* root) {
     char* obj = work[--sp];
     if (obj == NULL) continue;
     uintptr_t key = (uintptr_t)obj;
-    // Ignore sentinel values (e.g. FastOption.SentinelOption = -1).
-    if (key < 64 || key == (uintptr_t)-1) continue;
+    // Ignore sentinel values (e.g. FastOption.SentinelOption = -1, -2, ...).
+    if (key < 64 || key >= (uintptr_t)-64) continue;
 
     // Open-addressed visited check (capacity 1024).
     size_t idx = ((key >> 3) ^ (key >> 13)) & 1023;
@@ -213,7 +215,7 @@ SkipInt SKIP_estimate_bytes(char* root) {
     size_t elem_sz = (size_t)ty->m_userByteSize;
     total += (SkipInt)(left + elem_sz * len);
 
-    if ((ty->m_refsHintMask & 1) != 0) {
+    if (ty != epointer_ty && (ty->m_refsHintMask & 1) != 0) {
       size_t words = elem_sz / sizeof(void*);
       const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
       for (size_t e = 0; e < len && sp < 512; e++) {
@@ -231,20 +233,92 @@ SkipInt SKIP_estimate_bytes(char* root) {
 }
 
 typedef struct {
+  uintptr_t key;
+  uint32_t state;  // 0 = empty, 1 = in-progress, 2 = done
+  uint32_t depth;
+  uint8_t digest[32];
+} sk_b3_memo_entry_t;
+
+typedef struct {
+  sk_b3_memo_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_b3_memo_t;
+
+static size_t sk_b3_memo_hash(uintptr_t k) {
+  uint64_t x = (uint64_t)k;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static void sk_b3_memo_grow(sk_b3_memo_t* m) {
+  size_t ncap = m->cap == 0 ? 64 : m->cap * 2;
+  sk_b3_memo_entry_t* ne =
+      (sk_b3_memo_entry_t*)sk_malloc(ncap * sizeof(sk_b3_memo_entry_t));
+  memset(ne, 0, ncap * sizeof(sk_b3_memo_entry_t));
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < m->cap; i++) {
+    if (m->entries[i].state != 0) {
+      size_t idx = sk_b3_memo_hash(m->entries[i].key) & mask;
+      while (ne[idx].state != 0) idx = (idx + 1) & mask;
+      ne[idx] = m->entries[i];
+    }
+  }
+  if (m->entries != NULL) {
+    sk_free_size(m->entries, m->cap * sizeof(sk_b3_memo_entry_t));
+  }
+  m->entries = ne;
+  m->cap = ncap;
+}
+
+static sk_b3_memo_entry_t* sk_b3_memo_find(sk_b3_memo_t* m, uintptr_t key) {
+  if (m->cap == 0) return NULL;
+  size_t mask = m->cap - 1;
+  size_t idx = sk_b3_memo_hash(key) & mask;
+  while (m->entries[idx].state != 0) {
+    if (m->entries[idx].key == key) return &m->entries[idx];
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static sk_b3_memo_entry_t* sk_b3_memo_insert(sk_b3_memo_t* m, uintptr_t key,
+                                             uint32_t depth) {
+  if ((m->len + 1) * 10 >= m->cap * 7) {
+    sk_b3_memo_grow(m);
+  }
+  size_t mask = m->cap - 1;
+  size_t idx = sk_b3_memo_hash(key) & mask;
+  while (m->entries[idx].state != 0) {
+    if (m->entries[idx].key == key) return &m->entries[idx];
+    idx = (idx + 1) & mask;
+  }
+  m->entries[idx].key = key;
+  m->entries[idx].state = 1;
+  m->entries[idx].depth = depth;
+  m->len++;
+  return &m->entries[idx];
+}
+
+typedef struct {
   char* obj;
   SKIP_gc_type_t* ty;
   size_t len;
   size_t elem;
   size_t word;
+  sk_blake3_stream_t st;
 } sk_b3_frame_t;
 
 // Canonical structural 256-bit BLAKE3 digest (64-char hex String).
-// Deterministic, pointer-address-independent, injective across types/lengths,
-// and portable across native 64-bit and Wasm32.
+// Deterministic, pointer-address-independent, O(|V|+|E|) on shared DAGs via
+// structural digest memoization, cycle-safe, and portable across 64-bit/Wasm32.
 char* SKIP_canonical_blake3(char* root) {
-  sk_blake3_stream_t st;
-  sk_blake3_stream_init(&st);
+  sk_blake3_stream_t root_st;
+  sk_blake3_stream_init(&root_st);
 
+  sk_b3_memo_t memo = {NULL, 0, 0};
   size_t cap = 64;
   size_t sp = 0;
   sk_b3_frame_t* frames =
@@ -254,20 +328,21 @@ char* SKIP_canonical_blake3(char* root) {
   int have_cur = 1;
 
   while (have_cur || sp > 0) {
+    sk_blake3_stream_t* dst_st = sp > 0 ? &frames[sp - 1].st : &root_st;
     if (have_cur) {
       have_cur = 0;
       if (cur == NULL) {
         uint8_t tag = 0x00;
-        sk_blake3_stream_update(&st, &tag, 1);
+        sk_blake3_stream_update(dst_st, &tag, 1);
         continue;
       }
       uintptr_t key = (uintptr_t)cur;
-      if (key < 64 || key == (uintptr_t)-1) {
+      if (key < 64 || key >= (uintptr_t)-64) {
         uint8_t buf[9];
         buf[0] = 0x04;
-        uint64_t v = (uint64_t)key;
+        uint64_t v = (uint64_t)(int64_t)(intptr_t)key;
         memcpy(buf + 1, &v, 8);
-        sk_blake3_stream_update(&st, buf, 9);
+        sk_blake3_stream_update(dst_st, buf, 9);
         continue;
       }
       if (SKIP_is_string(cur)) {
@@ -276,14 +351,74 @@ char* SKIP_canonical_blake3(char* root) {
         hdr[0] = 0x01;
         uint32_t sz = str->size;
         memcpy(hdr + 1, &sz, 4);
-        sk_blake3_stream_update(&st, hdr, 5);
+        sk_blake3_stream_update(dst_st, hdr, 5);
         if (sz > 0) {
-          sk_blake3_stream_update(&st, str->data, sz);
+          sk_blake3_stream_update(dst_st, str->data, sz);
         }
         continue;
       }
       SKIP_gc_type_t* ty = get_gc_type(cur);
+      if (ty != NULL && ty == epointer_ty) {
+        uint8_t hdr[9];
+        hdr[0] = 0x05;
+        uint64_t tid = (uint64_t)ty->m_typeIdentity;
+        memcpy(hdr + 1, &tid, 8);
+        sk_blake3_stream_update(dst_st, hdr, 9);
+        continue;
+      }
       size_t len = skip_object_len(ty, cur);
+      if ((ty->m_refsHintMask & 1) == 0) {
+        uint8_t hdr[17];
+        hdr[0] = ty_is_array(ty) ? 0x02 : 0x03;
+        uint64_t tid = (uint64_t)ty->m_typeIdentity;
+        uint32_t l32 = (uint32_t)len;
+        uint32_t usz = (uint32_t)ty->m_userByteSize;
+        memcpy(hdr + 1, &tid, 8);
+        memcpy(hdr + 9, &l32, 4);
+        memcpy(hdr + 13, &usz, 4);
+        sk_blake3_stream_update(dst_st, hdr, 17);
+        size_t total_bytes = (size_t)ty->m_userByteSize * len;
+        if (total_bytes > 0) {
+          sk_blake3_stream_update(dst_st, cur, total_bytes);
+        }
+        continue;
+      }
+
+      // Reference-bearing object: check structural digest memo / cycle guard.
+      sk_b3_memo_entry_t* hit = sk_b3_memo_find(&memo, key);
+      if (hit != NULL) {
+        if (hit->state == 2) {
+          uint8_t buf[33];
+          buf[0] = 0x06;
+          memcpy(buf + 1, hit->digest, 32);
+          sk_blake3_stream_update(dst_st, buf, 33);
+        } else {
+          uint8_t buf[5];
+          buf[0] = 0x07;
+          uint32_t rel = (uint32_t)(sp - (size_t)hit->depth);
+          memcpy(buf + 1, &rel, 4);
+          sk_blake3_stream_update(dst_st, buf, 5);
+        }
+        continue;
+      }
+      sk_b3_memo_insert(&memo, key, (uint32_t)sp);
+
+      if (sp == cap) {
+        size_t ncap = cap * 2;
+        sk_b3_frame_t* nf =
+            (sk_b3_frame_t*)sk_malloc(ncap * sizeof(sk_b3_frame_t));
+        memcpy(nf, frames, sp * sizeof(sk_b3_frame_t));
+        sk_free_size(frames, cap * sizeof(sk_b3_frame_t));
+        frames = nf;
+        cap = ncap;
+      }
+      sk_b3_frame_t* nf = &frames[sp++];
+      nf->obj = cur;
+      nf->ty = ty;
+      nf->len = len;
+      nf->elem = 0;
+      nf->word = 0;
+      sk_blake3_stream_init(&nf->st);
       uint8_t hdr[17];
       hdr[0] = ty_is_array(ty) ? 0x02 : 0x03;
       uint64_t tid = (uint64_t)ty->m_typeIdentity;
@@ -292,33 +427,7 @@ char* SKIP_canonical_blake3(char* root) {
       memcpy(hdr + 1, &tid, 8);
       memcpy(hdr + 9, &l32, 4);
       memcpy(hdr + 13, &usz, 4);
-      sk_blake3_stream_update(&st, hdr, 17);
-
-      if ((ty->m_refsHintMask & 1) == 0) {
-        size_t total_bytes = (size_t)ty->m_userByteSize * len;
-        if (total_bytes > 0) {
-          sk_blake3_stream_update(&st, cur, total_bytes);
-        }
-        continue;
-      }
-
-      if (len > 0) {
-        if (sp == cap) {
-          size_t ncap = cap * 2;
-          sk_b3_frame_t* nf =
-              (sk_b3_frame_t*)sk_malloc(ncap * sizeof(sk_b3_frame_t));
-          memcpy(nf, frames, sp * sizeof(sk_b3_frame_t));
-          sk_free_size(frames, cap * sizeof(sk_b3_frame_t));
-          frames = nf;
-          cap = ncap;
-        }
-        frames[sp].obj = cur;
-        frames[sp].ty = ty;
-        frames[sp].len = len;
-        frames[sp].elem = 0;
-        frames[sp].word = 0;
-        sp++;
-      }
+      sk_blake3_stream_update(&nf->st, hdr, 17);
       continue;
     }
 
@@ -334,35 +443,50 @@ char* SKIP_canonical_blake3(char* root) {
         size_t w = f->word++;
         if ((f->ty->m_refMask[w / mask_bits] >> (w % mask_bits)) & 1) {
           uint8_t rtag = 0xFE;
-          sk_blake3_stream_update(&st, &rtag, 1);
+          sk_blake3_stream_update(&f->st, &rtag, 1);
           cur = *(char**)(elem_ptr + w * sizeof(void*));
           have_cur = 1;
           descended = 1;
           break;
         } else {
-          sk_blake3_stream_update(&st, elem_ptr + w * sizeof(void*),
+          sk_blake3_stream_update(&f->st, elem_ptr + w * sizeof(void*),
                                   sizeof(void*));
         }
       }
       if (descended) break;
       size_t tail = elem_sz - words * sizeof(void*);
       if (tail > 0) {
-        sk_blake3_stream_update(&st, elem_ptr + words * sizeof(void*), tail);
+        sk_blake3_stream_update(&f->st, elem_ptr + words * sizeof(void*), tail);
       }
       f->elem++;
       f->word = 0;
     }
     if (!descended) {
       uint8_t end_tag = 0xFF;
-      sk_blake3_stream_update(&st, &end_tag, 1);
+      sk_blake3_stream_update(&f->st, &end_tag, 1);
+      uint8_t sub_digest[32];
+      sk_blake3_stream_finalize256(&f->st, sub_digest);
+      sk_b3_memo_entry_t* entry = sk_b3_memo_find(&memo, (uintptr_t)f->obj);
+      if (entry != NULL) {
+        memcpy(entry->digest, sub_digest, 32);
+        entry->state = 2;
+      }
       sp--;
+      sk_blake3_stream_t* parent_st = sp > 0 ? &frames[sp - 1].st : &root_st;
+      uint8_t buf[33];
+      buf[0] = 0x06;
+      memcpy(buf + 1, sub_digest, 32);
+      sk_blake3_stream_update(parent_st, buf, 33);
     }
   }
 
   sk_free_size(frames, cap * sizeof(sk_b3_frame_t));
+  if (memo.entries != NULL) {
+    sk_free_size(memo.entries, memo.cap * sizeof(sk_b3_memo_entry_t));
+  }
 
   uint8_t digest[32];
-  sk_blake3_stream_finalize256(&st, digest);
+  sk_blake3_stream_finalize256(&root_st, digest);
   static const char hex_chars[16] = "0123456789abcdef";
   char hex[64];
   for (size_t i = 0; i < 32; i++) {
