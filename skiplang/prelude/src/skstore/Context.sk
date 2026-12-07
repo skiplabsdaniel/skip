@@ -904,6 +904,7 @@ mutable class Context private {
     Tick,
     SortedSet<DirName>,
   > = SortedMap[],
+  private mutable mounts: SortedMap<DirName, MountInfo> = SortedMap[],
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1119,6 +1120,7 @@ mutable class Context private {
       changedFeeds => this.changedFeeds,
       changedFeedsTick => this.changedFeedsTick,
       deletedDirs => this.deletedDirs,
+      mounts => this.mounts,
     }
   }
 
@@ -1163,6 +1165,7 @@ mutable class Context private {
     this.!changedFeeds = ctx.changedFeeds;
     this.!changedFeedsTick = ctx.changedFeedsTick;
     this.!deletedDirs = ctx.deletedDirs;
+    this.!mounts = ctx.mounts;
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -1811,6 +1814,27 @@ mutable class Context private {
     }
   }
 
+  readonly fun maybeGetMount(mountName: DirName): ?MountInfo {
+    this.mounts.maybeGet(mountName)
+  }
+
+  readonly fun getMount(mountName: DirName): MountInfo {
+    this.mounts.maybeGet(mountName) match {
+    | None() -> invariant_violation(`MountDir ${mountName} does not exist`)
+    | Some(info) -> info
+    }
+  }
+
+  mutable fun setMount(info: MountInfo): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.set(info.mountName, info);
+  }
+
+  mutable fun removeMount(mountName: DirName): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.remove(mountName);
+  }
+
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
     this.feeds.maybeGet(feedName)
   }
@@ -2451,6 +2475,7 @@ class Contexts(
   main: Context,
   forks: SortedMap<String, Fork> = SortedMap[],
   snapshots: SortedMap<String, ContextSnapshot> = SortedMap[],
+  named: SortedMap<String, Context> = SortedMap[],
 ) {
   //
   fun get(optName: ?String): Context {
@@ -2465,6 +2490,18 @@ class Contexts(
     for (_ => fork in this.forks) !acc = min(acc, fork.from);
     for (_ => snap in this.snapshots) !acc = min(acc, snap.tick);
     acc
+  }
+
+  fun withNamed(name: String, ctx: Context): Contexts {
+    this with {named => this.named.set(name, ctx)}
+  }
+
+  fun withoutNamed(name: String): Contexts {
+    this with {named => this.named.remove(name)}
+  }
+
+  fun maybeGetNamed(name: String): ?Context {
+    this.named.maybeGet(name)
   }
 
   fun withSnapshot(
@@ -2748,6 +2785,64 @@ fun getMinActiveTick(): Tick {
   gUnsafeFree(contexts);
   gGlobalUnlock();
   minTick
+}
+
+fun registerNamedContext(
+  name: String,
+  ctx: Context,
+  isSync: Bool = false,
+): void {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  new_contexts = contexts.withNamed(name, ctx);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+}
+
+fun removeNamedContext(name: String, isSync: Bool = false): void {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  if (!contexts.named.containsKey(name)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    return void
+  };
+  new_contexts = contexts.withoutNamed(name);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+}
+
+fun maybeGetNamedContext(name: String): ?Context {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  res = contexts.maybeGetNamed(name);
+  gUnsafeFree(contexts);
+  gGlobalUnlock();
+  res
+}
+
+// Run a mutation pass on an isolated named context outside the global lock
+// (allowing independent named contexts to compute in parallel), then commit
+// the updated frozen snapshot back into `Contexts.named[name]`.
+fun runNamedContext<T>(
+  name: String,
+  f: mutable Context -> T,
+  isSync: Bool = false,
+): T {
+  baseOpt = maybeGetNamedContext(name);
+  base = baseOpt match {
+  | None() -> invariant_violation(`Named context '${name}' does not exist`)
+  | Some(c) -> c
+  };
+  mctx = base.mclone();
+  res = f(mctx);
+  committed = mctx.clone();
+  registerNamedContext(name, committed, isSync);
+  res
 }
 
 @debug

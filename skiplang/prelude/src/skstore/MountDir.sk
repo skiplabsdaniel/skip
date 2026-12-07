@@ -1,0 +1,208 @@
+/*****************************************************************************/
+/* MountDir: zero-copy read-only cross-Context mount over a producer FeedDir. */
+/*****************************************************************************/
+
+module SKStore;
+
+class MountInfo(mountName: DirName, sourceFeedName: DirName, syncedTick: Tick)
+
+// Typed handle to a read-only mounted `FeedDir` inside a consumer `Context`.
+// Supports both direct reads (`get`, `maybeGet`, `getArray`, `items`, `size`,
+// `isEmpty`, `getArrayFilter`) AND reactive downstream pipelines (`map`,
+// `mapReduce`, `parallelMap`, `filter`) with zero row copying: the mount view
+// shares the producer's frozen `fixedData`/`data`/`reducer` pointers directly
+// and propagates incremental `FeedDelta`/`FeedReset` diffs on `sync(...)`.
+class MountHandle<K: Key, V: File> extends Handle<K, V> {
+  private fun readOnlyView(): EHandle<K, V> {
+    EHandle(this.keyType, this.type, this.dirName)
+  }
+
+  private static fun resolveTarget(
+    sourceCtx: readonly Context,
+    feedName: DirName,
+  ): ?EagerDir {
+    sourceCtx.maybeGetFeedDir(feedName) match {
+    | None() -> None()
+    | Some(feed) ->
+      feed.target.flatMap(targetName ->
+        sourceCtx.unsafeMaybeGetEagerDir(targetName)
+      )
+    }
+  }
+
+  // Mount `sourceFeed` from `sourceCtx` into `targetCtx` at `mountName` with
+  // zero copying.
+  static fun mount(
+    targetCtx: mutable Context,
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceFeed: FeedHandle<K, V>,
+  ): MountHandle<K, V> {
+    targetCtx.requireWritable();
+    invariant(
+      targetCtx.maybeGetMount(mountName).isNone(),
+      `MountDir ${mountName} already exists`,
+    );
+    invariant(
+      targetCtx.unsafeMaybeGetDir(mountName).isNone(),
+      `Directory ${mountName} already exists`,
+    );
+    sourceOpt = static::resolveTarget(sourceCtx, sourceFeed.dirName);
+    time = targetCtx.timeStamp();
+    mountView = TEagerDir::createMountView{
+      timeStack => TimeStack::createInput(time),
+      created => targetCtx.getTick(),
+      dirName => mountName,
+      sourceOpt,
+    };
+    targetCtx.setDir(mountView);
+    targetCtx.setMount(
+      MountInfo(mountName, sourceFeed.dirName, sourceCtx.getTick()),
+    );
+    targetCtx.updateDirtyReaders(Path::dirTag(mountName));
+    MountHandle(sourceFeed.keyType, sourceFeed.type, mountName)
+  }
+
+  // Incrementally synchronize this mount view against a newer immutable
+  // snapshot `sourceCtx` of the producer `Context`.
+  //
+  // - On `FeedDelta(keys, T2)`: swaps the 4 frozen data pointers in O(1) and
+  //   invalidates ONLY `keys` in `targetCtx` (`O(|delta|)`).
+  // - On `FeedReset(T2)`: swaps the pointers and invalidates `oldKeys U newKeys`
+  //   plus `dirTag` so removed keys are cleanly deleted from downstream maps.
+  //
+  // Returns `true` if any change was applied to `targetCtx`.
+  fun sync(targetCtx: mutable Context, sourceCtx: readonly Context): Bool {
+    targetCtx.requireWritable();
+    info = targetCtx.getMount(this.dirName);
+    srcTick = sourceCtx.getTick();
+    if (srcTick == info.syncedTick) return false;
+
+    feedOpt = sourceCtx.maybeGetFeedDir(info.sourceFeedName);
+    (isReset, deltaKeys) = feedOpt match {
+    | None() -> (true, SortedSet<Key>[])
+    | Some(feed) -> feed.changesAfterRaw(srcTick, info.syncedTick)
+    };
+    if (!isReset && deltaKeys.isEmpty()) {
+      targetCtx.setMount(info with {syncedTick => srcTick});
+      return false
+    };
+
+    oldView = targetCtx.unsafeGetEagerDir(this.dirName);
+    oldTotalSize = oldView.getTotalSize();
+    sourceOpt = static::resolveTarget(sourceCtx, info.sourceFeedName);
+    newView = oldView.withMountedData(sourceOpt);
+
+    changedKeys = if (isReset) {
+      oldView.getAllKeysWithValues().union(newView.getAllKeysWithValues())
+    } else {
+      deltaKeys
+    };
+
+    updated = newView.notifyMountedChanges(
+      targetCtx,
+      changedKeys,
+      isReset,
+      oldTotalSize,
+    );
+    targetCtx.setDir(updated);
+    targetCtx.setMount(info with {syncedTick => srcTick});
+    true
+  }
+
+  fun unmount(targetCtx: mutable Context): void {
+    targetCtx.requireWritable();
+    if (targetCtx.maybeGetMount(this.dirName).isSome()) {
+      targetCtx.removeMount(this.dirName);
+      targetCtx.removeDir(this.dirName);
+    }
+  }
+
+  fun syncedTick(targetCtx: readonly Context): Tick {
+    targetCtx.getMount(this.dirName).syncedTick
+  }
+
+  fun size(context: mutable Context): Int {
+    this.readOnlyView().size(context)
+  }
+
+  fun isEmpty(context: mutable Context): Bool {
+    this.readOnlyView().isEmpty(context)
+  }
+
+  fun items(
+    context: mutable Context,
+  ): mutable Iterator<(K, mutable Iterator<V>)> {
+    this.readOnlyView().items(context)
+  }
+
+  fun getArrayFilter<R: File>(
+    context: mutable Context,
+    key: K,
+    project: V ~> R,
+  ): Array<R> {
+    this.readOnlyView().getArrayFilter(context, key, project)
+  }
+
+  fun map<K2: Key, V2: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: TMapFun<K, V, K2, V2>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  ): EHandle<K2, V2> {
+    this.readOnlyView().map(
+      typeOutputKey,
+      typeOutput,
+      context,
+      dirName,
+      f,
+      rangeOpt,
+      collect,
+    )
+  }
+
+  fun mapReduce<K2: Key, V2: File, V3: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: TMapFun<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+  ): EHandle<K2, V3> {
+    this.readOnlyView().mapReduce(
+      typeOutputKey,
+      typeOutput,
+      context,
+      dirName,
+      f,
+      reducer,
+      rangeOpt,
+    )
+  }
+
+  fun filter(
+    context: mutable Context,
+    childName: DirName,
+    capacity: Int,
+    filterF: (mutable Context, K, V) ~> Bool,
+    filterMaxSize: V ~> Int,
+    removeFromFilter: (V, Int) ~> V,
+    rangesOpt: ?Array<KeyRange<K>> = None(),
+  ): EHandle<K, V> {
+    this.readOnlyView().filter(
+      context,
+      childName,
+      capacity,
+      filterF,
+      filterMaxSize,
+      removeFromFilter,
+      rangesOpt,
+    )
+  }
+}
+
+module end;

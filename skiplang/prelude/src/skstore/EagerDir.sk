@@ -821,6 +821,7 @@ base class EagerDir protected {
   protected tombLimit: ?Tick = None(),
   optOnDelete: ?Postponable = None(),
   feeds: SortedSet<DirName> = SortedSet[],
+  readOnly: Bool = false,
 } extends Dir {
   fun withTimeStack(timeStack: TimeStack): this {
     this with {timeStack}
@@ -836,6 +837,102 @@ base class EagerDir protected {
 
   fun removeFeed(feedName: DirName): this {
     this with {feeds => this.feeds.remove(feedName)}
+  }
+
+  fun getTotalSize(): Int {
+    this.totalSize
+  }
+
+  // Zero-copy data swap for `MountDir`: shares `fixedData`, `data`,
+  // `totalSize`, and `reducer` pointers directly from the frozen producer
+  // `EagerDir` while preserving this consumer context's own reactive wiring
+  // (`dirName`, `timeStack`, `childDirs`, `slices`, `feeds`, `readOnly`).
+  fun withMountedData(sourceOpt: ?EagerDir): this {
+    invariant(this.readOnly, `withMountedData requires readOnly mount dir`);
+    sourceOpt match {
+    | None() ->
+      this with {
+        fixedData => FixedDataMap::create(),
+        data => DataMap::empty(),
+        totalSize => 0,
+        reducer => None(),
+      }
+    | Some(src) ->
+      this with {
+        fixedData => src.fixedData,
+        data => src.data,
+        totalSize => src.totalSize,
+        reducer => src.reducer,
+      }
+    }
+  }
+
+  fun notifyMountedChanges(
+    context: mutable Context,
+    changedKeys: SortedSet<Key>,
+    isReset: Bool,
+    oldTotalSize: Int,
+  ): this {
+    if (changedKeys.isEmpty() && !isReset && oldTotalSize == this.totalSize) {
+      return this
+    };
+    if (isReset) {
+      context.updateDirtyReaders(Path::dirTag(this.dirName));
+    };
+    if (oldTotalSize != this.totalSize) {
+      context.updateDirtyReaders(Path::sizeTag(this.dirName));
+      if ((oldTotalSize == 0) != (this.totalSize == 0)) {
+        context.updateDirtyReaders(Path::isEmptyTag(this.dirName));
+      }
+    };
+    if (!changedKeys.isEmpty() || isReset) {
+      context.updateDirtyReaders(Path::filesTag(this.dirName));
+    };
+    parentTime = this.getTime();
+    childDirs = SortedSet[];
+    scheduled = false;
+    for (k in changedKeys) {
+      context.addDirty(this.typed(), k);
+      if (!this.feeds.isEmpty()) {
+        context.markFeedsDirty(this.feeds, k);
+      };
+      path = Path::create(this.dirName, k);
+      projectedValues = if (context.hasReadFilters(path)) {
+        Some(this.getArrayRaw(k))
+      } else {
+        None()
+      };
+      context.updateDirtyReaders(path, projectedValues);
+      for (childName in this.slices.get(k)) {
+        context.unsafeMaybeGetEagerDir(childName) match {
+        | None() -> continue
+        | Some(childDir) ->
+          context.addToUpdate(
+            childDir.timeStack,
+            parentTime,
+            Arrow(this.dirName, childName),
+          )
+        }
+      };
+      !scheduled = true
+    };
+    if (scheduled || isReset) {
+      for (childName in this.childDirs) {
+        context.unsafeMaybeGetEagerDir(childName) match {
+        | None() -> continue
+        | Some(childDir) ->
+          !childDirs = childDirs.set(childName);
+          context.addToUpdate(
+            childDir.timeStack,
+            parentTime,
+            Arrow(this.dirName, childName),
+          )
+        }
+      };
+      this with {childDirs}
+    } else {
+      this
+    }
   }
 
   // Count physical buffers separately from compacted rows: newer entries can
@@ -2004,6 +2101,11 @@ base class EagerDir protected {
     rvalues: Array<File>,
     force: Bool = false,
   ): this {
+    if (this.readOnly) {
+      invariant_violation(
+        `Cannot write to read-only mounted directory ${this.dirName}`,
+      )
+    };
     oldValues = this.getArraySourceKey(origSource, k);
 
     if (equalFileArrays(rvalues, oldValues)) {
@@ -2537,6 +2639,11 @@ base class EagerDir protected {
   fun typed(): TEagerDir;
 
   private fun checkWritable(context: mutable Context): void {
+    if (this.readOnly) {
+      invariant_violation(
+        `Cannot write to read-only mounted directory ${this.dirName}`,
+      )
+    };
     if (this.input && context.currentArrow().isSome()) {
       throw InputDirCannotBeWrittenDuringUpdate(this.dirName)
     }
@@ -2546,6 +2653,26 @@ base class EagerDir protected {
 class TEagerDir extends EagerDir, TDir {
   fun typed(): this {
     this
+  }
+
+  static fun createMountView{
+    timeStack: TimeStack,
+    created: Tick,
+    dirName: DirName,
+    sourceOpt: ?EagerDir,
+  }: this {
+    base = static{
+      timeStack,
+      created,
+      dirName,
+      input => false,
+      fixedData => FixedDataMap::create(),
+      totalSize => 0,
+      creator => None(),
+      data => DataMap::empty(),
+      readOnly => true,
+    };
+    base.withMountedData(sourceOpt)
   }
 
   static fun create{

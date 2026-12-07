@@ -1,0 +1,316 @@
+/*****************************************************************************/
+/* Unit tests for MountDir (zero-copy cross-Context mount) & Contexts.named. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testMountDirReadsAndReactivePipelines(): void {
+  // Producer Context A
+  ctxA = SKStore.Context::mcreate{};
+  srcA = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a/src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/a/feeds/src/"),
+    srcA,
+    10,
+  );
+  ctxA.update();
+
+  // Consumer Context B mounts feedA with zero copying and builds BOTH:
+  // (a) direct reader `directReader` via `mount.get(ctx, k)`
+  // (b) pushed reactive `map` (`doubled`)
+  // (c) pushed reactive `mapReduce` (`sumDir`)
+  // (d) ranged `map` (`ranged` covering only keys [1, 2])
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/b/mounted_a/"),
+    ctxA,
+    feedA,
+  );
+
+  // Verify initial direct reads & size/isEmpty.
+  T.expectEq(3, mountB.size(ctxB));
+  T.expectEq(false, mountB.isEmpty(ctxB));
+  T.expectEq(Some(SKStore.IntFile(20)), mountB.maybeGet(ctxB, SKStore.IID(2)));
+
+  // Build reactive pipelines directly on top of `mountB`!
+  doubled = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/doubled/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  sumDir = mountB.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/sum/"),
+    (_ctx, writer, _k, vs) ~> writer.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  ranged = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/ranged/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value + 1)),
+    Some(Array[SKStore.KeyRange::create(SKStore.IID(1), SKStore.IID(2))]),
+  );
+  // Direct-read dependent mapper (reads key 2 via `mountB.maybeGet`).
+  triggerB = ctxB.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/b/trigger/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  readerDir = triggerB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/reader/"),
+    (ctx, writer, k, _) ~> {
+      v = mountB.maybeGet(ctx, SKStore.IID(2)).map(x -> x.value).default(-1);
+      writer.set(k, SKStore.IntFile(v))
+    },
+  );
+  ctxB.update();
+
+  T.expectEq(Some(SKStore.IntFile(20)), doubled.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(40)), doubled.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(
+    Some(SKStore.IntFile(60)),
+    sumDir.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  T.expectEq(Some(SKStore.IntFile(11)), ranged.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(3)));
+  T.expectEq(
+    Some(SKStore.IntFile(20)),
+    readerDir.maybeGet(ctxB, SKStore.IID(0)),
+  );
+
+  // Sync with no changes in A is a fast no-op.
+  T.expectEq(false, mountB.sync(ctxB, ctxA));
+
+  // Mutate A: update key 2 (20 -> 25), delete key 1, insert key 4 (40).
+  srcA.writeArray(ctxA, SKStore.IID(2), Array[SKStore.IntFile(25)]);
+  srcA.writeArray(ctxA, SKStore.IID(1), Array[]);
+  srcA.writeArray(ctxA, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  ctxA.update();
+
+  // Sync B incrementally (O(|delta|))!
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+
+  T.expectEq(None(), doubled.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(50)), doubled.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(60)), doubled.maybeGet(ctxB, SKStore.IID(3)));
+  T.expectEq(Some(SKStore.IntFile(80)), doubled.maybeGet(ctxB, SKStore.IID(4)));
+  // Sum: 25 + 30 + 40 = 95
+  T.expectEq(
+    Some(SKStore.IntFile(95)),
+    sumDir.maybeGet(ctxB, SKStore.UnitID::singleton),
+  );
+  // Ranged [1, 2]: key 1 deleted, key 2 = 26, key 4 ignored
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(26)), ranged.maybeGet(ctxB, SKStore.IID(2)));
+  T.expectEq(None(), ranged.maybeGet(ctxB, SKStore.IID(4)));
+  // Direct reader invalidated automatically on key 2!
+  T.expectEq(
+    Some(SKStore.IntFile(25)),
+    readerDir.maybeGet(ctxB, SKStore.IID(0)),
+  );
+}
+
+@test
+fun testMountDirResetRebindReadOnlyGuardAndChain(): void {
+  // 3-context chain: A -> B -> C, plus FeedReset via rebind & read-only guard.
+  ctxA = SKStore.Context::mcreate{};
+  dirA1 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a1/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(5)),
+      (SKStore.IID(2), SKStore.IntFile(7)),
+    ],
+  );
+  dirA2 = ctxA.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/a2/"),
+    Array[
+      (SKStore.IID(2), SKStore.IntFile(100)),
+      (SKStore.IID(9), SKStore.IntFile(200)),
+    ],
+  );
+  feedA = SKStore.FeedHandle::create(
+    ctxA,
+    SKStore.DirName::create("/a/feed/"),
+    dirA1,
+  );
+  ctxA.update();
+
+  ctxB = SKStore.Context::mcreate{};
+  mountB = SKStore.MountHandle::mount(
+    ctxB,
+    SKStore.DirName::create("/b/from_a/"),
+    ctxA,
+    feedA,
+  );
+  // Re-export B's derived map via feedB into C!
+  plusOneB = mountB.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxB,
+    SKStore.DirName::create("/b/plus1/"),
+    (_ctx, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  feedB = SKStore.FeedHandle::create(
+    ctxB,
+    SKStore.DirName::create("/b/feed/"),
+    plusOneB,
+  );
+  ctxB.update();
+
+  ctxC = SKStore.Context::mcreate{};
+  mountC = SKStore.MountHandle::mount(
+    ctxC,
+    SKStore.DirName::create("/c/from_b/"),
+    ctxB,
+    feedB,
+  );
+  ctxC.update();
+  T.expectEq(Some(SKStore.IntFile(6)), mountC.maybeGet(ctxC, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(8)), mountC.maybeGet(ctxC, SKStore.IID(2)));
+
+  // Read-only guard: writing to mounted dir in B must fail.
+  failedWrite = false;
+  try {
+    ctxB
+      .unsafeGetEagerDir(mountB.dirName)
+      .unsafeWriteArray(ctxB, SKStore.IID(1), Array[SKStore.IntFile(999)])
+  } catch {
+  | _ -> !failedWrite = true
+  };
+  T.expectEq(true, failedWrite);
+
+  // Rebind feedA from dirA1 -> dirA2 (triggers FeedReset in B -> delta in C!).
+  feedA.rebind(ctxA, dirA2);
+  ctxA.update();
+
+  T.expectEq(true, mountB.sync(ctxB, ctxA));
+  ctxB.update();
+  T.expectEq(true, mountC.sync(ctxC, ctxB));
+  ctxC.update();
+
+  T.expectEq(None(), mountC.maybeGet(ctxC, SKStore.IID(1)));
+  T.expectEq(Some(SKStore.IntFile(101)), mountC.maybeGet(ctxC, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(201)), mountC.maybeGet(ctxC, SKStore.IID(9)));
+
+  // Unmount cleanly removes mount metadata and directory.
+  mountC.unmount(ctxC);
+  T.expectEq(true, ctxC.maybeGetMount(mountC.dirName).isNone());
+  T.expectEq(true, ctxC.unsafeMaybeGetDir(mountC.dirName).isNone());
+}
+
+@test
+fun testNamedContextsRegistryWithMountDir(): void {
+  // Initialize global `Contexts` with main + named producer/consumer contexts.
+  SKStore.gContextInit(SKStore.Context::create{});
+
+  srcName = SKStore.DirName::create("/pkg_std/exports/");
+  feedName = SKStore.DirName::create("/pkg_std/feeds/exports/");
+  mountName = SKStore.DirName::create("/pkg_app/mounts/std/");
+  outName = SKStore.DirName::create("/pkg_app/out/");
+  srcHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+  );
+  feedHdl = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedName,
+  );
+  mountHdl = SKStore.MountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    mountName,
+  );
+  outHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    outName,
+  );
+
+  // Create producer context "std".
+  stdCtx = SKStore.Context::mcreate{};
+  s = stdCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  _ = SKStore.FeedHandle::create(stdCtx, feedName, s, 10);
+  stdCtx.update();
+  SKStore.registerNamedContext("std", stdCtx.clone());
+
+  // Create consumer context "app" mounting "std"'s feed with zero copy.
+  stdSnap1 = SKStore.maybeGetNamedContext("std").fromSome();
+  appCtx = SKStore.Context::mcreate{};
+  m = SKStore.MountHandle::mount(appCtx, mountName, stdSnap1, feedHdl);
+  _ = m.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    appCtx,
+    outName,
+    (_ctx, writer, k, vs) ~>
+      writer.set(k, SKStore.IntFile(vs.first.value * 10))
+    ,
+  );
+  appCtx.update();
+  SKStore.registerNamedContext("app", appCtx.clone());
+
+  T.expectEq(
+    Some(SKStore.IntFile(420)),
+    SKStore.runNamedContext("app", ctx -> outHdl.maybeGet(ctx, SKStore.IID(1))),
+  );
+
+  // Update "std" independently, then sync "app" against "std"'s new snapshot.
+  SKStore.runNamedContext("std", ctx -> {
+    srcHdl.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+    ctx.update();
+  });
+  stdSnap2 = SKStore.maybeGetNamedContext("std").fromSome();
+  synced = SKStore.runNamedContext("app", ctx -> {
+    changed = mountHdl.sync(ctx, stdSnap2);
+    ctx.update();
+    changed
+  });
+  T.expectEq(true, synced);
+  T.expectEq(
+    Some(SKStore.IntFile(550)),
+    SKStore.runNamedContext("app", ctx -> outHdl.maybeGet(ctx, SKStore.IID(1))),
+  );
+
+  SKStore.removeNamedContext("app");
+  SKStore.removeNamedContext("std");
+  T.expectEq(true, SKStore.maybeGetNamedContext("app").isNone());
+  T.expectEq(true, SKStore.maybeGetNamedContext("std").isNone());
+}
+
+module end;
