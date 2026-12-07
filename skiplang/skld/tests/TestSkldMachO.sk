@@ -1,0 +1,294 @@
+module alias T = SKTest;
+
+module SkldTest;
+
+private fun hexOfBytes(bytes: readonly Array<UInt8>): String {
+  digits = "0123456789abcdef".chars();
+  out = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    out.push(digits[v.ushr(4).and(0xF)]);
+    out.push(digits[v.and(0xF)])
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun readU32BE(buf: readonly Array<UInt8>, off: Int): Int {
+  buf[off]
+    .toInt()
+    .shl(24)
+    .or(buf[off + 1].toInt().shl(16))
+    .or(buf[off + 2].toInt().shl(8))
+    .or(buf[off + 3].toInt())
+}
+
+// Independently verify every 4096-byte page SHA-256 hash in `LC_CODE_SIGNATURE`!
+private fun verifyAdhocSignature(bin: Array<UInt8>): void {
+  T.expectTrue(Skld.isMachO64Magic(bin));
+  nCmds = Skld.readBufU32LE(bin, 16);
+  sigOff = -1;
+  sigSize = 0;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Skld.readBufU32LE(bin, cmdPos);
+    cmdSz = Skld.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Skld.kLC_CODE_SIGNATURE) {
+      !sigOff = Skld.readBufU32LE(bin, cmdPos + 8);
+      !sigSize = Skld.readBufU32LE(bin, cmdPos + 12)
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(sigOff > 0 && sigSize > 0);
+  // CS_SuperBlob magic = 0xFADE0CC0
+  T.expectEq(0xFADE0CC0, readU32BE(bin, sigOff));
+  cdOff = sigOff + readU32BE(bin, sigOff + 16);
+  // CS_CodeDirectory magic = 0xFADE0C02
+  T.expectEq(0xFADE0C02, readU32BE(bin, cdOff));
+  hashOffset = readU32BE(bin, cdOff + 16);
+  nCodeSlots = readU32BE(bin, cdOff + 28);
+  codeLimit = readU32BE(bin, cdOff + 32);
+  T.expectEq(sigOff, codeLimit);
+  T.expectEq((codeLimit + 4095) / 4096, nCodeSlots);
+  for (p in Range(0, nCodeSlots)) {
+    pStart = p * 4096;
+    pEnd = min(pStart + 4096, codeLimit);
+    expected = Skld.sha256Slice(bin, pStart, pEnd);
+    actual = bin.slice(
+      cdOff + hashOffset + p * 32,
+      cdOff + hashOffset + (p + 1) * 32,
+    );
+    T.expectEq(hexOfBytes(expected), hexOfBytes(actual))
+  }
+}
+
+@test
+fun testSha256NistVectors(): void {
+  T.expectEq(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    hexOfBytes(Skld.sha256(Array<UInt8>[])),
+  );
+  T.expectEq(
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    hexOfBytes(Skld.sha256("abc".utf8())),
+  );
+  T.expectEq(
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    hexOfBytes(
+      Skld.sha256(
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".utf8(),
+      ),
+    ),
+  )
+}
+
+@test
+fun testMachOArm64FullLinkChainedFixupsAdhocSigAndIncrementalPwrite(): void {
+  tmpDir = `/tmp/opencode/skld-macho-arm64-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) { return x + 10; }\n" +
+      "int helper_val(int x) { return x * 3; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/util.c`,
+    "int util_scale(int x) { return x * 2; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dead.c`,
+    "int dead_archive_fn(int x) { return x * 999; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "extern int printf(const char*, ...);\n" +
+      "extern int compute_val(int);\n" +
+      "extern int helper_val(int);\n" +
+      "extern int util_scale(int);\n" +
+      "int (*fn_ptr)(int) = util_scale;\n" +
+      "int main(void) {\n" +
+      "  printf(\"v=%d\\n\", compute_val(1) + helper_val(2) + fn_ptr(3));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  compileArm64 = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-darwin",
+        "-O2",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  compileArm64(`${tmpDir}/util.c`, `${tmpDir}/util.o`);
+  compileArm64(`${tmpDir}/dead.c`, `${tmpDir}/dead.o`);
+  compileArm64(`${tmpDir}/main.c`, `${tmpDir}/main.o`);
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libutil.a`,
+      `${tmpDir}/util.o`,
+      `${tmpDir}/dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.MachOLinker::create(context);
+  linker.putObject(context, "main.o", Skld.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libutil.a`, false);
+
+  cfg = Skld.MachOLinkConfig{
+    entry => "_main",
+    slotSlack => 256,
+    gcSections => true,
+    identifier => "macho_arm64_app",
+  };
+  binPath = `${tmpDir}/macho_arm64_app`;
+
+  // Cold link to disk
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+
+  bin1 = Skld.readFileBytes(binPath);
+  verifyAdhocSignature(bin1);
+
+  // Cross-validate with `llvm-readobj-20`!
+  roOut = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--file-headers",
+      "--sections",
+      "--needed-libs",
+      binPath,
+    ],
+  );
+  T.expectTrue(roOut.contains("Format: Mach-O arm64"));
+  T.expectTrue(roOut.contains("FileType: Executable (0x2)"));
+  T.expectTrue(roOut.contains("MH_PIE (0x200000)"));
+  T.expectTrue(roOut.contains("/usr/lib/libSystem.B.dylib"));
+  T.expectTrue(roOut.contains("Name: __text"));
+  T.expectTrue(roOut.contains("Name: __stubs"));
+  T.expectTrue(roOut.contains("Name: __got"));
+
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("_printf"));
+  T.expectTrue(fixupOut.contains("DYLD_CHAINED_PTR_64_OFFSET"));
+
+  // Incremental Edit 1: same symbol offsets inside `slotSlack` -> ONLY `math.o` re-relocated
+  // and incrementally pwrite-patched + incrementally SHA-256 page-resigned!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) { return x + 20; }\n" +
+      "int helper_val(int x) { return x * 4; }\n",
+  );
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  t1 = context.getTick();
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.parsedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  linker.relocatedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  verifyAdhocSignature(Skld.readFileBytes(binPath));
+
+  // Incremental Edit 2: grow `compute_val` so `helper_val` shifts offset -> SKStore `objExports`
+  // automatically re-relocates caller `main.o` too, and page SHA-256 signature stays valid!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) {\n" +
+      "  volatile int y = x * 5 + 3;\n" +
+      "  y ^= (y + 11);\n" +
+      "  return y;\n" +
+      "}\n" +
+      "int helper_val(int x) { return x * 5; }\n",
+  );
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  t2 = context.getTick();
+  linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.relocatedFeed.changesAfter(context, t2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    arr = ks.collect(Array).map(k -> k.value).sorted();
+    T.expectEq(Array["main.o", "math.o"], arr)
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  verifyAdhocSignature(Skld.readFileBytes(binPath));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOX86_64CrossLinkAndChainedFixups(): void {
+  tmpDir = `/tmp/opencode/skld-macho-x64-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "extern int printf(const char*, ...);\n" +
+      "static const char* tag = \"x64-macho\";\n" +
+      "int add_one(int x) { return x + 1; }\n" +
+      "int main(void) { printf(\"%s=%d\\n\", tag, add_one(41)); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=x86_64-apple-darwin",
+      "-O2",
+      "-c",
+      `${tmpDir}/app.c`,
+      "-o",
+      `${tmpDir}/app.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.MachOLinker::create(context);
+  linker.putObject(context, "app.o", Skld.readFileBytes(`${tmpDir}/app.o`));
+  binPath = `${tmpDir}/app_x64`;
+  linker.linkToFile(
+    context,
+    binPath,
+    Skld.MachOLinkConfig{entry => "_main", identifier => "app_x64"},
+  );
+
+  verifyAdhocSignature(Skld.readFileBytes(binPath));
+  roOut = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--file-headers",
+      "--sections",
+      "--needed-libs",
+      binPath,
+    ],
+  );
+  T.expectTrue(roOut.contains("Format: Mach-O 64-bit x86-64"));
+  T.expectTrue(roOut.contains("FileType: Executable (0x2)"));
+  T.expectTrue(roOut.contains("/usr/lib/libSystem.B.dylib"));
+
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("_printf"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

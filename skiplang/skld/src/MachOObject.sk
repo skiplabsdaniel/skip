@@ -1,0 +1,287 @@
+/*****************************************************************************/
+/* Mach-O 64-bit relocatable object (`.o`) parser (arm64 & x86_64 macOS).    */
+/*****************************************************************************/
+
+module Skld;
+
+// Mach-O 64-bit magic & CPU types
+const kMH_MAGIC_64: Int = 0xFEEDFACF;
+const kCPU_TYPE_X86_64: Int = 0x01000007;
+const kCPU_TYPE_ARM64: Int = 0x0100000C;
+
+// Mach-O file types & flags
+const kMH_OBJECT: Int = 0x1;
+const kMH_EXECUTE: Int = 0x2;
+const kMH_NOUNDEFS: Int = 0x1;
+const kMH_DYLDLINK: Int = 0x4;
+const kMH_TWOLEVEL: Int = 0x80;
+const kMH_PIE: Int = 0x200000;
+
+// Mach-O load commands
+const kLC_SYMTAB: Int = 0x2;
+const kLC_DYSYMTAB: Int = 0xB;
+const kLC_LOAD_DYLIB: Int = 0xC;
+const kLC_LOAD_DYLINKER: Int = 0xE;
+const kLC_SEGMENT_64: Int = 0x19;
+const kLC_UUID: Int = 0x1B;
+const kLC_CODE_SIGNATURE: Int = 0x1D;
+const kLC_BUILD_VERSION: Int = 0x32;
+const kLC_MAIN: Int = 0x80000028;
+const kLC_DYLD_EXPORTS_TRIE: Int = 0x80000033;
+const kLC_DYLD_CHAINED_FIXUPS: Int = 0x80000034;
+
+// Section types & attributes
+const kS_REGULAR: Int = 0x0;
+const kS_ZEROFILL: Int = 0x1;
+const kS_CSTRING_LITERALS: Int = 0x2;
+const kS_MOD_INIT_FUNC_POINTERS: Int = 0x9;
+const kS_ATTR_PURE_INSTRUCTIONS: Int = 0x80000000;
+const kS_ATTR_SOME_INSTRUCTIONS: Int = 0x00000400;
+const kS_ATTR_DEBUG: Int = 0x02000000;
+
+// Symbol flags (`nlist_64`)
+const kN_STAB: Int = 0xE0;
+const kN_PEXT: Int = 0x10;
+const kN_TYPE: Int = 0x0E;
+const kN_EXT: Int = 0x01;
+const kN_UNDF: Int = 0x00;
+const kN_ABS: Int = 0x02;
+const kN_SECT: Int = 0x0E;
+const kN_WEAK_REF: Int = 0x0040;
+const kN_WEAK_DEF: Int = 0x0080;
+
+// ARM64 Mach-O relocation types
+const kARM64_RELOC_UNSIGNED: Int = 0;
+const kARM64_RELOC_SUBTRACTOR: Int = 1;
+const kARM64_RELOC_BRANCH26: Int = 2;
+const kARM64_RELOC_PAGE21: Int = 3;
+const kARM64_RELOC_PAGEOFF12: Int = 4;
+const kARM64_RELOC_GOT_LOAD_PAGE21: Int = 5;
+const kARM64_RELOC_GOT_LOAD_PAGEOFF12: Int = 6;
+const kARM64_RELOC_POINTER_TO_GOT: Int = 7;
+const kARM64_RELOC_ADDEND: Int = 10;
+
+// x86_64 Mach-O relocation types
+const kX86_64_RELOC_UNSIGNED: Int = 0;
+const kX86_64_RELOC_SIGNED: Int = 1;
+const kX86_64_RELOC_BRANCH: Int = 2;
+const kX86_64_RELOC_GOT_LOAD: Int = 3;
+const kX86_64_RELOC_GOT: Int = 4;
+const kX86_64_RELOC_SUBTRACTOR: Int = 5;
+const kX86_64_RELOC_SIGNED_1: Int = 6;
+const kX86_64_RELOC_SIGNED_2: Int = 7;
+const kX86_64_RELOC_SIGNED_4: Int = 8;
+
+class MachOSection(
+  index: Int, // 0-based index (Mach-O `n_sect` is 1-based = index + 1)
+  sectname: String,
+  segname: String,
+  addr: Int, // address in `.o`-local address space
+  size: Int,
+  fileOffset: Int, // byte offset in raw `.o` bytes (0 for S_ZEROFILL)
+  align: Int, // byte alignment (1 << alignLog2)
+  relOff: Int, // byte offset of relocation_info array in raw `.o`
+  nReloc: Int, // number of 8-byte relocation_info entries
+  flags: Int,
+) {
+  fun secType(): Int {
+    this.flags.and(0xFF)
+  }
+
+  fun isDebug(): Bool {
+    this.flags.and(kS_ATTR_DEBUG) != 0 ||
+      this.segname == "__LD" ||
+      this.segname == "__DWARF" ||
+      this.sectname == "__compact_unwind"
+  }
+
+  fun isZeroFill(): Bool {
+    this.secType() == kS_ZEROFILL
+  }
+
+  fun isExec(): Bool {
+    this.flags.and(kS_ATTR_PURE_INSTRUCTIONS) != 0 ||
+      this.flags.and(kS_ATTR_SOME_INSTRUCTIONS) != 0 ||
+      this.sectname == "__text"
+  }
+
+  fun isWritable(): Bool {
+    this.segname == "__DATA" || this.segname == "__DATA_CONST"
+  }
+
+  fun isAlloc(): Bool {
+    !this.isDebug() && this.size > 0
+  }
+}
+
+class MachOSym(
+  name: String,
+  nType: Int,
+  nSect: Int, // 1-based section index (0 = NO_SECT)
+  nDesc: Int,
+  nValue: Int, // address in `.o`-local address space
+) {
+  fun isStab(): Bool {
+    this.nType.and(kN_STAB) != 0
+  }
+
+  fun symKind(): Int {
+    this.nType.and(kN_TYPE)
+  }
+
+  fun isExternal(): Bool {
+    this.nType.and(kN_EXT) != 0
+  }
+
+  fun isPrivateExtern(): Bool {
+    this.nType.and(kN_PEXT) != 0
+  }
+
+  fun isUndefined(): Bool {
+    !this.isStab() && this.symKind() == kN_UNDF && this.nValue == 0
+  }
+
+  fun isCommon(): Bool {
+    !this.isStab() && this.symKind() == kN_UNDF && this.nValue > 0
+  }
+
+  fun isAbs(): Bool {
+    !this.isStab() && this.symKind() == kN_ABS
+  }
+
+  fun isSectDef(): Bool {
+    !this.isStab() && this.symKind() == kN_SECT && this.nSect > 0
+  }
+
+  fun isWeakDef(): Bool {
+    this.nDesc.and(kN_WEAK_DEF) != 0
+  }
+
+  fun isWeakRef(): Bool {
+    this.nDesc.and(kN_WEAK_REF) != 0
+  }
+}
+
+class MachOObject(
+  id: String,
+  cpuType: Int,
+  cpuSubType: Int,
+  sections: Array<MachOSection>,
+  symbols: Array<MachOSym>,
+)
+
+fun isMachO64Magic(bytes: readonly Array<UInt8>): Bool {
+  bytes.size() >= 4 &&
+    bytes[0].toInt() == 0xCF &&
+    bytes[1].toInt() == 0xFA &&
+    bytes[2].toInt() == 0xED &&
+    bytes[3].toInt() == 0xFE
+}
+
+private fun readFixed16Str(bytes: Array<UInt8>, offset: Int): String {
+  end = offset;
+  limit = min(bytes.size(), offset + 16);
+  while (end < limit && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == offset) return "";
+  String::fromUtf8(bytes.slice(offset, end))
+}
+
+private fun readMachOCStr(
+  bytes: Array<UInt8>,
+  strOff: Int,
+  strEnd: Int,
+  idx: Int,
+): String {
+  pos = strOff + idx;
+  if (idx < 0 || pos >= strEnd) return "";
+  end = pos;
+  while (end < strEnd && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == pos) return "";
+  String::fromUtf8(bytes.slice(pos, end))
+}
+
+// Parse a Mach-O 64-bit relocatable object file (`.o`) with zero data copies.
+fun parseMachOObject(id: String, bytes: Array<UInt8>): MachOObject {
+  if (bytes.size() < 32 || !isMachO64Magic(bytes)) {
+    linkError(`object '${id}' is not a 64-bit little-endian Mach-O file`)
+  };
+  cpuType = readBufU32LE(bytes, 4);
+  cpuSubType = readBufU32LE(bytes, 8);
+  fileType = readBufU32LE(bytes, 12);
+  if (fileType != kMH_OBJECT) {
+    linkError(`Mach-O object '${id}' is not relocatable (filetype=${fileType})`)
+  };
+  if (cpuType != kCPU_TYPE_ARM64 && cpuType != kCPU_TYPE_X86_64) {
+    linkError(`unsupported Mach-O CPU type 0x${cpuType} in '${id}'`)
+  };
+  nCmds = readBufU32LE(bytes, 16);
+
+  sections = mutable Vector<MachOSection>[];
+  symbols = Array<MachOSym>[];
+
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    if (cmdPos + 8 > bytes.size()) {
+      linkError(`truncated load command in Mach-O '${id}'`)
+    };
+    cmd = readBufU32LE(bytes, cmdPos);
+    cmdSize = readBufU32LE(bytes, cmdPos + 4);
+    if (cmd == kLC_SEGMENT_64) {
+      nSects = readBufU32LE(bytes, cmdPos + 64);
+      secPos = cmdPos + 72;
+      for (_ in Range(0, nSects)) {
+        sectname = readFixed16Str(bytes, secPos);
+        segname = readFixed16Str(bytes, secPos + 16);
+        addr = readBufU64LE(bytes, secPos + 32);
+        size = readBufU64LE(bytes, secPos + 40);
+        fOff = readBufU32LE(bytes, secPos + 48);
+        alignLog2 = readBufU32LE(bytes, secPos + 52);
+        relOff = readBufU32LE(bytes, secPos + 56);
+        nReloc = readBufU32LE(bytes, secPos + 60);
+        flags = readBufU32LE(bytes, secPos + 64);
+        secIdx = sections.size();
+        sections.push(
+          MachOSection(
+            secIdx,
+            sectname,
+            segname,
+            addr,
+            size,
+            fOff,
+            1.shl(min(alignLog2, 16)),
+            relOff,
+            nReloc,
+            flags,
+          ),
+        );
+        !secPos = secPos + 80
+      }
+    } else if (cmd == kLC_SYMTAB) {
+      symOff = readBufU32LE(bytes, cmdPos + 8);
+      nSyms = readBufU32LE(bytes, cmdPos + 12);
+      strOff = readBufU32LE(bytes, cmdPos + 16);
+      strSize = readBufU32LE(bytes, cmdPos + 20);
+      strEnd = min(bytes.size(), strOff + strSize);
+      !symbols = Array::fillBy(nSyms, k -> {
+        p = symOff + k * 16;
+        nStrx = readBufU32LE(bytes, p);
+        nType = bytes[p + 4].toInt();
+        nSect = bytes[p + 5].toInt();
+        nDesc = readBufU16LE(bytes, p + 6);
+        nValue = readBufU64LE(bytes, p + 8);
+        MachOSym(
+          readMachOCStr(bytes, strOff, strEnd, nStrx),
+          nType,
+          nSect,
+          nDesc,
+          nValue,
+        )
+      })
+    };
+    !cmdPos = cmdPos + cmdSize
+  };
+
+  MachOObject(id, cpuType, cpuSubType, sections.toArray(), symbols)
+}
+
+module end;

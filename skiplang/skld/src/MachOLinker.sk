@@ -1,0 +1,2164 @@
+/*****************************************************************************/
+/* SKStore-powered 100% reactive incremental Mach-O 64-bit macOS linker      */
+/* (arm64 Apple Silicon & x86_64 — chained fixups + ad-hoc SHA-256 signing). */
+/*****************************************************************************/
+
+module Skld;
+
+class MachOObjectFile(
+  obj: MachOObject,
+  rawBytes: Array<UInt8>, // zero-copy pointer-shared with interned `inputs` bytes
+) extends SKStore.File
+
+class MachODefinedSymFile(
+  objId: String,
+  symIndex: Int,
+  isWeak: Bool,
+) extends SKStore.File
+
+class MachOLinkConfig{
+  entry: String = "_main",
+  baseAddr: Int = 0x100000000, // 4 GiB __PAGEZERO (required on 64-bit macOS)
+  // Dev-mode per-section slot slack (bytes) so editing 1 object does not shift
+  // any other object's virtual addresses -> O(|edit|) re-relocation!
+  slotSlack: Int = 256,
+  gcSections: Bool = true,
+  neededDylibs: Array<String> = Array["/usr/lib/libSystem.B.dylib"],
+  identifier: String = "a.out",
+} {
+  fun cacheKey(): String {
+    `${this.entry}|${this.baseAddr}|${this.slotSlack}|${
+      this.gcSections
+    }|${this.neededDylibs.join(",")}|${this.identifier}`
+  }
+}
+
+const kMachOExpDefined: Int = 1;
+const kMachOExpDyn: Int = 2;
+
+class MachOObjExportsFile(
+  names: Array<String>,
+  vaddrs: Array<Int>,
+  gotAddrs: Array<Int>,
+  dynOrdinals: Array<Int>, // >= 0 for dynamic symbols, -1 for local/defined
+  flags: Array<Int>,
+) extends SKStore.File
+
+class MachOSecLayoutFile(
+  cpuType: Int,
+  liveSecMask: Array<Bool>,
+  secVaddrs: Array<Int>,
+  secSlotSizes: Array<Int>,
+  secFileOffs: Array<Int>,
+  depObjIds: Array<String>,
+  localGotKeys: Array<Int>,
+  localGotAddrs: Array<Int>,
+  secMetaFlags: Array<Int>,
+) extends SKStore.File
+
+// Recorded `__DATA` fixup site for `LC_DYLD_CHAINED_FIXUPS` (rebase or bind).
+class MachODataFixup(
+  dataOffset: Int, // offset from start of `__DATA` segment
+  isBind: Bool,
+  targetOrOrdinal: Int, // unslid offset from baseAddr (rebase) or import ordinal (bind)
+  addend: Int,
+)
+
+class MachORelocatedObjectFile(
+  // Patched (secIdx, fileOff, vaddr, slotSize, isZeroFill, rawBytes)
+  sections: Array<(Int, Int, Int, Int, Bool, Array<UInt8>)>,
+  dataFixups: Array<MachODataFixup>,
+) extends SKStore.File
+
+class MachOLinkCacheFile(
+  lastTick: SKStore.Tick,
+  configKey: String,
+  objectIds: Array<String>,
+  cpuType: Int,
+  baseAddr: Int,
+  pageSize: Int,
+  textFileSize: Int,
+  dataFileOff: Int,
+  dataVaddr: Int,
+  dataFileSize: Int,
+  sigFileOff: Int,
+  sigHashBaseOff: Int, // file offset of hashes[0] inside CodeDirectory!
+  totalFileSize: Int,
+  entryVaddr: Int,
+  lastOutPath: String,
+  lastWasIncremental: Bool,
+  lastIncrementalCount: Int,
+) extends SKStore.File
+
+private fun writeFixed16(w: mutable BinWriter, s: String): void {
+  utf8 = s.utf8();
+  for (i in Range(0, 16)) {
+    if (i < utf8.size()) w.writeU8(utf8[i].toInt()) else w.writeU8(0)
+  }
+}
+
+private fun signExtend24(v: Int): Int {
+  u = v.and(0xFFFFFF);
+  if (u.and(0x800000) != 0) u.or(-0x1000000) else u
+}
+
+private fun readBufS32LEMachO(buf: readonly Array<UInt8>, offset: Int): Int {
+  u = readBufU32LE(buf, offset);
+  if (u.and(0x80000000) != 0) u.or(-0x100000000) else u
+}
+
+// Compute ARM64 `PAGEOFF12` scale shift (`0..4`) from the instruction encoding!
+private fun arm64PageOffShift(insn: Int): Int {
+  // ADD/SUB immediate: bits [28:24] == 0b10001 (0x11)
+  if (insn.and(0x1F000000) == 0x11000000) return 0;
+  size = insn.ushr(30).and(0x3);
+  if (size == 0 && insn.and(0x04800000) == 0x04800000) return 4; // 128-bit Q reg
+  size
+}
+
+// Build a direct-GOT Mach-O `__stubs` entry:
+// - arm64: 12 bytes (`adrp x16, got; ldr x16, [x16, #lo12]; br x16`)
+// - x86_64: 6 bytes (`jmp qword ptr [rip + disp32]`)
+private fun machoStubSize(cpuType: Int): Int {
+  if (cpuType == kCPU_TYPE_ARM64) 12 else 6
+}
+
+private fun buildMachOStub(
+  cpuType: Int,
+  stubVaddr: Int,
+  gotVaddr: Int,
+): Array<UInt8> {
+  w = mutable BinWriter();
+  if (cpuType == kCPU_TYPE_ARM64) {
+    pageDelta = (gotVaddr.and(-4096) - stubVaddr.and(-4096)).shr(12);
+    immlo = pageDelta.and(0x3).shl(29);
+    immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+    w.writeU32LE(0x90000010.or(immlo).or(immhi)); // adrp x16, page(got)
+    lo12Scaled = gotVaddr.and(0xFFF).ushr(3).shl(10);
+    w.writeU32LE(0xF9400210.or(lo12Scaled)); // ldr x16, [x16, #lo12(got)]
+    w.writeU32LE(0xD61F0200) // br x16
+  } else {
+    disp = gotVaddr - (stubVaddr + 6);
+    w.writeU8(0xFF);
+    w.writeU8(0x25);
+    w.writeU32LE(disp)
+  };
+  w.toArray()
+}
+
+private fun machoRelocUsesGot(cpuType: Int, rType: Int): Bool {
+  if (cpuType == kCPU_TYPE_ARM64) {
+    rType == kARM64_RELOC_GOT_LOAD_PAGE21 ||
+      rType == kARM64_RELOC_GOT_LOAD_PAGEOFF12 ||
+      rType == kARM64_RELOC_POINTER_TO_GOT
+  } else {
+    rType == kX86_64_RELOC_GOT_LOAD || rType == kX86_64_RELOC_GOT
+  }
+}
+
+private fun loadMachODepExports(
+  ctx: mutable SKStore.Context,
+  depObjIds: Array<String>,
+  objExports: SKStore.EHandle<SKStore.SID, MachOObjExportsFile>,
+): (Array<MachOObjExportsFile>, mutable UnorderedMap<String, Int>) {
+  expFiles = mutable Vector<MachOObjExportsFile>[];
+  symIndex = mutable UnorderedMap<String, Int>[];
+  for (depId in depObjIds) {
+    objExports.maybeGet(ctx, SKStore.SID(depId)).each(ef -> {
+      fi = expFiles.size();
+      expFiles.push(ef);
+      fiShift = fi.shl(32);
+      for ((ei, nm) in ef.names.items()) {
+        symIndex.set(nm, fiShift.or(ei))
+      }
+    })
+  };
+  (expFiles.toArray(), symIndex)
+}
+
+// 100% reactive per-object Mach-O relocator invoked inside SKStore `relocated`!
+private fun relocateMachOObjectReactive(
+  ctx: mutable SKStore.Context,
+  rawBytes: Array<UInt8>,
+  obj: MachOObject,
+  layout: MachOSecLayoutFile,
+  objExports: SKStore.EHandle<SKStore.SID, MachOObjExportsFile>,
+  baseAddr: Int,
+  dataVaddr: Int,
+): MachORelocatedObjectFile {
+  (expFiles, symIndex) = loadMachODepExports(ctx, layout.depObjIds, objExports);
+
+  nSyms = obj.symbols.size();
+  extPacked = Array::mfill(nSyms, -2);
+  getExtPacked = (symIdx: Int, name: String) -> {
+    p = extPacked[symIdx];
+    if (p == -2) {
+      !p = symIndex.maybeGet(name).default(-1);
+      extPacked![symIdx] = p
+    };
+    p
+  };
+
+  cpuType = layout.cpuType;
+  outSecs = mutable Vector<(Int, Int, Int, Int, Bool, Array<UInt8>)>[];
+  dataFixups = mutable Vector<MachODataFixup>[];
+
+  for ((si, sec) in obj.sections.items()) {
+    if (!layout.liveSecMask[si]) continue;
+    secVaddr = layout.secVaddrs[si];
+    secFileOff = layout.secFileOffs[si];
+    raw = if (sec.isZeroFill() || sec.size == 0) {
+      Array<UInt8>[]
+    } else {
+      buf = Array::mcreateFromItems(
+        rawBytes.slice(sec.fileOffset, sec.fileOffset + sec.size),
+      );
+      rBase = sec.relOff;
+      nRel = sec.nReloc;
+      pendingAddend = 0;
+      hasPendingAddend = false;
+      hasPendingSub = false;
+      pendingSubAddr = 0;
+
+      for (k in Range(0, nRel)) {
+        pos = rBase + k * 8;
+        rAddr = readBufU32LE(rawBytes, pos);
+        rInfo = readBufU32LE(rawBytes, pos + 4);
+        rSymNum = rInfo.and(0x00FFFFFF);
+        _rPcRel = rInfo.ushr(24).and(1);
+        rLength = rInfo.ushr(25).and(3);
+        rExtern = rInfo.ushr(27).and(1);
+        rType = rInfo.ushr(28).and(0xF);
+
+        // ARM64_RELOC_ADDEND attaches a 24-bit signed addend to the IMMEDIATELY following reloc!
+        if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+          !pendingAddend = signExtend24(rSymNum);
+          !hasPendingAddend = true;
+          continue
+        };
+
+        // Resolve target `(vaddr, gotAddr, dynOrd, isDyn)` for either `rExtern == 1` or `0`.
+        targetVaddr = 0;
+        targetGotAddr = 0;
+        targetDynOrd = -1;
+        targetIsDyn = false;
+
+        if (rExtern == 1) {
+          sym = obj.symbols[rSymNum];
+          if (sym.isSectDef()) {
+            tSecIdx = sym.nSect - 1;
+            tSec = obj.sections[tSecIdx];
+            !targetVaddr = layout.secVaddrs[tSecIdx] + (sym.nValue - tSec.addr);
+            if (machoRelocUsesGot(cpuType, rType)) {
+              if (!sym.isExternal()) {
+                !targetGotAddr = lookupLocalGot(
+                  layout.localGotKeys,
+                  layout.localGotAddrs,
+                  rSymNum,
+                ).default(0)
+              } else {
+                pk = getExtPacked(rSymNum, sym.name);
+                if (pk >= 0) {
+                  !targetGotAddr = expFiles[pk.ushr(32)].gotAddrs[
+                    pk.and(0xFFFFFFFF),
+                  ]
+                }
+              }
+            }
+          } else if (sym.isAbs()) {
+            !targetVaddr = sym.nValue
+          } else {
+            pk = getExtPacked(rSymNum, sym.name);
+            if (pk >= 0) {
+              ef = expFiles[pk.ushr(32)];
+              ei = pk.and(0xFFFFFFFF);
+              !targetVaddr = ef.vaddrs[ei];
+              !targetGotAddr = ef.gotAddrs[ei];
+              !targetDynOrd = ef.dynOrdinals[ei];
+              !targetIsDyn = ef.flags[ei].and(kMachOExpDyn) != 0
+            } else if (!sym.isWeakRef()) {
+              linkError(`undefined Mach-O symbol '${sym.name}' in '${obj.id}'`)
+            }
+          }
+        } else {
+          // Local section-relative relocation (`rSymNum` is 1-based section index).
+          tSecIdx = rSymNum - 1;
+          !targetVaddr = layout.secVaddrs[tSecIdx]
+        };
+
+        // Handle SUBTRACTOR pairs (both ARM64 and x86_64): saves minuend for the next UNSIGNED.
+        if (
+          (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_SUBTRACTOR) ||
+          (cpuType == kCPU_TYPE_X86_64 && rType == kX86_64_RELOC_SUBTRACTOR)
+        ) {
+          !hasPendingSub = true;
+          !pendingSubAddr = targetVaddr;
+          !hasPendingAddend = false;
+          !pendingAddend = 0;
+          continue
+        };
+
+        placeAddr = secVaddr + rAddr;
+        addend = if (hasPendingAddend) pendingAddend else 0;
+        !hasPendingAddend = false;
+        !pendingAddend = 0;
+
+        if (cpuType == kCPU_TYPE_ARM64) {
+          rType match {
+          | 0 -> // ARM64_RELOC_UNSIGNED
+            if (hasPendingSub) {
+              !hasPendingSub = false;
+              if (rLength == 3) {
+                imp = readBufU64LE(buf, rAddr);
+                patchU64LE(buf, rAddr, targetVaddr - pendingSubAddr + imp)
+              } else {
+                imp = readBufS32LEMachO(buf, rAddr);
+                patchU32LE(buf, rAddr, targetVaddr - pendingSubAddr + imp)
+              }
+            } else if (rLength == 3) {
+              imp = readBufU64LE(buf, rAddr);
+              finalAdd = if (rExtern == 0) {
+                imp - obj.sections[rSymNum - 1].addr
+              } else {
+                imp + addend
+              };
+              if (sec.isWritable()) {
+                // Record a chained fixup (bind or rebase) for `__DATA`!
+                dOff = placeAddr - dataVaddr;
+                if (targetIsDyn) {
+                  dataFixups.push(
+                    MachODataFixup(dOff, true, targetDynOrd, finalAdd),
+                  );
+                  patchU64LE(buf, rAddr, 0)
+                } else {
+                  dataFixups.push(
+                    MachODataFixup(
+                      dOff,
+                      false,
+                      (targetVaddr + finalAdd) - baseAddr,
+                      0,
+                    ),
+                  );
+                  patchU64LE(buf, rAddr, targetVaddr + finalAdd)
+                }
+              } else {
+                patchU64LE(buf, rAddr, targetVaddr + finalAdd)
+              }
+            } else {
+              imp = readBufS32LEMachO(buf, rAddr);
+              patchU32LE(buf, rAddr, targetVaddr + imp + addend)
+            }
+          | 2 -> // ARM64_RELOC_BRANCH26
+            imm26 = (targetVaddr + addend - placeAddr).shr(2).and(0x03FFFFFF);
+            insn = readBufU32LE(buf, rAddr);
+            patchU32LE(buf, rAddr, insn.and(0xFC000000).or(imm26))
+          | 3 -> // ARM64_RELOC_PAGE21
+            pageDelta = ((targetVaddr + addend).and(-4096) -
+              placeAddr.and(-4096)).shr(12);
+            insn = readBufU32LE(buf, rAddr);
+            immlo = pageDelta.and(0x3).shl(29);
+            immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+            patchU32LE(buf, rAddr, insn.and(0x9F00001F).or(immlo).or(immhi))
+          | 4 -> // ARM64_RELOC_PAGEOFF12
+            insn = readBufU32LE(buf, rAddr);
+            shift = arm64PageOffShift(insn);
+            imm12 = (targetVaddr + addend).and(0xFFF).ushr(shift).shl(10);
+            patchU32LE(buf, rAddr, insn.and(0xFFC003FF).or(imm12))
+          | 5 -> // ARM64_RELOC_GOT_LOAD_PAGE21
+            pageDelta = (targetGotAddr.and(-4096) - placeAddr.and(-4096)).shr(
+              12,
+            );
+            insn = readBufU32LE(buf, rAddr);
+            immlo = pageDelta.and(0x3).shl(29);
+            immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+            patchU32LE(buf, rAddr, insn.and(0x9F00001F).or(immlo).or(immhi))
+          | 6 -> // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+            insn = readBufU32LE(buf, rAddr);
+            imm12 = targetGotAddr.and(0xFFF).ushr(3).shl(10);
+            patchU32LE(buf, rAddr, insn.and(0xFFC003FF).or(imm12))
+          | 7 -> // ARM64_RELOC_POINTER_TO_GOT
+            patchU32LE(buf, rAddr, targetGotAddr - placeAddr)
+          | other -> linkError(`unsupported ARM64 Mach-O relocation ${other}`)
+          }
+        } else {
+          // x86_64 Mach-O relocations
+          rType match {
+          | 0 -> // X86_64_RELOC_UNSIGNED
+            if (hasPendingSub) {
+              !hasPendingSub = false;
+              if (rLength == 3) {
+                imp = readBufU64LE(buf, rAddr);
+                patchU64LE(buf, rAddr, targetVaddr - pendingSubAddr + imp)
+              } else {
+                imp = readBufS32LEMachO(buf, rAddr);
+                patchU32LE(buf, rAddr, targetVaddr - pendingSubAddr + imp)
+              }
+            } else if (rLength == 3) {
+              imp = readBufU64LE(buf, rAddr);
+              finalAdd = if (rExtern == 0) {
+                imp - obj.sections[rSymNum - 1].addr
+              } else {
+                imp
+              };
+              if (sec.isWritable()) {
+                dOff = placeAddr - dataVaddr;
+                if (targetIsDyn) {
+                  dataFixups.push(
+                    MachODataFixup(dOff, true, targetDynOrd, finalAdd),
+                  );
+                  patchU64LE(buf, rAddr, 0)
+                } else {
+                  dataFixups.push(
+                    MachODataFixup(
+                      dOff,
+                      false,
+                      (targetVaddr + finalAdd) - baseAddr,
+                      0,
+                    ),
+                  );
+                  patchU64LE(buf, rAddr, targetVaddr + finalAdd)
+                }
+              } else {
+                patchU64LE(buf, rAddr, targetVaddr + finalAdd)
+              }
+            } else {
+              imp = readBufS32LEMachO(buf, rAddr);
+              patchU32LE(buf, rAddr, targetVaddr + imp)
+            }
+          | 1
+          | 2
+          | 6
+          | 7
+          | 8 -> // SIGNED / BRANCH / SIGNED_1 / SIGNED_2 / SIGNED_4
+            extra = rType match {
+            | 6 -> 1
+            | 7 -> 2
+            | 8 -> 4
+            | _ -> 0
+            };
+            imp = readBufS32LEMachO(buf, rAddr);
+            resolvedTarget = if (rExtern == 0) {
+              tSec = obj.sections[rSymNum - 1];
+              secRelOff = (sec.addr + rAddr + 4 + extra + imp) - tSec.addr;
+              targetVaddr + secRelOff
+            } else {
+              targetVaddr + imp
+            };
+            patchU32LE(buf, rAddr, resolvedTarget - (placeAddr + 4 + extra))
+          | 3
+          | 4 -> // X86_64_RELOC_GOT_LOAD / X86_64_RELOC_GOT
+            imp = readBufS32LEMachO(buf, rAddr);
+            patchU32LE(buf, rAddr, targetGotAddr + imp - (placeAddr + 4))
+          | other -> linkError(`unsupported x86_64 Mach-O relocation ${other}`)
+          }
+        }
+      };
+      buf.chill()
+    };
+    outSecs.push(
+      (
+        si,
+        secFileOff,
+        secVaddr,
+        layout.secSlotSizes[si],
+        sec.isZeroFill(),
+        raw,
+      ),
+    )
+  };
+  MachORelocatedObjectFile(outSecs.toArray(), dataFixups.toArray())
+}
+
+// Build `LC_DYLD_CHAINED_FIXUPS` payload AND patch `__DATA` fixup chain pointers in `img`!
+// Uses `DYLD_CHAINED_PTR_64_OFFSET` (format 6) + `DYLD_CHAINED_IMPORT` (format 1).
+private fun buildChainedFixupsAndPatchData(
+  img: mutable Array<UInt8>,
+  pageSize: Int,
+  dataFileOff: Int,
+  dataSegOffset: Int, // dataVaddr - baseAddr
+  dataFileSize: Int,
+  dynSymNames: Array<String>,
+  dynSymWeak: Array<Bool>,
+  numDylibs: Int,
+  allFixups: Array<MachODataFixup>,
+): Array<UInt8> {
+  // Sort fixups by `dataOffset` ascending and group by page.
+  sortedFixups = allFixups.sortedBy(f ~> f.dataOffset);
+  nPages = max(1, (dataFileSize + pageSize - 1) / pageSize);
+  pageStarts = Array::mfill(nPages, 0xFFFF); // DYLD_CHAINED_PTR_START_NONE
+
+  // Patch each fixup word in `__DATA` with its chain `next` stride (in 4-byte units).
+  for ((i, f) in sortedFixups.items()) {
+    pageIdx = f.dataOffset / pageSize;
+    pageOff = f.dataOffset % pageSize;
+    if (pageStarts[pageIdx] == 0xFFFF) {
+      pageStarts![pageIdx] = pageOff
+    };
+    nextStride = if (i + 1 < sortedFixups.size()) {
+      nf = sortedFixups[i + 1];
+      if (nf.dataOffset / pageSize == pageIdx) {
+        (nf.dataOffset - f.dataOffset) / 4
+      } else {
+        0
+      }
+    } else {
+      0
+    };
+    encoded = if (f.isBind) {
+      // DYLD_CHAINED_PTR_64_OFFSET bind: bit63=1 | next[62:51] | addend[31:24] | ord[23:0]
+      (1)
+        .shl(63)
+        .or(nextStride.and(0xFFF).shl(51))
+        .or(f.addend.and(0xFF).shl(24))
+        .or(f.targetOrOrdinal.and(0xFFFFFF))
+    } else {
+      // DYLD_CHAINED_PTR_64_OFFSET rebase: bit63=0 | next[62:51] | target[35:0]
+      nextStride.and(0xFFF).shl(51).or(f.targetOrOrdinal.and(0xFFFFFFFFF))
+    };
+    patchU64LE(img, dataFileOff + f.dataOffset, encoded)
+  };
+
+  // Build symbol string table (leading NUL byte).
+  symStrW = mutable BinWriter();
+  symStrW.writeU8(0);
+  symNameOffs = mutable Vector<Int>[];
+  for (nm in dynSymNames) {
+    symNameOffs.push(symStrW.size());
+    for (b in nm.utf8()) symStrW.writeU8(b.toInt());
+    symStrW.writeU8(0)
+  };
+  while (symStrW.size() % 4 != 0) symStrW.writeU8(0);
+  symStrBytes = symStrW.toArray();
+
+  // Build `dyld_chained_starts_in_segment` for segment 2 (`__DATA`).
+  segW = mutable BinWriter();
+  segStructSize = alignUp(22 + nPages * 2, 4);
+  segW.writeU32LE(segStructSize);
+  segW.writeU16LE(pageSize);
+  segW.writeU16LE(6); // DYLD_CHAINED_PTR_64_OFFSET
+  segW.writeU64LE(dataSegOffset);
+  segW.writeU32LE(0); // max_valid_pointer
+  segW.writeU16LE(nPages);
+  for (ps in pageStarts) segW.writeU16LE(ps);
+  while (segW.size() < segStructSize) segW.writeU8(0);
+  segBytes = segW.toArray();
+
+  // Build `dyld_chained_starts_in_image` (4 segments: __PAGEZERO, __TEXT, __DATA, __LINKEDIT).
+  startsW = mutable BinWriter();
+  startsW.writeU32LE(4); // seg_count
+  startsW.writeU32LE(0); // seg 0: __PAGEZERO
+  startsW.writeU32LE(0); // seg 1: __TEXT
+  startsW.writeU32LE(20); // seg 2: __DATA -> immediately follows 4 + 4*4 = 20 B header
+  startsW.writeU32LE(0); // seg 3: __LINKEDIT
+  startsW.writeBytes(segBytes);
+  while (startsW.size() % 8 != 0) startsW.writeU8(0);
+  startsBytes = startsW.toArray();
+
+  startsOffset = 32;
+  importsOffset = startsOffset + startsBytes.size();
+  importsCount = dynSymNames.size();
+  symbolsOffset = importsOffset + importsCount * 4;
+
+  // Use ordinal 1 if only 1 dylib (e.g. libSystem), else flat-lookup (-2 = 0xFE).
+  libOrd = if (numDylibs <= 1) 1 else 0xFE;
+
+  out = mutable BinWriter();
+  // dyld_chained_fixups_header (28 B + 4 B pad = 32 B)
+  out.writeU32LE(0); // fixups_version
+  out.writeU32LE(startsOffset);
+  out.writeU32LE(importsOffset);
+  out.writeU32LE(symbolsOffset);
+  out.writeU32LE(importsCount);
+  out.writeU32LE(1); // DYLD_CHAINED_IMPORT
+  out.writeU32LE(0); // symbols_format (uncompressed)
+  out.writeU32LE(0); // pad to 32 B
+  out.writeBytes(startsBytes);
+  for ((i, nameOff) in symNameOffs.items()) {
+    weakBit = if (dynSymWeak[i]) 1 else 0;
+    impWord = libOrd.and(0xFF).or(weakBit.shl(8)).or(nameOff.shl(9));
+    out.writeU32LE(impWord)
+  };
+  out.writeBytes(symStrBytes);
+  while (out.size() % 8 != 0) out.writeU8(0);
+  out.toArray()
+}
+
+// Compute exact byte size of an ad-hoc SHA-256 `LC_CODE_SIGNATURE` SuperBlob.
+private fun adhocSignatureSize(codeLimit: Int, identifier: String): (Int, Int) {
+  nCodeSlots = (codeLimit + 4095) / 4096;
+  identLen = identifier.utf8().size() + 1;
+  cdHeaderSize = 88; // version 0x20400 (with execSegBase/Limit/Flags)
+  hashOffset = cdHeaderSize + identLen;
+  cdSize = hashOffset + nCodeSlots * 32;
+  superBlobSize = 12 + 8 + cdSize;
+  (alignUp(superBlobSize, 16), 20 + hashOffset)
+}
+
+// Build complete Apple Silicon ad-hoc `CS_SuperBlob` + `CS_CodeDirectory` (SHA-256).
+private fun buildAdhocCodeSignature(
+  img: readonly Array<UInt8>,
+  codeLimit: Int,
+  textFileSize: Int,
+  identifier: String,
+): Array<UInt8> {
+  nCodeSlots = (codeLimit + 4095) / 4096;
+  identUtf8 = identifier.utf8();
+  identLen = identUtf8.size() + 1;
+  cdHeaderSize = 88;
+  hashOffset = cdHeaderSize + identLen;
+  cdSize = hashOffset + nCodeSlots * 32;
+  superBlobSize = 12 + 8 + cdSize;
+
+  w = mutable BinWriter();
+  // CS_SuperBlob header (12 B) + 1 BlobIndex (8 B) = 20 B
+  writeU32BE(w, 0xFADE0CC0); // CSMAGIC_EMBEDDED_SIGNATURE
+  writeU32BE(w, superBlobSize);
+  writeU32BE(w, 1); // count
+  writeU32BE(w, 0); // CSSLOT_CODEDIRECTORY
+  writeU32BE(w, 20); // offset to CodeDirectory
+
+  // CS_CodeDirectory (88 B header)
+  writeU32BE(w, 0xFADE0C02); // CSMAGIC_CODEDIRECTORY
+  writeU32BE(w, cdSize);
+  writeU32BE(w, 0x20400); // version 2.4 (execSeg fields)
+  writeU32BE(w, 0x20002); // CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+  writeU32BE(w, hashOffset);
+  writeU32BE(w, cdHeaderSize); // identOffset
+  writeU32BE(w, 0); // nSpecialSlots
+  writeU32BE(w, nCodeSlots);
+  writeU32BE(w, codeLimit);
+  w.writeU8(32); // hashSize (SHA-256)
+  w.writeU8(2); // CS_HASHTYPE_SHA256
+  w.writeU8(0); // platform
+  w.writeU8(12); // pageSize = log2(4096)
+  writeU32BE(w, 0); // spare2
+  writeU32BE(w, 0); // scatterOffset
+  writeU32BE(w, 0); // teamOffset
+  writeU32BE(w, 0); // spare3
+  writeU64BE(w, 0); // codeLimit64
+  writeU64BE(w, 0); // execSegBase (__TEXT fileoff)
+  writeU64BE(w, textFileSize); // execSegLimit (__TEXT filesize)
+  writeU64BE(w, 1); // CS_EXECSEG_MAIN_BINARY
+
+  // Identifier C-string
+  for (b in identUtf8) w.writeU8(b.toInt());
+  w.writeU8(0);
+
+  // Per-4096-byte page SHA-256 hashes!
+  for (p in Range(0, nCodeSlots)) {
+    pStart = p * 4096;
+    pEnd = min(pStart + 4096, codeLimit);
+    digest = sha256Slice(img, pStart, pEnd);
+    w.writeBytes(digest)
+  };
+  while (w.size() % 16 != 0) w.writeU8(0);
+  w.toArray()
+}
+
+class MachOLinker(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  parsed: SKStore.EHandle<SKStore.SID, MachOObjectFile>,
+  parsedFeed: SKStore.FeedHandle<SKStore.SID, MachOObjectFile>,
+  archiveParsed: SKStore.EHandle<SKStore.SID, MachOObjectFile>,
+  archiveParsedFeed: SKStore.FeedHandle<SKStore.SID, MachOObjectFile>,
+  archiveSymIndex: SKStore.EHandle<SKStore.SID, MachODefinedSymFile>,
+  secLayouts: SKStore.EHandle<SKStore.SID, MachOSecLayoutFile>,
+  objExports: SKStore.EHandle<SKStore.SID, MachOObjExportsFile>,
+  segBounds: SKStore.EHandle<SKStore.SID, MachOLinkCacheFile>,
+  relocated: SKStore.EHandle<SKStore.SID, MachORelocatedObjectFile>,
+  relocatedFeed: SKStore.FeedHandle<SKStore.SID, MachORelocatedObjectFile>,
+  linkCache: SKStore.EHandle<SKStore.SID, MachOLinkCacheFile>,
+  imageTemplate: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+) {
+  static fun create(context: mutable SKStore.Context): MachOLinker {
+    inputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld_macho/inputs/"),
+      Array[],
+    );
+    archiveInputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld_macho/archive_inputs/"),
+      Array[],
+    );
+    parsed = inputs.map(
+      SKStore.SID::keyType,
+      MachOObjectFile::type,
+      context,
+      SKStore.DirName::create("/skld_macho/parsed/"),
+      (_ctx, writer, key, values) ~> {
+        raw = values.first.bytes;
+        obj = parseMachOObject(key.value, raw);
+        writer.set(key, MachOObjectFile(obj, raw))
+      },
+    );
+    parsedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/skld_macho/feeds/parsed/"),
+      parsed,
+      10,
+    );
+    archiveParsed = archiveInputs.map(
+      SKStore.SID::keyType,
+      MachOObjectFile::type,
+      context,
+      SKStore.DirName::create("/skld_macho/archive_parsed/"),
+      (_ctx, writer, key, values) ~> {
+        raw = values.first.bytes;
+        obj = parseMachOObject(key.value, raw);
+        writer.set(key, MachOObjectFile(obj, raw))
+      },
+    );
+    archiveParsedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/skld_macho/feeds/archive_parsed/"),
+      archiveParsed,
+      10,
+    );
+    archiveSymIndex = archiveParsed.map(
+      SKStore.SID::keyType,
+      MachODefinedSymFile::type,
+      context,
+      SKStore.DirName::create("/skld_macho/archive_sym_index/"),
+      (_ctx, writer, key, values) ~> {
+        obj = values.first.obj;
+        for ((si, sym) in obj.symbols.items()) {
+          if (sym.isExternal() && sym.isSectDef() && !sym.name.isEmpty()) {
+            writer.set(
+              SKStore.SID(sym.name),
+              MachODefinedSymFile(key.value, si, sym.isWeakDef()),
+            )
+          }
+        }
+      },
+    );
+    secLayouts = context.mkdir(
+      SKStore.SID::keyType,
+      MachOSecLayoutFile::type,
+      SKStore.DirName::create("/skld_macho/sec_layouts/"),
+      Array[],
+    );
+    objExports = context.mkdir(
+      SKStore.SID::keyType,
+      MachOObjExportsFile::type,
+      SKStore.DirName::create("/skld_macho/obj_exports/"),
+      Array[],
+    );
+    segBounds = context.mkdir(
+      SKStore.SID::keyType,
+      MachOLinkCacheFile::type,
+      SKStore.DirName::create("/skld_macho/seg_bounds/"),
+      Array[],
+    );
+    relocated = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      MachORelocatedObjectFile::type,
+      context,
+      Array[
+        (
+          parsed,
+          (
+            (ctx, writer, key, values) ~> {
+              secLayouts.maybeGet(ctx, key).each(layout -> {
+                segBounds.maybeGet(ctx, SKStore.SID("bounds")).each(b -> {
+                  ef = values.first;
+                  writer.set(
+                    key,
+                    relocateMachOObjectReactive(
+                      ctx,
+                      ef.rawBytes,
+                      ef.obj,
+                      layout,
+                      objExports,
+                      b.baseAddr,
+                      b.dataVaddr,
+                    ),
+                  )
+                })
+              })
+            },
+            None(),
+          ),
+        ),
+        (
+          archiveParsed,
+          (
+            (ctx, writer, key, values) ~> {
+              secLayouts.maybeGet(ctx, key).each(layout -> {
+                segBounds.maybeGet(ctx, SKStore.SID("bounds")).each(b -> {
+                  ef = values.first;
+                  writer.set(
+                    key,
+                    relocateMachOObjectReactive(
+                      ctx,
+                      ef.rawBytes,
+                      ef.obj,
+                      layout,
+                      objExports,
+                      b.baseAddr,
+                      b.dataVaddr,
+                    ),
+                  )
+                })
+              })
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/skld_macho/relocated/"),
+    );
+    relocatedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/skld_macho/feeds/relocated/"),
+      relocated,
+      10,
+    );
+    linkCache = context.mkdir(
+      SKStore.SID::keyType,
+      MachOLinkCacheFile::type,
+      SKStore.DirName::create("/skld_macho/link_cache/"),
+      Array[],
+    );
+    imageTemplate = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld_macho/image_template/"),
+      Array[],
+    );
+    context.update();
+    MachOLinker(
+      inputs,
+      archiveInputs,
+      parsed,
+      parsedFeed,
+      archiveParsed,
+      archiveParsedFeed,
+      archiveSymIndex,
+      secLayouts,
+      objExports,
+      segBounds,
+      relocated,
+      relocatedFeed,
+      linkCache,
+      imageTemplate,
+    )
+  }
+
+  fun putObject(
+    context: mutable SKStore.Context,
+    id: String,
+    bytes: Array<UInt8>,
+  ): void {
+    this.inputs.writeArray(
+      context,
+      SKStore.SID(id),
+      Array[ObjectBytesFile(bytes)],
+    )
+  }
+
+  fun removeObject(context: mutable SKStore.Context, id: String): void {
+    this.inputs.writeArray(context, SKStore.SID(id), Array[])
+  }
+
+  fun putArchiveFile(
+    context: mutable SKStore.Context,
+    archivePath: String,
+    wholeArchive: Bool = false,
+  ): void {
+    file = IO.File::open(archivePath, IO.OpenOptions{read => true});
+    ARParser.Archive::read(file) match {
+    | Failure(err) ->
+      file.close();
+      linkError(`failed to parse archive '${archivePath}': ${err}`)
+    | Success(archive) ->
+      for ((hdr, content) in archive.items()) {
+        arr = content.collect(Array);
+        if (isMachO64Magic(arr)) {
+          memberId = `${archivePath}(${hdr.identifier})`;
+          if (wholeArchive) {
+            this.putObject(context, memberId, arr)
+          } else {
+            this.archiveInputs.writeArray(
+              context,
+              SKStore.SID(memberId),
+              Array[ObjectBytesFile(arr)],
+            )
+          }
+        }
+      };
+      file.close()
+    }
+  }
+
+  fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
+    this.linkCache.maybeGet(context, SKStore.SID("state"))
+      .map(c -> c.lastWasIncremental)
+      .default(false)
+  }
+
+  private fun tryIncrementalUpdate(
+    context: mutable SKStore.Context,
+    config: MachOLinkConfig,
+  ): ?(MachOLinkCacheFile, Array<SKStore.SID>) {
+    prev = this.linkCache.maybeGet(context, SKStore.SID("state")) match {
+    | None() -> return None()
+    | Some(c) -> c
+    };
+    if (prev.configKey != config.cacheKey()) return None();
+
+    this.archiveParsedFeed.changesAfter(context, prev.lastTick) match {
+    | SKStore.FeedReset _ -> return None()
+    | SKStore.FeedDelta(ks, _) -> if (!ks.isEmpty()) return None()
+    };
+
+    changedKeys = this.parsedFeed.changesAfter(context, prev.lastTick) match {
+    | SKStore.FeedReset _ -> return None()
+    | SKStore.FeedDelta(ks, _) -> ks.collect(Array)
+    };
+    if (changedKeys.isEmpty()) return Some((prev, Array[]));
+
+    pendingExpUpdates = mutable Vector<(SKStore.SID, MachOObjExportsFile)>[];
+    for (key in changedKeys) {
+      ef = this.parsed.maybeGet(context, key) match {
+      | None() -> return None()
+      | Some(v) -> v
+      };
+      layout = this.secLayouts.maybeGet(context, key) match {
+      | None() -> return None()
+      | Some(v) -> v
+      };
+      oldExp = this.objExports.maybeGet(context, key) match {
+      | None() -> return None()
+      | Some(v) -> v
+      };
+      obj = ef.obj;
+      raw = ef.rawBytes;
+      if (obj.cpuType != layout.cpuType) return None();
+      if (obj.sections.size() != layout.liveSecMask.size()) return None();
+
+      for ((si, sec) in obj.sections.items()) {
+        if (sec.flags != layout.secMetaFlags[si]) return None();
+        if (layout.liveSecMask[si]) {
+          if (sec.isZeroFill()) {
+            if (sec.size != layout.secSlotSizes[si]) return None()
+          } else {
+            if (sec.size > layout.secSlotSizes[si]) return None();
+            // Writable sections with data fixups could change chained fixup list -> full relayout.
+            if (sec.isWritable() && sec.nReloc > 0) return None()
+          }
+        }
+      };
+
+      newDefMap = mutable UnorderedMap<String, (Int, Int)>[];
+      expCount = 0;
+      for (sym in obj.symbols) {
+        if (sym.isExternal() && sym.isSectDef() && !sym.name.isEmpty()) {
+          !expCount = expCount + 1;
+          tSecIdx = sym.nSect - 1;
+          if (layout.liveSecMask[tSecIdx]) {
+            tSec = obj.sections[tSecIdx];
+            vaddr = layout.secVaddrs[tSecIdx] + (sym.nValue - tSec.addr);
+            newDefMap.set(sym.name, (vaddr, kMachOExpDefined))
+          } else {
+            newDefMap.set(sym.name, (0, 0))
+          }
+        }
+      };
+      if (expCount != oldExp.names.size()) return None();
+
+      nExp = oldExp.names.size();
+      newVaddrs = Array::mfill(nExp, 0);
+      newFlags = Array::mfill(nExp, 0);
+      anyChanged = false;
+      for (i in Range(0, nExp)) {
+        nm = oldExp.names[i];
+        newDefMap.maybeGet(nm) match {
+        | None() -> return None()
+        | Some((vaddr, fl)) ->
+          if (nm == config.entry && vaddr != prev.entryVaddr) return None();
+          if (vaddr != oldExp.vaddrs[i] || fl != oldExp.flags[i]) {
+            if (oldExp.gotAddrs[i] != 0) return None();
+            !anyChanged = true
+          };
+          newVaddrs![i] = vaddr;
+          newFlags![i] = fl
+        }
+      };
+      if (anyChanged) {
+        pendingExpUpdates.push(
+          (
+            key,
+            MachOObjExportsFile(
+              oldExp.names,
+              newVaddrs.chill(),
+              oldExp.gotAddrs,
+              oldExp.dynOrdinals,
+              newFlags.chill(),
+            ),
+          ),
+        )
+      };
+
+      // Validate relocations against existing `depObjIds`.
+      (depFiles, depSymIdx) = loadMachODepExports(
+        context,
+        layout.depObjIds,
+        this.objExports,
+      );
+      cpuType = layout.cpuType;
+      for ((si, sec) in obj.sections.items()) {
+        if (!layout.liveSecMask[si] || sec.isZeroFill()) continue;
+        rBase = sec.relOff;
+        for (k in Range(0, sec.nReloc)) {
+          rInfo = readBufU32LE(raw, rBase + k * 8 + 4);
+          rSymNum = rInfo.and(0x00FFFFFF);
+          rExtern = rInfo.ushr(27).and(1);
+          rType = rInfo.ushr(28).and(0xF);
+          if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+            continue
+          };
+          if (rExtern == 1) {
+            sym = obj.symbols[rSymNum];
+            if (sym.isSectDef()) {
+              if (machoRelocUsesGot(cpuType, rType) && !sym.isExternal()) {
+                if (
+                  lookupLocalGot(
+                    layout.localGotKeys,
+                    layout.localGotAddrs,
+                    rSymNum,
+                  ).isNone()
+                ) {
+                  return None()
+                }
+              }
+            } else if (!sym.isAbs() && !sym.name.isEmpty()) {
+              depSymIdx.maybeGet(sym.name) match {
+              | None() -> if (!sym.isWeakRef()) return None()
+              | Some(pk) ->
+                df = depFiles[pk.ushr(32)];
+                ei = pk.and(0xFFFFFFFF);
+                if (df.flags[ei].and(kMachOExpDefined) == 0) return None();
+                if (machoRelocUsesGot(cpuType, rType) && df.gotAddrs[ei] == 0) {
+                  return None()
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    for ((k, exp) in pendingExpUpdates) {
+      this.objExports.writeArray(context, k, Array[exp])
+    };
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+
+    relocChanged = this.relocatedFeed.changesAfter(
+      context,
+      prev.lastTick,
+    ) match {
+    | SKStore.FeedReset _ -> return None()
+    | SKStore.FeedDelta(ks, _) -> ks.collect(Array)
+    };
+    Some((prev, relocChanged))
+  }
+
+  // Link directly to disk with incremental `pwrite` + incremental 4 KiB page SHA-256 re-signing!
+  fun linkToFile(
+    context: mutable SKStore.Context,
+    outPath: String,
+    config: MachOLinkConfig = MachOLinkConfig{},
+  ): void {
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+
+    this.tryIncrementalUpdate(context, config) match {
+    | Some(
+      (prev, relocChanged),
+    ) if (prev.lastOutPath == outPath && FileSystem.exists(outPath)) ->
+      if (!relocChanged.isEmpty()) {
+        file = IO.File::open(
+          outPath,
+          IO.OpenOptions{read => true, write => true},
+        );
+        dirtyPages = mutable UnorderedSet<Int>[];
+        for (key in relocChanged) {
+          ro = this.relocated.get(context, key);
+          for (sec in ro.sections) {
+            (_, fileOff, _, slotSize, isZeroFill, rawBytes) = sec;
+            if (isZeroFill) continue;
+            if (!rawBytes.isEmpty()) {
+              _ = file.seek(IO.SeekFromStart(fileOff));
+              _ = file.write_all(rawBytes.bytes())
+            };
+            rem = slotSize - rawBytes.size();
+            if (rem > 0) {
+              zeros = Array::fill(rem, UInt8::truncate(0));
+              _ = file.seek(IO.SeekFromStart(fileOff + rawBytes.size()));
+              _ = file.write_all(zeros.bytes())
+            };
+            // Mark every touched 4 KiB code-signature page for incremental SHA-256 refresh!
+            pFirst = fileOff / 4096;
+            pLast = (fileOff + max(slotSize, 1) - 1) / 4096;
+            for (p in Range(pFirst, pLast + 1)) dirtyPages.insert(p)
+          }
+        };
+        // Incrementally re-hash ONLY the modified 4 KiB pages inside `LC_CODE_SIGNATURE`!
+        pageBuf = Array::mfill(4096, UInt8::truncate(0));
+        for (p in dirtyPages) {
+          pStart = p * 4096;
+          if (pStart >= prev.sigFileOff) continue;
+          pLen = min(4096, prev.sigFileOff - pStart);
+          _ = file.seek(IO.SeekFromStart(pStart));
+          _ = file.read(pageBuf.mbytes());
+          digest = sha256Slice(pageBuf, 0, pLen);
+          _ = file.seek(IO.SeekFromStart(prev.sigHashBaseOff + p * 32));
+          _ = file.write_all(digest.bytes())
+        };
+        file.close()
+      };
+      this.linkCache.writeArray(
+        context,
+        SKStore.SID("state"),
+        Array[
+          MachOLinkCacheFile(
+            context.getTick(),
+            prev.configKey,
+            prev.objectIds,
+            prev.cpuType,
+            prev.baseAddr,
+            prev.pageSize,
+            prev.textFileSize,
+            prev.dataFileOff,
+            prev.dataVaddr,
+            prev.dataFileSize,
+            prev.sigFileOff,
+            prev.sigHashBaseOff,
+            prev.totalFileSize,
+            prev.entryVaddr,
+            outPath,
+            true,
+            relocChanged.size(),
+          ),
+        ],
+      );
+      context.update();
+      return void
+    | _ -> void
+    };
+
+    bytes = this.linkFull(context, config, outPath);
+    writeFileBytes(outPath, bytes)
+  }
+
+  // Link into an in-memory Mach-O 64-bit executable (`MH_EXECUTE`, signed ad-hoc),
+  // incremental by default!
+  fun link(
+    context: mutable SKStore.Context,
+    config: MachOLinkConfig = MachOLinkConfig{},
+  ): Array<UInt8> {
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+
+    this.tryIncrementalUpdate(context, config) match {
+    | Some((prev, relocChanged)) ->
+      img = this.assembleImageFromRelocated(context, prev, config);
+      this.linkCache.writeArray(
+        context,
+        SKStore.SID("state"),
+        Array[
+          MachOLinkCacheFile(
+            context.getTick(),
+            prev.configKey,
+            prev.objectIds,
+            prev.cpuType,
+            prev.baseAddr,
+            prev.pageSize,
+            prev.textFileSize,
+            prev.dataFileOff,
+            prev.dataVaddr,
+            prev.dataFileSize,
+            prev.sigFileOff,
+            prev.sigHashBaseOff,
+            prev.totalFileSize,
+            prev.entryVaddr,
+            prev.lastOutPath,
+            true,
+            relocChanged.size(),
+          ),
+        ],
+      );
+      context.update();
+      return img
+    | None() -> void
+    };
+
+    this.linkFull(context, config, "")
+  }
+
+  private fun assembleImageFromRelocated(
+    context: mutable SKStore.Context,
+    prev: MachOLinkCacheFile,
+    config: MachOLinkConfig,
+  ): Array<UInt8> {
+    tmpl = this.imageTemplate.maybeGet(context, SKStore.SID("tmpl")) match {
+    | Some(f) -> f.bytes
+    | None() -> linkError("missing incremental Mach-O template")
+    };
+    img = Array::mcreateFromItems(tmpl);
+    blitAt = (off: Int, data: readonly Array<UInt8>) -> {
+      for ((i, b) in data.items()) img![off + i] = b
+    };
+    for (id in prev.objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      for (sec in ro.sections) {
+        (_, fileOff, _, _, isZeroFill, rawBytes) = sec;
+        if (isZeroFill || rawBytes.isEmpty()) continue;
+        blitAt(fileOff, rawBytes)
+      }
+    };
+    sigBytes = buildAdhocCodeSignature(
+      img,
+      prev.sigFileOff,
+      prev.textFileSize,
+      config.identifier,
+    );
+    blitAt(prev.sigFileOff, sigBytes);
+    img.chill()
+  }
+
+  private fun linkFull(
+    context: mutable SKStore.Context,
+    config: MachOLinkConfig,
+    outPath: String,
+  ): Array<UInt8> {
+    // 1. Gather direct `.o` objects + external symbol definitions.
+    activeIds = mutable Vector<String>[];
+    activeSet = mutable UnorderedSet<String>[];
+    objById = mutable UnorderedMap<String, MachOObject>[];
+    rawById = mutable UnorderedMap<String, Array<UInt8>>[];
+    globalDef = mutable UnorderedMap<String, MachODefinedSymFile>[];
+
+    addObjSyms = (obj: MachOObject) -> {
+      for ((si, sym) in obj.symbols.items()) {
+        if (sym.isExternal() && sym.isSectDef() && !sym.name.isEmpty()) {
+          d = MachODefinedSymFile(obj.id, si, sym.isWeakDef());
+          globalDef.maybeGet(sym.name) match {
+          | None() -> globalDef.set(sym.name, d)
+          | Some(prev) ->
+            if (prev.isWeak && !d.isWeak) {
+              globalDef.set(sym.name, d)
+            } else if (!prev.isWeak && !d.isWeak && prev.objId != d.objId) {
+              linkError(
+                `duplicate strong Mach-O symbol '${sym.name}' in '${
+                  prev.objId
+                }' and '${d.objId}'`,
+              )
+            }
+          }
+        }
+      }
+    };
+
+    for ((key, valsIter) in this.parsed.items(context)) {
+      vals = valsIter.collect(Array);
+      if (!vals.isEmpty()) {
+        ef = vals[0];
+        activeIds.push(key.value);
+        activeSet.insert(key.value);
+        objById.set(key.value, ef.obj);
+        rawById.set(key.value, ef.rawBytes);
+        addObjSyms(ef.obj)
+      }
+    };
+    if (activeIds.isEmpty()) linkError("no Mach-O input objects");
+
+    // 2. Lazy archive extraction fixpoint.
+    pendingUndefs = mutable Vector<String>[config.entry];
+    for (id in activeIds) {
+      for (sym in objById[id].symbols) {
+        if (sym.isUndefined() && !sym.name.isEmpty()) {
+          pendingUndefs.push(sym.name)
+        }
+      }
+    };
+    checkedUndefs = mutable UnorderedSet<String>[];
+    while (!pendingUndefs.isEmpty()) {
+      symName = pendingUndefs.pop();
+      if (checkedUndefs.contains(symName) || globalDef.containsKey(symName)) {
+        continue
+      };
+      checkedUndefs.insert(symName);
+      this.archiveSymIndex.maybeGet(context, SKStore.SID(symName)).each(def -> {
+        if (!activeSet.contains(def.objId)) {
+          this.archiveParsed.maybeGet(context, SKStore.SID(def.objId)).each(
+            ef -> {
+              obj = ef.obj;
+              activeIds.push(def.objId);
+              activeSet.insert(def.objId);
+              objById.set(def.objId, obj);
+              rawById.set(def.objId, ef.rawBytes);
+              addObjSyms(obj);
+              for (sym in obj.symbols) {
+                if (sym.isUndefined() && !sym.name.isEmpty()) {
+                  pendingUndefs.push(sym.name)
+                }
+              }
+            },
+          )
+        }
+      })
+    };
+
+    objectIds = activeIds.toArray().sorted();
+    objects = objectIds.map(id -> objById[id]);
+    cpuType = objects[0].cpuType;
+    cpuSubType = objects[0].cpuSubType;
+    for (obj in objects) {
+      if (obj.cpuType != cpuType) {
+        linkError(`incompatible Mach-O CPU type in '${obj.id}'`)
+      }
+    };
+    pageSize = if (cpuType == kCPU_TYPE_ARM64) 0x4000 else 0x1000;
+    stubSize = machoStubSize(cpuType);
+
+    // 3. Section reachability (`--gc-sections`) from `config.entry`.
+    liveSecs = mutable UnorderedSet<(String, Int)>[];
+    if (!config.gcSections) {
+      for (obj in objects) {
+        for (sec in obj.sections) {
+          if (sec.isAlloc()) liveSecs.insert((obj.id, sec.index))
+        }
+      }
+    } else {
+      q = mutable Vector<(String, Int)>[];
+      markSec = (oid: String, sidx: Int) -> {
+        if (sidx >= 0 && sidx < objById[oid].sections.size()) {
+          sec = objById[oid].sections[sidx];
+          if (sec.isAlloc() && !liveSecs.contains((oid, sidx))) {
+            liveSecs.insert((oid, sidx));
+            q.push((oid, sidx))
+          }
+        }
+      };
+      globalDef.maybeGet(config.entry) match {
+      | None() -> linkError(`entry symbol '${config.entry}' not found`)
+      | Some(def) ->
+        defObj = objById[def.objId];
+        markSec(def.objId, defObj.symbols[def.symIndex].nSect - 1)
+      };
+      for (obj in objects) {
+        for (sec in obj.sections) {
+          if (sec.secType() == kS_MOD_INIT_FUNC_POINTERS && sec.size > 0) {
+            markSec(obj.id, sec.index)
+          }
+        }
+      };
+      while (!q.isEmpty()) {
+        (oid, sidx) = q.pop();
+        obj = objById[oid];
+        sec = obj.sections[sidx];
+        if (sec.nReloc == 0) continue;
+        rb = rawById[oid];
+        rBase = sec.relOff;
+        for (k in Range(0, sec.nReloc)) {
+          rInfo = readBufU32LE(rb, rBase + k * 8 + 4);
+          rSymNum = rInfo.and(0x00FFFFFF);
+          rExtern = rInfo.ushr(27).and(1);
+          rType = rInfo.ushr(28).and(0xF);
+          if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+            continue
+          };
+          if (rExtern == 0) {
+            markSec(oid, rSymNum - 1)
+          } else {
+            sym = obj.symbols[rSymNum];
+            if (sym.isSectDef()) {
+              markSec(oid, sym.nSect - 1)
+            } else {
+              globalDef.maybeGet(sym.name).each(def -> {
+                defObj = objById[def.objId];
+                markSec(def.objId, defObj.symbols[def.symIndex].nSect - 1)
+              })
+            }
+          }
+        }
+      }
+    };
+
+    // 4. Discover dynamic imported symbols from dylibs (e.g. `_printf`, `_malloc`).
+    dynSymNames = mutable Vector<String>[];
+    dynSymWeak = mutable Vector<Bool>[];
+    dynSymOrdByName = mutable UnorderedMap<String, Int>[]; // 0-based ordinal
+    for (obj in objects) {
+      rb = rawById[obj.id];
+      for (sec in obj.sections) {
+        if (!liveSecs.contains((obj.id, sec.index)) || sec.nReloc == 0) {
+          continue
+        };
+        rBase = sec.relOff;
+        for (k in Range(0, sec.nReloc)) {
+          rInfo = readBufU32LE(rb, rBase + k * 8 + 4);
+          rSymNum = rInfo.and(0x00FFFFFF);
+          rExtern = rInfo.ushr(27).and(1);
+          rType = rInfo.ushr(28).and(0xF);
+          if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+            continue
+          };
+          if (rExtern == 1) {
+            sym = obj.symbols[rSymNum];
+            if (
+              sym.isUndefined() &&
+              !sym.name.isEmpty() &&
+              !globalDef.containsKey(sym.name) &&
+              !dynSymOrdByName.containsKey(sym.name)
+            ) {
+              ord = dynSymNames.size();
+              dynSymNames.push(sym.name);
+              dynSymWeak.push(sym.isWeakRef());
+              dynSymOrdByName.set(sym.name, ord)
+            }
+          }
+        }
+      }
+    };
+
+    // 5. Compute load commands size so `__text` starts right after header + load commands.
+    //    Load commands:
+    //    4x LC_SEGMENT_64 (__PAGEZERO, __TEXT[3 sects], __DATA[3 sects], __LINKEDIT[0])
+    //    + LC_DYLD_CHAINED_FIXUPS (16) + LC_DYLD_EXPORTS_TRIE (16)
+    //    + LC_SYMTAB (24) + LC_DYSYMTAB (80)
+    //    + LC_LOAD_DYLINKER (32: "/usr/lib/dyld\0" aligned 8)
+    //    + LC_UUID (24) + LC_BUILD_VERSION (24) + LC_MAIN (24)
+    //    + N * LC_LOAD_DYLIB + LC_CODE_SIGNATURE (16)
+    dylibCmdSizes = config.neededDylibs.map(p ->
+      alignUp(24 + p.utf8().size() + 1, 8)
+    );
+    totalDylibCmdSize = 0;
+    for (sz in dylibCmdSizes) !totalDylibCmdSize = totalDylibCmdSize + sz;
+    dylinkerPath = "/usr/lib/dyld";
+    dylinkerCmdSize = alignUp(12 + dylinkerPath.utf8().size() + 1, 8);
+
+    segPageZeroCmdSize = 72;
+    segTextCmdSize = 72 + 3 * 80; // __text, __stubs, __const
+    segDataCmdSize = 72 + 3 * 80; // __got, __data, __bss
+    segLinkeditCmdSize = 72;
+    nCmds = 12 + config.neededDylibs.size() + 1; // 4 segs + 8 fixed + dylibs + codesig
+    sizeOfCmds =
+      segPageZeroCmdSize +
+      segTextCmdSize +
+      segDataCmdSize +
+      segLinkeditCmdSize +
+      16 + // LC_DYLD_CHAINED_FIXUPS
+      16 + // LC_DYLD_EXPORTS_TRIE
+      24 + // LC_SYMTAB
+      80 + // LC_DYSYMTAB
+      dylinkerCmdSize +
+      24 + // LC_UUID
+      24 + // LC_BUILD_VERSION
+      24 + // LC_MAIN
+      totalDylibCmdSize +
+      16; // LC_CODE_SIGNATURE
+
+    // Layout Segment 1: `__TEXT` (starts at `config.baseAddr`, fileoff 0).
+    textCursor = config.baseAddr + alignUp(32 + sizeOfCmds, 16);
+    secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
+    secSlotMap = mutable UnorderedMap<(String, Int), Int>[];
+
+    textCodeStart = textCursor;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isWritable() &&
+          sec.isExec()
+        ) {
+          !textCursor = alignUp(textCursor, max(16, sec.align));
+          slotSize = alignUp(max(sec.size, 1), max(16, config.slotSlack));
+          secVaddrMap.set((obj.id, sec.index), textCursor);
+          secSlotMap.set((obj.id, sec.index), slotSize);
+          !textCursor = textCursor + slotSize
+        }
+      }
+    };
+    textCodeSize = textCursor - textCodeStart;
+
+    // `__stubs` for dynamic imported symbols
+    stubsVaddr = alignUp(textCursor, 16);
+    stubsSize = dynSymNames.size() * stubSize;
+    !textCursor = alignUp(stubsVaddr + stubsSize, 16);
+
+    // `__const` / `__cstring` / read-only data
+    constStart = textCursor;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isWritable() &&
+          !sec.isExec()
+        ) {
+          !textCursor = alignUp(textCursor, max(16, sec.align));
+          slotSize = alignUp(max(sec.size, 1), max(16, config.slotSlack));
+          secVaddrMap.set((obj.id, sec.index), textCursor);
+          secSlotMap.set((obj.id, sec.index), slotSize);
+          !textCursor = textCursor + slotSize
+        }
+      }
+    };
+    constSize = textCursor - constStart;
+    textFileSize = alignUp(textCursor - config.baseAddr, pageSize);
+
+    // Layout Segment 2: `__DATA` (page-aligned right after `__TEXT`).
+    dataFileOff = textFileSize;
+    dataVaddr = config.baseAddr + textFileSize;
+    dataCursor = dataVaddr;
+
+    // `__got`: dynamic symbols first (`0..dynSymNames.size()-1`), then local/non-dynamic GOT slots
+    gotVaddr = dataCursor;
+    dynGotCount = dynSymNames.size();
+    localGotCount = 0;
+    gotSlotByKey = mutable UnorderedMap<(String, Int), Int>[];
+    gotSlotByGlobal = mutable UnorderedMap<String, Int>[];
+    localGotKeysByObj = mutable UnorderedMap<String, mutable Vector<Int>>[];
+    depObjsByObj = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
+
+    for (obj in objects) {
+      rb = rawById[obj.id];
+      deps = depObjsByObj.getOrAdd(obj.id, () -> mutable UnorderedSet[]);
+      for (sec in obj.sections) {
+        if (!liveSecs.contains((obj.id, sec.index)) || sec.nReloc == 0) {
+          continue
+        };
+        rBase = sec.relOff;
+        for (k in Range(0, sec.nReloc)) {
+          rInfo = readBufU32LE(rb, rBase + k * 8 + 4);
+          rSymNum = rInfo.and(0x00FFFFFF);
+          rExtern = rInfo.ushr(27).and(1);
+          rType = rInfo.ushr(28).and(0xF);
+          if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+            continue
+          };
+          if (rExtern == 1) {
+            sym = obj.symbols[rSymNum];
+            if (!sym.name.isEmpty()) {
+              globalDef.maybeGet(sym.name) match {
+              | Some(def) ->
+                if (def.objId != obj.id || sym.isExternal()) {
+                  deps.insert(def.objId)
+                }
+              | None() ->
+                if (dynSymOrdByName.containsKey(sym.name)) {
+                  deps.insert("__dyn__")
+                }
+              }
+            };
+            if (machoRelocUsesGot(cpuType, rType)) {
+              if (!sym.isExternal()) {
+                if (!gotSlotByKey.containsKey((obj.id, rSymNum))) {
+                  slot = dynGotCount + localGotCount;
+                  !localGotCount = localGotCount + 1;
+                  gotSlotByKey.set((obj.id, rSymNum), slot);
+                  localGotKeysByObj
+                    .getOrAdd(obj.id, () -> mutable Vector[])
+                    .push(rSymNum)
+                }
+              } else if (!dynSymOrdByName.containsKey(sym.name)) {
+                if (!gotSlotByGlobal.containsKey(sym.name)) {
+                  slot = dynGotCount + localGotCount;
+                  !localGotCount = localGotCount + 1;
+                  gotSlotByGlobal.set(sym.name, slot)
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+    totalGotSlots = dynGotCount + localGotCount;
+    gotSize = totalGotSlots * 8;
+    !dataCursor = alignUp(gotVaddr + gotSize, 16);
+
+    // `__data` (initialized writable sections)
+    dataSectStart = dataCursor;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          sec.isWritable() &&
+          !sec.isZeroFill()
+        ) {
+          !dataCursor = alignUp(dataCursor, max(16, sec.align));
+          slotSize = alignUp(max(sec.size, 1), max(16, config.slotSlack));
+          secVaddrMap.set((obj.id, sec.index), dataCursor);
+          secSlotMap.set((obj.id, sec.index), slotSize);
+          !dataCursor = dataCursor + slotSize
+        }
+      }
+    };
+    dataSectSize = dataCursor - dataSectStart;
+    dataFileszEnd = dataCursor;
+
+    // `__bss` (S_ZEROFILL)
+    bssStart = alignUp(dataFileszEnd, 16);
+    bssCursor = bssStart;
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          sec.isWritable() &&
+          sec.isZeroFill()
+        ) {
+          !bssCursor = alignUp(bssCursor, max(16, sec.align));
+          secVaddrMap.set((obj.id, sec.index), bssCursor);
+          secSlotMap.set((obj.id, sec.index), sec.size);
+          !bssCursor = bssCursor + sec.size
+        }
+      }
+    };
+    bssSize = bssCursor - bssStart;
+    dataFileSize = alignUp(dataFileszEnd - dataVaddr, pageSize);
+    dataVmSize = alignUp(bssCursor - dataVaddr, pageSize);
+
+    // 6. Write `objExports`, `secLayouts`, and `segBounds` into SKStore -> drives `relocated`!
+    globalVaddrByName = mutable UnorderedMap<String, Int>[];
+    for (obj in objects) {
+      expNames = mutable Vector<String>[];
+      expVaddrs = mutable Vector<Int>[];
+      expGotAddrs = mutable Vector<Int>[];
+      expDynOrds = mutable Vector<Int>[];
+      expFlags = mutable Vector<Int>[];
+      for (sym in obj.symbols) {
+        if (sym.isExternal() && sym.isSectDef() && !sym.name.isEmpty()) {
+          isWinner = globalDef.maybeGet(sym.name) match {
+          | Some(d) -> d.objId == obj.id
+          | None() -> false
+          };
+          if (!isWinner) continue;
+          nm = sym.name;
+          tSecIdx = sym.nSect - 1;
+          gotAddr = gotSlotByGlobal
+            .maybeGet(nm)
+            .map(s -> gotVaddr + s * 8)
+            .default(0);
+          secVaddrMap.maybeGet((obj.id, tSecIdx)) match {
+          | Some(base) ->
+            vaddr = base + (sym.nValue - obj.sections[tSecIdx].addr);
+            expNames.push(nm);
+            expVaddrs.push(vaddr);
+            expGotAddrs.push(gotAddr);
+            expDynOrds.push(-1);
+            expFlags.push(kMachOExpDefined);
+            globalVaddrByName.set(nm, vaddr)
+          | None() ->
+            expNames.push(nm);
+            expVaddrs.push(0);
+            expGotAddrs.push(gotAddr);
+            expDynOrds.push(-1);
+            expFlags.push(0)
+          }
+        }
+      };
+      this.objExports.writeArray(
+        context,
+        SKStore.SID(obj.id),
+        Array[
+          MachOObjExportsFile(
+            expNames.toArray(),
+            expVaddrs.toArray(),
+            expGotAddrs.toArray(),
+            expDynOrds.toArray(),
+            expFlags.toArray(),
+          ),
+        ],
+      )
+    };
+
+    // Write `"__dyn__"` exports table (vaddr = stub address, gotAddr = __got slot, dynOrd = i)
+    dynVaddrs = Array::fillBy(dynSymNames.size(), i ->
+      stubsVaddr + i * stubSize
+    );
+    dynGotAddrs = Array::fillBy(dynSymNames.size(), i -> gotVaddr + i * 8);
+    dynOrds = Array::fillBy(dynSymNames.size(), i -> i);
+    dynFlags = Array::fill(
+      dynSymNames.size(),
+      kMachOExpDefined.or(kMachOExpDyn),
+    );
+    this.objExports.writeArray(
+      context,
+      SKStore.SID("__dyn__"),
+      Array[
+        MachOObjExportsFile(
+          dynSymNames.toArray(),
+          dynVaddrs,
+          dynGotAddrs,
+          dynOrds,
+          dynFlags,
+        ),
+      ],
+    );
+
+    // Publish segment bounds so reactive `relocated` knows `baseAddr` & `dataVaddr`
+    this.segBounds.writeArray(
+      context,
+      SKStore.SID("bounds"),
+      Array[
+        MachOLinkCacheFile(
+          context.getTick(),
+          config.cacheKey(),
+          objectIds,
+          cpuType,
+          config.baseAddr,
+          pageSize,
+          textFileSize,
+          dataFileOff,
+          dataVaddr,
+          dataFileSize,
+          0,
+          0,
+          0,
+          0,
+          outPath,
+          false,
+          0,
+        ),
+      ],
+    );
+
+    for (obj in objects) {
+      nSec = obj.sections.size();
+      liveMask = Array::fillBy(nSec, si -> liveSecs.contains((obj.id, si)));
+      vaddrs = Array::fillBy(nSec, si ->
+        secVaddrMap.maybeGet((obj.id, si)).default(0)
+      );
+      slotSzs = Array::fillBy(nSec, si ->
+        secSlotMap.maybeGet((obj.id, si)).default(0)
+      );
+      fileOffs = Array::fillBy(nSec, si -> {
+        if (!liveMask[si]) return 0;
+        sec = obj.sections[si];
+        if (sec.isZeroFill()) return 0;
+        v = vaddrs[si];
+        if (sec.isWritable()) {
+          dataFileOff + (v - dataVaddr)
+        } else {
+          v - config.baseAddr
+        }
+      });
+      depList = depObjsByObj
+        .maybeGet(obj.id)
+        .map(s -> s.collect(Array).sorted())
+        .default(Array[]);
+      lgKeys = localGotKeysByObj
+        .maybeGet(obj.id)
+        .map(v -> v.toArray())
+        .default(Array[]);
+      lgAddrs = lgKeys.map(k -> gotVaddr + gotSlotByKey[(obj.id, k)] * 8);
+      metaFlags = obj.sections.map(s -> s.flags);
+      this.secLayouts.writeArray(
+        context,
+        SKStore.SID(obj.id),
+        Array[
+          MachOSecLayoutFile(
+            cpuType,
+            liveMask,
+            vaddrs,
+            slotSzs,
+            fileOffs,
+            depList,
+            lgKeys,
+            lgAddrs,
+            metaFlags,
+          ),
+        ],
+      )
+    };
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+
+    entryVaddr = globalVaddrByName.maybeGet(config.entry) match {
+    | Some(v) -> v
+    | None() -> linkError(`entry symbol '${config.entry}' not found`)
+    };
+
+    // 7. Collect all `__DATA` chained fixups (dynamic `__got` binds + local `__got` rebases + object data fixups).
+    allFixups = mutable Vector<MachODataFixup>[];
+    for (i in Range(0, dynGotCount)) {
+      allFixups.push(MachODataFixup(i * 8, true, i, 0))
+    };
+    for ((kPair, slot) in gotSlotByKey.items()) {
+      (oid, rSymNum) = kPair;
+      sym = objById[oid].symbols[rSymNum];
+      tSecIdx = sym.nSect - 1;
+      v =
+        secVaddrMap[(oid, tSecIdx)] +
+        (sym.nValue - objById[oid].sections[tSecIdx].addr);
+      allFixups.push(MachODataFixup(slot * 8, false, v - config.baseAddr, 0))
+    };
+    for ((nm, slot) in gotSlotByGlobal.items()) {
+      v = globalVaddrByName.maybeGet(nm).default(0);
+      allFixups.push(MachODataFixup(slot * 8, false, v - config.baseAddr, 0))
+    };
+    for (id in objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      for (f in ro.dataFixups) allFixups.push(f)
+    };
+
+    // Pre-build `__LINKEDIT` chained fixups payload to compute exact `__LINKEDIT` size!
+    tempDataImg = Array::mfill(dataFileOff + dataFileSize, UInt8::truncate(0));
+    fixupsPayload = buildChainedFixupsAndPatchData(
+      tempDataImg,
+      pageSize,
+      dataFileOff,
+      dataVaddr - config.baseAddr,
+      dataFileSize,
+      dynSymNames.toArray(),
+      dynSymWeak.toArray(),
+      config.neededDylibs.size(),
+      allFixups.toArray(),
+    );
+
+    linkeditFileOff = dataFileOff + dataFileSize;
+    linkeditVaddr = dataVaddr + dataVmSize;
+    fixupsOff = linkeditFileOff;
+    exportsOff = fixupsOff + fixupsPayload.size();
+    exportsSize = 8; // minimal empty trie
+    symtabOff = exportsOff + exportsSize;
+    strtabOff = symtabOff;
+    strtabSize = 8; // leading NUL + padding
+    sigFileOff = alignUp(strtabOff + strtabSize, 16);
+    (sigTotalSize, sigHashRelOff) = adhocSignatureSize(
+      sigFileOff,
+      config.identifier,
+    );
+    sigHashBaseOff = sigFileOff + sigHashRelOff;
+    linkeditFileSize = (sigFileOff + sigTotalSize) - linkeditFileOff;
+    linkeditVmSize = alignUp(linkeditFileSize, pageSize);
+    totalFileSize = sigFileOff + sigTotalSize;
+
+    // 8. Assemble full Mach-O 64-bit executable image!
+    img = Array::mfill(totalFileSize, UInt8::truncate(0));
+    blitAt = (off: Int, data: readonly Array<UInt8>) -> {
+      for ((i, b) in data.items()) img![off + i] = b
+    };
+
+    hdr = mutable BinWriter();
+    // mach_header_64 (32 bytes)
+    hdr.writeU32LE(kMH_MAGIC_64);
+    hdr.writeU32LE(cpuType);
+    hdr.writeU32LE(cpuSubType);
+    hdr.writeU32LE(kMH_EXECUTE);
+    hdr.writeU32LE(nCmds);
+    hdr.writeU32LE(sizeOfCmds);
+    hdr.writeU32LE(kMH_NOUNDEFS.or(kMH_DYLDLINK).or(kMH_TWOLEVEL).or(kMH_PIE));
+    hdr.writeU32LE(0); // reserved
+
+    // Helper: write section_64 (80 bytes)
+    writeSect64 = (
+      sectname: String,
+      segname: String,
+      addr: Int,
+      size: Int,
+      offset: Int,
+      alignLog2: Int,
+      flags: Int,
+      res1: Int,
+      res2: Int,
+    ) -> {
+      writeFixed16(hdr, sectname);
+      writeFixed16(hdr, segname);
+      hdr.writeU64LE(addr);
+      hdr.writeU64LE(size);
+      hdr.writeU32LE(offset);
+      hdr.writeU32LE(alignLog2);
+      hdr.writeU32LE(0); // reloff
+      hdr.writeU32LE(0); // nreloc
+      hdr.writeU32LE(flags);
+      hdr.writeU32LE(res1);
+      hdr.writeU32LE(res2);
+      hdr.writeU32LE(0) // reserved3
+    };
+
+    // Segment 0: __PAGEZERO
+    hdr.writeU32LE(kLC_SEGMENT_64);
+    hdr.writeU32LE(72);
+    writeFixed16(hdr, "__PAGEZERO");
+    hdr.writeU64LE(0);
+    hdr.writeU64LE(config.baseAddr);
+    hdr.writeU64LE(0);
+    hdr.writeU64LE(0);
+    hdr.writeU32LE(0);
+    hdr.writeU32LE(0);
+    hdr.writeU32LE(0);
+    hdr.writeU32LE(0);
+
+    // Segment 1: __TEXT (3 sections: __text, __stubs, __const)
+    hdr.writeU32LE(kLC_SEGMENT_64);
+    hdr.writeU32LE(segTextCmdSize);
+    writeFixed16(hdr, "__TEXT");
+    hdr.writeU64LE(config.baseAddr);
+    hdr.writeU64LE(textFileSize);
+    hdr.writeU64LE(0);
+    hdr.writeU64LE(textFileSize);
+    hdr.writeU32LE(5); // VM_PROT_READ | VM_PROT_EXECUTE
+    hdr.writeU32LE(5);
+    hdr.writeU32LE(3);
+    hdr.writeU32LE(0);
+    writeSect64(
+      "__text",
+      "__TEXT",
+      textCodeStart,
+      textCodeSize,
+      textCodeStart - config.baseAddr,
+      4,
+      kS_ATTR_PURE_INSTRUCTIONS.or(kS_ATTR_SOME_INSTRUCTIONS),
+      0,
+      0,
+    );
+    writeSect64(
+      "__stubs",
+      "__TEXT",
+      stubsVaddr,
+      stubsSize,
+      stubsVaddr - config.baseAddr,
+      4,
+      0x80000408, // S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+      0,
+      stubSize,
+    );
+    writeSect64(
+      "__const",
+      "__TEXT",
+      constStart,
+      constSize,
+      constStart - config.baseAddr,
+      4,
+      kS_REGULAR,
+      0,
+      0,
+    );
+
+    // Segment 2: __DATA (3 sections: __got, __data, __bss)
+    hdr.writeU32LE(kLC_SEGMENT_64);
+    hdr.writeU32LE(segDataCmdSize);
+    writeFixed16(hdr, "__DATA");
+    hdr.writeU64LE(dataVaddr);
+    hdr.writeU64LE(dataVmSize);
+    hdr.writeU64LE(dataFileOff);
+    hdr.writeU64LE(dataFileSize);
+    hdr.writeU32LE(3); // VM_PROT_READ | VM_PROT_WRITE
+    hdr.writeU32LE(3);
+    hdr.writeU32LE(3);
+    hdr.writeU32LE(0);
+    writeSect64(
+      "__got",
+      "__DATA",
+      gotVaddr,
+      gotSize,
+      dataFileOff,
+      3,
+      0x6, // S_NON_LAZY_SYMBOL_POINTERS
+      0,
+      0,
+    );
+    writeSect64(
+      "__data",
+      "__DATA",
+      dataSectStart,
+      dataSectSize,
+      dataFileOff + (dataSectStart - dataVaddr),
+      4,
+      kS_REGULAR,
+      0,
+      0,
+    );
+    writeSect64("__bss", "__DATA", bssStart, bssSize, 0, 4, kS_ZEROFILL, 0, 0);
+
+    // Segment 3: __LINKEDIT
+    hdr.writeU32LE(kLC_SEGMENT_64);
+    hdr.writeU32LE(72);
+    writeFixed16(hdr, "__LINKEDIT");
+    hdr.writeU64LE(linkeditVaddr);
+    hdr.writeU64LE(linkeditVmSize);
+    hdr.writeU64LE(linkeditFileOff);
+    hdr.writeU64LE(linkeditFileSize);
+    hdr.writeU32LE(1); // VM_PROT_READ
+    hdr.writeU32LE(1);
+    hdr.writeU32LE(0);
+    hdr.writeU32LE(0);
+
+    // LC_DYLD_CHAINED_FIXUPS
+    hdr.writeU32LE(kLC_DYLD_CHAINED_FIXUPS);
+    hdr.writeU32LE(16);
+    hdr.writeU32LE(fixupsOff);
+    hdr.writeU32LE(fixupsPayload.size());
+
+    // LC_DYLD_EXPORTS_TRIE
+    hdr.writeU32LE(kLC_DYLD_EXPORTS_TRIE);
+    hdr.writeU32LE(16);
+    hdr.writeU32LE(exportsOff);
+    hdr.writeU32LE(exportsSize);
+
+    // LC_SYMTAB
+    hdr.writeU32LE(kLC_SYMTAB);
+    hdr.writeU32LE(24);
+    hdr.writeU32LE(symtabOff);
+    hdr.writeU32LE(0);
+    hdr.writeU32LE(strtabOff);
+    hdr.writeU32LE(strtabSize);
+
+    // LC_DYSYMTAB
+    hdr.writeU32LE(kLC_DYSYMTAB);
+    hdr.writeU32LE(80);
+    for (_ in Range(0, 18)) hdr.writeU32LE(0);
+
+    // LC_LOAD_DYLINKER ("/usr/lib/dyld")
+    hdr.writeU32LE(kLC_LOAD_DYLINKER);
+    hdr.writeU32LE(dylinkerCmdSize);
+    hdr.writeU32LE(12);
+    for (b in dylinkerPath.utf8()) hdr.writeU8(b.toInt());
+    hdr.writeU8(0);
+    while (hdr.size() % 8 != 0) hdr.writeU8(0);
+
+    // LC_UUID (deterministic 16-byte UUID)
+    hdr.writeU32LE(kLC_UUID);
+    hdr.writeU32LE(24);
+    u1 = entryVaddr.xor(totalFileSize * 0x9E3779B97F4A7C15);
+    u2 = textFileSize.xor(dataVmSize * 0xBF58476D1CE4E5B9);
+    hdr.writeU64LE(u1);
+    hdr.writeU64LE(u2);
+
+    // LC_BUILD_VERSION (macOS 14.0.0)
+    hdr.writeU32LE(kLC_BUILD_VERSION);
+    hdr.writeU32LE(24);
+    hdr.writeU32LE(1); // PLATFORM_MACOS
+    hdr.writeU32LE(0x000E0000); // minos 14.0.0
+    hdr.writeU32LE(0x000E0000); // sdk 14.0.0
+    hdr.writeU32LE(0); // ntools
+
+    // LC_MAIN
+    hdr.writeU32LE(kLC_MAIN);
+    hdr.writeU32LE(24);
+    hdr.writeU64LE(entryVaddr - config.baseAddr); // entryoff
+    hdr.writeU64LE(0); // stacksize (default)
+
+    // LC_LOAD_DYLIB for each dylib
+    for ((di, dylibPath) in config.neededDylibs.items()) {
+      cmdSz = dylibCmdSizes[di];
+      hdr.writeU32LE(kLC_LOAD_DYLIB);
+      hdr.writeU32LE(cmdSz);
+      hdr.writeU32LE(24); // name offset
+      hdr.writeU32LE(2); // timestamp
+      hdr.writeU32LE(0x00010000); // current_version 1.0.0
+      hdr.writeU32LE(0x00010000); // compatibility_version 1.0.0
+      for (b in dylibPath.utf8()) hdr.writeU8(b.toInt());
+      hdr.writeU8(0);
+      while (hdr.size() % 8 != 0) hdr.writeU8(0)
+    };
+
+    // LC_CODE_SIGNATURE
+    hdr.writeU32LE(kLC_CODE_SIGNATURE);
+    hdr.writeU32LE(16);
+    hdr.writeU32LE(sigFileOff);
+    hdr.writeU32LE(sigTotalSize);
+
+    blitAt(0, hdr.toArray());
+
+    // Blit `__stubs`
+    for (i in Range(0, dynSymNames.size())) {
+      stub = buildMachOStub(
+        cpuType,
+        stubsVaddr + i * stubSize,
+        gotVaddr + i * 8,
+      );
+      blitAt((stubsVaddr - config.baseAddr) + i * stubSize, stub)
+    };
+
+    // Blit `__LINKEDIT` chained fixups
+    blitAt(fixupsOff, fixupsPayload);
+
+    // Save pre-section template for incremental in-memory `link()`
+    if (outPath.isEmpty()) {
+      // Pre-patch `__DATA` chained fixups in template so `__got` entries are already encoded!
+      _ = buildChainedFixupsAndPatchData(
+        img,
+        pageSize,
+        dataFileOff,
+        dataVaddr - config.baseAddr,
+        dataFileSize,
+        dynSymNames.toArray(),
+        dynSymWeak.toArray(),
+        config.neededDylibs.size(),
+        allFixups.toArray(),
+      );
+      this.imageTemplate.writeArray(
+        context,
+        SKStore.SID("tmpl"),
+        Array[ObjectBytesFile(img.clone().chill())],
+      )
+    };
+
+    // Blit all pre-relocated sections from SKStore!
+    for (id in objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      for (sec in ro.sections) {
+        (_, fileOff, _, _, isZeroFill, rawBytes) = sec;
+        if (isZeroFill || rawBytes.isEmpty()) continue;
+        blitAt(fileOff, rawBytes)
+      }
+    };
+
+    // Patch all chained fixups into `__DATA` (binds + rebases) on top of blitted sections!
+    _ = buildChainedFixupsAndPatchData(
+      img,
+      pageSize,
+      dataFileOff,
+      dataVaddr - config.baseAddr,
+      dataFileSize,
+      dynSymNames.toArray(),
+      dynSymWeak.toArray(),
+      config.neededDylibs.size(),
+      allFixups.toArray(),
+    );
+
+    // Compute and write full ad-hoc SHA-256 `LC_CODE_SIGNATURE`!
+    sigBytes = buildAdhocCodeSignature(
+      img,
+      sigFileOff,
+      textFileSize,
+      config.identifier,
+    );
+    blitAt(sigFileOff, sigBytes);
+
+    this.linkCache.writeArray(
+      context,
+      SKStore.SID("state"),
+      Array[
+        MachOLinkCacheFile(
+          context.getTick(),
+          config.cacheKey(),
+          objectIds,
+          cpuType,
+          config.baseAddr,
+          pageSize,
+          textFileSize,
+          dataFileOff,
+          dataVaddr,
+          dataFileSize,
+          sigFileOff,
+          sigHashBaseOff,
+          totalFileSize,
+          entryVaddr,
+          outPath,
+          false,
+          objectIds.size(),
+        ),
+      ],
+    );
+    context.update();
+
+    img.chill()
+  }
+}
+
+module end;

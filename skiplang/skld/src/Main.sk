@@ -156,7 +156,7 @@ fun main(): void {
     skipExit(1)
   };
 
-  // Auto-detect target object format from first input file (`\x7fELF` vs `\0asm`)!
+  // Auto-detect target object format from first input file (`\x7fELF` vs `0xFEEDFACF` vs `\0asm`)!
   firstBytes = readFileBytes(firstFilePath.fromSome());
   isElf =
     firstBytes.size() >= 4 &&
@@ -164,9 +164,75 @@ fun main(): void {
     firstBytes[1].toInt() == 0x45 &&
     firstBytes[2].toInt() == 0x4C &&
     firstBytes[3].toInt() == 0x46;
+  isMachO = isMachO64Magic(firstBytes);
 
   context = SKStore.Context::mcreate{};
-  if (isElf) {
+  if (isMachO) {
+    linker = MachOLinker::create(context);
+    neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
+    machoDirs = searchDirs.toArray();
+    for (inp in cliInputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        if (path.endsWith(".a")) {
+          SKStore.withRegion(context, (_, ctx) ~>
+            linker.putArchiveFile(ctx, path, isWhole)
+          )
+        } else if (path.endsWith(".dylib")) {
+          if (!neededDylibs.contains(path)) neededDylibs.push(path)
+        } else {
+          SKStore.withRegion(context, (_, ctx) ~>
+            linker.putObject(ctx, path, readFileBytes(path))
+          )
+        }
+      | CliLib(name, isStatic, isWhole) ->
+        if (name == "System" || name == "c" || name == "m") {
+          void // already provided by /usr/lib/libSystem.B.dylib
+        } else if (name == "c++") {
+          if (!neededDylibs.contains("/usr/lib/libc++.1.dylib")) {
+            neededDylibs.push("/usr/lib/libc++.1.dylib")
+          }
+        } else {
+          foundArchive: ?String = None();
+          foundDylib: ?String = None();
+          for (dir in machoDirs) {
+            if (!isStatic) {
+              dy = Path.join(dir, `lib${name}.dylib`);
+              if (FileSystem.exists(dy)) {
+                !foundDylib = Some(dy);
+                break void
+              }
+            };
+            ar = Path.join(dir, `lib${name}.a`);
+            if (FileSystem.exists(ar)) {
+              !foundArchive = Some(ar);
+              break void
+            }
+          };
+          (foundDylib, foundArchive) match {
+          | (Some(dy), _) ->
+            if (!neededDylibs.contains(dy)) neededDylibs.push(dy)
+          | (_, Some(ar)) ->
+            SKStore.withRegion(context, (_, ctx) ~>
+              linker.putArchiveFile(ctx, ar, isWhole)
+            )
+          | _ -> neededDylibs.push(`/usr/lib/lib${name}.dylib`)
+          }
+        }
+      }
+    };
+    linker.linkToFile(
+      context,
+      outPath,
+      MachOLinkConfig{
+        entry => entry.default("_main"),
+        gcSections,
+        slotSlack,
+        neededDylibs => neededDylibs.toArray(),
+        identifier => Path.basename(outPath),
+      },
+    )
+  } else if (isElf) {
     fullSearchDirs = searchDirs.toArray().concat(defaultElfSearchDirs());
     resolved = mutable Vector<ResolvedInput>[];
     visited = mutable UnorderedSet<String>[];
