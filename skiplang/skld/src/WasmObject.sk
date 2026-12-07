@@ -18,6 +18,7 @@ const kSEC_ELEM: Int = 9;
 const kSEC_CODE: Int = 10;
 const kSEC_DATA: Int = 11;
 const kSEC_DATACOUNT: Int = 12;
+const kSEC_TAG: Int = 13;
 
 // Wasm import/export external kinds
 const kEXT_FUNC: Int = 0;
@@ -101,6 +102,10 @@ class WasmImport(
 
 class WasmGlobalDef(valType: Int, isMutable: Bool, initExpr: Array<UInt8>)
 
+class WasmTagDef(attribute: Int, typeIndex: Int)
+
+class WasmInitFunc(priority: Int, symIndex: Int)
+
 class WasmCodeBody(
   // Offset of this body's payload inside the object's Code section payload.
   payloadOffsetInSection: Int,
@@ -112,6 +117,7 @@ class WasmDataSeg(
   name: String,
   p2align: Int,
   flags: Int,
+  isPassive: Bool,
   // Offset of `bytes[0]` inside the object's Data section payload.
   dataOffsetInSection: Int,
   bytes: Array<UInt8>,
@@ -143,6 +149,14 @@ class WasmSym(
   fun isExported(): Bool {
     this.flags.and(kSYM_EXPORTED) != 0
   }
+
+  fun isHidden(): Bool {
+    this.flags.and(kSYM_VISIBILITY_HIDDEN) != 0
+  }
+
+  fun isNoStrip(): Bool {
+    this.flags.and(kSYM_NO_STRIP) != 0
+  }
 }
 
 class WasmReloc(relocType: Int, offset: Int, symIndex: Int, addend: Int)
@@ -153,13 +167,17 @@ class WasmObject(
   imports: Array<WasmImport>,
   importedFuncCount: Int,
   importedGlobalCount: Int,
+  importedTagCount: Int,
   funcTypeIndices: Array<Int>,
+  tags: Array<WasmTagDef>,
   globals: Array<WasmGlobalDef>,
   codeBodies: Array<WasmCodeBody>,
   dataSegments: Array<WasmDataSeg>,
   symbols: Array<WasmSym>,
+  initFuncs: Array<WasmInitFunc>,
   codeRelocs: Array<WasmReloc>,
   dataRelocs: Array<WasmReloc>,
+  hasDataCount: Bool,
 )
 
 private fun skipLimits(r: mutable BinReader): void {
@@ -209,14 +227,18 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
   imports = mutable Vector<WasmImport>[];
   importedFuncCount = 0;
   importedGlobalCount = 0;
+  importedTagCount = 0;
   funcTypeIndices = mutable Vector<Int>[];
+  tags = mutable Vector<WasmTagDef>[];
   globals = mutable Vector<WasmGlobalDef>[];
   codeBodies = mutable Vector<WasmCodeBody>[];
-  rawDataSegs = mutable Vector<(Int, Array<UInt8>)>[];
+  rawDataSegs = mutable Vector<(Bool, Int, Array<UInt8>)>[];
   segInfos = mutable Vector<(String, Int, Int)>[];
   symbols = mutable Vector<WasmSym>[];
+  initFuncs = mutable Vector<WasmInitFunc>[];
   codeRelocs = mutable Vector<WasmReloc>[];
   dataRelocs = mutable Vector<WasmReloc>[];
+  hasDataCount = false;
 
   // Track section indices for matching reloc.* target section index.
   codeSecIdx = -1;
@@ -270,13 +292,23 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
         | 4 -> // TAG
           _ = sr.readU8();
           tyIdx = sr.readUleb();
-          imports.push(WasmImport(modName, fieldName, kind, tyIdx, 0, false))
+          imports.push(WasmImport(modName, fieldName, kind, tyIdx, 0, false));
+          !importedTagCount = importedTagCount + 1
         | _ -> linkError(`unknown import kind ${kind}`)
         }
       }
     | 3 -> // FUNCTION
       count = sr.readUleb();
       for (_ in Range(0, count)) funcTypeIndices.push(sr.readUleb())
+    | 13 -> // TAG (Wasm Exception Handling)
+      count = sr.readUleb();
+      for (_ in Range(0, count)) {
+        attr = sr.readU8();
+        tyIdx = sr.readUleb();
+        tags.push(WasmTagDef(attr, tyIdx))
+      }
+    | 12 -> // DATACOUNT
+      !hasDataCount = true
     | 6 -> // GLOBAL
       count = sr.readUleb();
       for (_ in Range(0, count)) {
@@ -299,6 +331,7 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
       count = sr.readUleb();
       for (_ in Range(0, count)) {
         mode = sr.readUleb();
+        isPassive = (mode == 1);
         if (mode == 0) {
           _ = readInitExpr(sr) // active, memory 0
         } else if (mode == 2) {
@@ -308,7 +341,7 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
         segLen = sr.readUleb();
         dataOff = sr.pos - secStart;
         segBytes = sr.readBytes(segLen);
-        rawDataSegs.push((dataOff, segBytes))
+        rawDataSegs.push((isPassive, dataOff, segBytes))
       }
     | 0 -> // CUSTOM
       customName = sr.readString();
@@ -329,6 +362,13 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
               p2align = subr.readUleb();
               sFlags = subr.readUleb();
               segInfos.push((sName, p2align, sFlags))
+            }
+          } else if (subId == kWASM_INIT_FUNCS) {
+            cnt = subr.readUleb();
+            for (_ in Range(0, cnt)) {
+              prio = subr.readUleb();
+              sIdx = subr.readUleb();
+              initFuncs.push(WasmInitFunc(prio, sIdx))
             }
           } else if (subId == kWASM_SYMBOL_TABLE) {
             cnt = subr.readUleb();
@@ -429,13 +469,13 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
 
   // Combine raw data segments with segment_info metadata.
   dataSegments = Array::fillBy(rawDataSegs.size(), i -> {
-    (dataOff, segBytes) = rawDataSegs[i];
+    (isPassive, dataOff, segBytes) = rawDataSegs[i];
     (sName, p2align, sFlags) = if (i < segInfos.size()) {
       segInfos[i]
     } else {
       (`.data.${i}`, 0, 0)
     };
-    WasmDataSeg(sName, p2align, sFlags, dataOff, segBytes)
+    WasmDataSeg(sName, p2align, sFlags, isPassive, dataOff, segBytes)
   });
 
   WasmObject(
@@ -444,13 +484,17 @@ fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
     imports.toArray(),
     importedFuncCount,
     importedGlobalCount,
+    importedTagCount,
     funcTypeIndices.toArray(),
+    tags.toArray(),
     globals.toArray(),
     codeBodies.toArray(),
     dataSegments,
     symbols.toArray(),
+    initFuncs.toArray(),
     codeRelocs.toArray(),
     dataRelocs.toArray(),
+    hasDataCount,
   )
 }
 

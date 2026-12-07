@@ -106,7 +106,8 @@ fun testIncrementalWasmLinkArchiveAndNodeExecution(): void {
   linker.putArchiveFile(context, `${tmpDir}/libdispatch.a`);
   linker.putObject(context, "main.o", Skld.readFileBytes(`${tmpDir}/main.o`));
 
-  wasm1 = linker.link(context);
+  cfg = Skld.LinkConfig{exportAll => true, allowUndefined => true};
+  wasm1 = linker.link(context, cfg);
   Skld.writeFileBytes(`${tmpDir}/out1.wasm`, wasm1);
 
   out1 = runCmd(
@@ -141,7 +142,7 @@ fun testIncrementalWasmLinkArchiveAndNodeExecution(): void {
 
   tEdit = context.getTick();
   linker.putObject(context, "math.o", Skld.readFileBytes(`${tmpDir}/math.o`));
-  wasm2 = linker.link(context);
+  wasm2 = linker.link(context, cfg);
 
   // Verify O(|delta|) incrementality via FeedDir:
   // ONLY "math.o" was re-parsed AND ONLY "math.o" was re-relocated!
@@ -167,6 +168,167 @@ fun testIncrementalWasmLinkArchiveAndNodeExecution(): void {
   );
   // 194 + 1000 = 1194!
   T.expectEq("1194", out2);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testGcSectionsLazyArchiveCtorsAndSyntheticGlobals(): void {
+  tmpDir = `/tmp/opencode/skld-gc-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Live .o with a constructor (`__wasm_call_ctors`) + a dead function referencing
+  // a nonexistent external symbol (must be stripped by --gc-sections!).
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "extern int used_lib(int x);\n" +
+      "extern int dead_external_never_called(void);\n" +
+      "volatile int ctor_ran = 0;\n" +
+      "__attribute__((constructor)) void init_me(void) { ctor_ran = used_lib(7) + 7; }\n" +
+      "int dead_helper(void) { return dead_external_never_called(); }\n" +
+      "int run(int x) { return used_lib(x) + ctor_ran; }\n",
+  );
+  // Archive member 1 (needed)
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_used.c`,
+    "int used_lib(int x) { return x * 10; }\n",
+  );
+  // Archive member 2 (unreferenced — defines dead symbol calling nonexistent fn!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_dead.c`,
+    "extern int impossible_sym(void);\n" +
+      "int unused_lib(void) { return impossible_sym(); }\n",
+  );
+
+  for (name in Array["app", "lib_used", "lib_dead"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libmylib.a`,
+      `${tmpDir}/lib_used.o`,
+      `${tmpDir}/lib_dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.WasmLinker::create(context);
+  linker.putObject(context, "app.o", Skld.readFileBytes(`${tmpDir}/app.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libmylib.a`, false);
+
+  // Note `allowUndefined => false`! Succeeds ONLY because:
+  // 1) `lib_dead.o` is NOT extracted from the archive, and
+  // 2) `dead_helper` is stripped by `--gc-sections`!
+  wasm = linker.link(
+    context,
+    Skld.LinkConfig{
+      exportAll => false,
+      exports => Array["run", "__wasm_call_ctors", "__heap_base", "__data_end"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  Skld.writeFileBytes(`${tmpDir}/out.wasm`, wasm);
+
+  out = runCmd(
+    Array[
+      "node",
+      "-e",
+      `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out.wasm'));const i=new WebAssembly.Instance(m,{});i.exports.__wasm_call_ctors();const hb=i.exports.__heap_base.value;const de=i.exports.__data_end.value;console.log(i.exports.run(5)+','+(hb>=de&&hb>=65536));`,
+    ],
+  );
+  // used_lib(5) = 50 + ctor_ran (77) = 127, and __heap_base >= __data_end >= 65536!
+  T.expectEq("127,true", out);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmExceptionHandlingTagSection(): void {
+  tmpDir = `/tmp/opencode/skld-eh-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Compile a Wasm32 IR file using standard Wasm EH (`tag` section 13 + throw/try_table)
+  FileSystem.writeTextFile(
+    `${tmpDir}/eh.ll`,
+    "target triple = \"wasm32-unknown-unknown\"\n" +
+      "declare void @llvm.wasm.throw(i32, ptr) noreturn\n" +
+      "declare ptr @llvm.wasm.get.exception(token)\n" +
+      "declare i32 @llvm.wasm.get.ehselector(token)\n" +
+      "declare i32 @__gxx_wasm_personality_v0(...)\n" +
+      "define void @do_throw(ptr %p) noinline {\n" +
+      "  call void @llvm.wasm.throw(i32 0, ptr %p)\n" +
+      "  unreachable\n" +
+      "}\n" +
+      "define i32 @eh_roundtrip(i32 %v) personality ptr @__gxx_wasm_personality_v0 {\n" +
+      "entry:\n" +
+      "  %p = inttoptr i32 %v to ptr\n" +
+      "  invoke void @do_throw(ptr %p) to label %unreachable unwind label %catch\n" +
+      "unreachable:\n" +
+      "  unreachable\n" +
+      "catch:\n" +
+      "  %cs = catchswitch within none [label %catchpad] unwind to caller\n" +
+      "catchpad:\n" +
+      "  %cp = catchpad within %cs [ptr null]\n" +
+      "  %exn = call ptr @llvm.wasm.get.exception(token %cp)\n" +
+      "  %sel = call i32 @llvm.wasm.get.ehselector(token %cp)\n" +
+      "  %res = ptrtoint ptr %exn to i32\n" +
+      "  catchret from %cp to label %done\n" +
+      "done:\n" +
+      "  ret i32 %res\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "llc",
+      "-mtriple=wasm32-unknown-unknown",
+      "-wasm-enable-eh",
+      "-wasm-use-legacy-eh=false",
+      "-exception-model=wasm",
+      "-mattr=+exception-handling",
+      "-O2",
+      "-filetype=obj",
+      `${tmpDir}/eh.ll`,
+      "-o",
+      `${tmpDir}/eh.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.WasmLinker::create(context);
+  linker.putObject(context, "eh.o", Skld.readFileBytes(`${tmpDir}/eh.o`));
+  wasm = linker.link(
+    context,
+    Skld.LinkConfig{
+      exportAll => false,
+      exports => Array["eh_roundtrip"],
+      allowUndefined => true,
+      gcSections => true,
+    },
+  );
+  Skld.writeFileBytes(`${tmpDir}/eh.wasm`, wasm);
+
+  // Instantiate with a real WebAssembly.Tag({ parameters: ['i32'] }) for __cpp_exception!
+  out = runCmd(
+    Array[
+      "node",
+      "-e",
+      `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/eh.wasm'));const tag=new WebAssembly.Tag({parameters:['i32']});const i=new WebAssembly.Instance(m,{env:{__cpp_exception:tag}});console.log(i.exports.eh_roundtrip(12345));`,
+    ],
+  );
+  T.expectEq("12345", out);
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }

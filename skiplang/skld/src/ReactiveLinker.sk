@@ -15,14 +15,24 @@ class DefinedSymFile(
 ) extends SKStore.File
 
 class LinkConfig{
-  exportAll: Bool = true,
+  exportAll: Bool = false,
+  exportDynamic: Bool = false,
   exports: Array<String> = Array[],
+  entry: ?String = None(),
+  allowUndefined: Bool = true,
+  gcSections: Bool = true,
   initialMemoryPages: Int = 16, // 1 MiB default (16 * 64 KiB)
+  maxMemoryPages: ?Int = None(),
   stackSize: Int = 65536, // 64 KiB stack at [0, stackSize)
   exportMemory: Bool = true,
 }
 
-class ResolvedImportFunc(moduleName: String, fieldName: String, typeIndex: Int)
+class ResolvedImport(
+  moduleName: String,
+  fieldName: String,
+  kind: Int, // kEXT_FUNC or kEXT_TAG
+  typeIndex: Int,
+)
 
 class ResolvedExport(name: String, kind: Int, index: Int)
 
@@ -31,6 +41,8 @@ class RelocPatch(relocType: Int, offset: Int, value: Int)
 // Per-object relocation plan written into an EagerDir so SKStore's write-equality
 // cutoff skips re-relocating objects whose resolved symbol values did not move!
 class ObjectRelocPlanFile(
+  liveFuncMask: Array<Bool>,
+  liveSegMask: Array<Bool>,
   codePatches: Array<RelocPatch>,
   dataPatches: Array<RelocPatch>,
   segAddrs: Array<Int>,
@@ -39,20 +51,24 @@ class ObjectRelocPlanFile(
 
 class RelocatedObjectFile(
   codeBodies: Array<Array<UInt8>>,
-  dataSegments: Array<(Int, Array<UInt8>)>, // (linearAddr, patchedBytes)
+  dataSegments: Array<(Bool, Int, Array<UInt8>)>, // (isPassive, linearAddr, patchedBytes)
   funcTypeIndices: Array<Int>,
 ) extends SKStore.File
 
 class LinkLayout(
   types: Array<WasmFuncType>,
-  importFuncs: Array<ResolvedImportFunc>,
+  imports: Array<ResolvedImport>,
   definedFuncTypes: Array<Int>,
+  definedTags: Array<WasmTagDef>,
   tableFuncs: Array<Int>,
   globals: Array<WasmGlobalDef>,
   exports: Array<ResolvedExport>,
+  startFuncIdx: ?Int,
+  callCtorsBody: ?Array<UInt8>,
   objectOrder: Array<String>,
   dataEnd: Int,
   heapBase: Int,
+  hasDataCount: Bool,
 )
 
 private fun alignUp(v: Int, align: Int): Int {
@@ -69,98 +85,132 @@ private fun makeI32InitExpr(value: Int): Array<UInt8> {
   w.toArray()
 }
 
+private fun makeCallCtorsBody(ctorFuncIndices: Array<Int>): Array<UInt8> {
+  w = mutable BinWriter();
+  w.writeUleb(0); // 0 local decls
+  for (fidx in ctorFuncIndices) {
+    w.writeU8(0x10); // call
+    w.writeUleb(fidx)
+  };
+  w.writeU8(0x0B); // end
+  w.toArray()
+}
+
+private fun findBodyForOffset(bodies: Array<WasmCodeBody>, offset: Int): Int {
+  for ((bi, body) in bodies.items()) {
+    start = body.payloadOffsetInSection;
+    if (offset >= start && offset < start + body.bodyBytes.size()) {
+      return bi
+    }
+  };
+  -1
+}
+
+private fun findSegForOffset(segs: Array<WasmDataSeg>, offset: Int): Int {
+  for ((si, seg) in segs.items()) {
+    start = seg.dataOffsetInSection;
+    if (offset >= start && offset < start + seg.bytes.size()) {
+      return si
+    }
+  };
+  -1
+}
+
 private fun patchCodeBodies(
   bodies: Array<WasmCodeBody>,
+  liveFuncMask: Array<Bool>,
   patches: Array<RelocPatch>,
 ): Array<Array<UInt8>> {
-  if (patches.isEmpty()) return bodies.map(b -> b.bodyBytes);
   mutableBodies = bodies.map(b -> Array::mcreateFromItems(b.bodyBytes));
   for (p in patches) {
-    // Find the code body containing section-relative `p.offset`.
-    matched = false;
-    for ((bi, body) in bodies.items()) {
-      start = body.payloadOffsetInSection;
-      end = start + body.bodyBytes.size();
-      if (p.offset >= start && p.offset < end) {
-        localOff = p.offset - start;
-        m = mutableBodies[bi];
-        if (
-          p.relocType == kR_WASM_MEMORY_ADDR_I32 ||
-          p.relocType == kR_WASM_TABLE_INDEX_I32 ||
-          p.relocType == kR_WASM_GLOBAL_INDEX_I32
-        ) {
-          patchU32LE(m, localOff, p.value)
-        } else if (
-          p.relocType == kR_WASM_MEMORY_ADDR_SLEB ||
-          p.relocType == kR_WASM_TABLE_INDEX_SLEB ||
-          p.relocType == kR_WASM_MEMORY_ADDR_REL_SLEB ||
-          p.relocType == kR_WASM_TABLE_INDEX_REL_SLEB
-        ) {
-          patchSleb5(m, localOff, p.value)
-        } else {
-          patchUleb5(m, localOff, p.value)
-        };
-        !matched = true;
-        break void
-      }
-    };
-    if (!matched) {
+    bi = findBodyForOffset(bodies, p.offset);
+    if (bi < 0) {
       linkError(
         `code relocation at offset ${p.offset} outside any function body`,
       )
+    };
+    if (!liveFuncMask[bi]) continue;
+    localOff = p.offset - bodies[bi].payloadOffsetInSection;
+    m = mutableBodies[bi];
+    if (
+      p.relocType == kR_WASM_MEMORY_ADDR_I32 ||
+      p.relocType == kR_WASM_TABLE_INDEX_I32 ||
+      p.relocType == kR_WASM_GLOBAL_INDEX_I32 ||
+      p.relocType == kR_WASM_FUNCTION_OFFSET_I32 ||
+      p.relocType == kR_WASM_SECTION_OFFSET_I32
+    ) {
+      patchU32LE(m, localOff, p.value)
+    } else if (
+      p.relocType == kR_WASM_MEMORY_ADDR_SLEB ||
+      p.relocType == kR_WASM_TABLE_INDEX_SLEB ||
+      p.relocType == kR_WASM_MEMORY_ADDR_REL_SLEB ||
+      p.relocType == kR_WASM_TABLE_INDEX_REL_SLEB
+    ) {
+      patchSleb5(m, localOff, p.value)
+    } else {
+      patchUleb5(m, localOff, p.value)
     }
   };
-  mutableBodies.map(m -> m.chill())
+  out = mutable Vector<Array<UInt8>>[];
+  for ((bi, m) in mutableBodies.items()) {
+    if (liveFuncMask[bi]) out.push(m.chill())
+  };
+  out.toArray()
 }
 
 private fun patchDataSegments(
   segs: Array<WasmDataSeg>,
+  liveSegMask: Array<Bool>,
   segAddrs: Array<Int>,
   patches: Array<RelocPatch>,
-): Array<(Int, Array<UInt8>)> {
-  if (patches.isEmpty()) {
-    return Array::fillBy(segs.size(), i -> (segAddrs[i], segs[i].bytes))
-  };
+): Array<(Bool, Int, Array<UInt8>)> {
   mutableSegs = segs.map(s -> Array::mcreateFromItems(s.bytes));
   for (p in patches) {
-    matched = false;
-    for ((si, seg) in segs.items()) {
-      start = seg.dataOffsetInSection;
-      end = start + seg.bytes.size();
-      if (p.offset >= start && p.offset < end) {
-        localOff = p.offset - start;
-        m = mutableSegs[si];
-        if (
-          p.relocType == kR_WASM_MEMORY_ADDR_I32 ||
-          p.relocType == kR_WASM_TABLE_INDEX_I32 ||
-          p.relocType == kR_WASM_GLOBAL_INDEX_I32
-        ) {
-          patchU32LE(m, localOff, p.value)
-        } else if (
-          p.relocType == kR_WASM_MEMORY_ADDR_SLEB ||
-          p.relocType == kR_WASM_TABLE_INDEX_SLEB
-        ) {
-          patchSleb5(m, localOff, p.value)
-        } else {
-          patchUleb5(m, localOff, p.value)
-        };
-        !matched = true;
-        break void
-      }
-    };
-    if (!matched) {
+    si = findSegForOffset(segs, p.offset);
+    if (si < 0) {
       linkError(
         `data relocation at offset ${p.offset} outside any data segment`,
       )
+    };
+    if (!liveSegMask[si]) continue;
+    localOff = p.offset - segs[si].dataOffsetInSection;
+    m = mutableSegs[si];
+    if (
+      p.relocType == kR_WASM_MEMORY_ADDR_I32 ||
+      p.relocType == kR_WASM_TABLE_INDEX_I32 ||
+      p.relocType == kR_WASM_GLOBAL_INDEX_I32 ||
+      p.relocType == kR_WASM_FUNCTION_OFFSET_I32 ||
+      p.relocType == kR_WASM_SECTION_OFFSET_I32
+    ) {
+      patchU32LE(m, localOff, p.value)
+    } else if (
+      p.relocType == kR_WASM_MEMORY_ADDR_SLEB ||
+      p.relocType == kR_WASM_TABLE_INDEX_SLEB
+    ) {
+      patchSleb5(m, localOff, p.value)
+    } else {
+      patchUleb5(m, localOff, p.value)
     }
   };
-  Array::fillBy(segs.size(), i -> (segAddrs[i], mutableSegs[i].chill()))
+  out = mutable Vector<(Bool, Int, Array<UInt8>)>[];
+  for ((si, m) in mutableSegs.items()) {
+    if (liveSegMask[si]) {
+      out.push((segs[si].isPassive, segAddrs[si], m.chill()))
+    }
+  };
+  out.toArray()
 }
 
 class WasmLinker(
+  // Direct `.o` inputs (always included in the link unit).
   inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  // Lazy archive `.a` members (parsed once in SKStore; extracted on demand ONLY
+  // when needed to satisfy an undefined symbol!).
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
   parsed: SKStore.EHandle<SKStore.SID, WasmObjectFile>,
   parsedFeed: SKStore.FeedHandle<SKStore.SID, WasmObjectFile>,
+  archiveParsed: SKStore.EHandle<SKStore.SID, WasmObjectFile>,
+  archiveSymIndex: SKStore.EHandle<SKStore.SID, DefinedSymFile>,
   symIndex: SKStore.EHandle<SKStore.SID, DefinedSymFile>,
   relocPlans: SKStore.EHandle<SKStore.SID, ObjectRelocPlanFile>,
   relocated: SKStore.EHandle<SKStore.SID, RelocatedObjectFile>,
@@ -171,6 +221,12 @@ class WasmLinker(
       SKStore.SID::keyType,
       ObjectBytesFile::type,
       SKStore.DirName::create("/skld/inputs/"),
+      Array[],
+    );
+    archiveInputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/skld/archive_inputs/"),
       Array[],
     );
     parsed = inputs.map(
@@ -188,6 +244,33 @@ class WasmLinker(
       SKStore.DirName::create("/skld/feeds/parsed/"),
       parsed,
       10,
+    );
+    archiveParsed = archiveInputs.map(
+      SKStore.SID::keyType,
+      WasmObjectFile::type,
+      context,
+      SKStore.DirName::create("/skld/archive_parsed/"),
+      (_ctx, writer, key, values) ~> {
+        obj = parseWasmObject(key.value, values.first.bytes);
+        writer.set(key, WasmObjectFile(obj))
+      },
+    );
+    archiveSymIndex = archiveParsed.map(
+      SKStore.SID::keyType,
+      DefinedSymFile::type,
+      context,
+      SKStore.DirName::create("/skld/archive_sym_index/"),
+      (_ctx, writer, key, values) ~> {
+        obj = values.first.obj;
+        for ((si, sym) in obj.symbols.items()) {
+          if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+            writer.set(
+              SKStore.SID(sym.name),
+              DefinedSymFile(key.value, si, sym.kind, sym.isWeak()),
+            )
+          }
+        }
+      },
     );
     symIndex = parsed.map(
       SKStore.SID::keyType,
@@ -212,26 +295,73 @@ class WasmLinker(
       SKStore.DirName::create("/skld/reloc_plans/"),
       Array[],
     );
-    relocated = parsed.map(
+    relocated = SKStore.EHandle::multiMap(
       SKStore.SID::keyType,
       RelocatedObjectFile::type,
       context,
+      Array[
+        (
+          parsed,
+          (
+            (ctx, writer, key, values) ~> {
+              relocPlans.maybeGet(ctx, key).each(plan -> {
+                obj = values.first.obj;
+                patchedCode = patchCodeBodies(
+                  obj.codeBodies,
+                  plan.liveFuncMask,
+                  plan.codePatches,
+                );
+                patchedData = patchDataSegments(
+                  obj.dataSegments,
+                  plan.liveSegMask,
+                  plan.segAddrs,
+                  plan.dataPatches,
+                );
+                writer.set(
+                  key,
+                  RelocatedObjectFile(
+                    patchedCode,
+                    patchedData,
+                    plan.funcTypeIndices,
+                  ),
+                )
+              })
+            },
+            None(),
+          ),
+        ),
+        (
+          archiveParsed,
+          (
+            (ctx, writer, key, values) ~> {
+              relocPlans.maybeGet(ctx, key).each(plan -> {
+                obj = values.first.obj;
+                patchedCode = patchCodeBodies(
+                  obj.codeBodies,
+                  plan.liveFuncMask,
+                  plan.codePatches,
+                );
+                patchedData = patchDataSegments(
+                  obj.dataSegments,
+                  plan.liveSegMask,
+                  plan.segAddrs,
+                  plan.dataPatches,
+                );
+                writer.set(
+                  key,
+                  RelocatedObjectFile(
+                    patchedCode,
+                    patchedData,
+                    plan.funcTypeIndices,
+                  ),
+                )
+              })
+            },
+            None(),
+          ),
+        ),
+      ],
       SKStore.DirName::create("/skld/relocated/"),
-      (ctx, writer, key, values) ~> {
-        relocPlans.maybeGet(ctx, key).each(plan -> {
-          obj = values.first.obj;
-          patchedCode = patchCodeBodies(obj.codeBodies, plan.codePatches);
-          patchedData = patchDataSegments(
-            obj.dataSegments,
-            plan.segAddrs,
-            plan.dataPatches,
-          );
-          writer.set(
-            key,
-            RelocatedObjectFile(patchedCode, patchedData, plan.funcTypeIndices),
-          )
-        })
-      },
     );
     relocatedFeed = SKStore.FeedHandle::create(
       context,
@@ -242,8 +372,11 @@ class WasmLinker(
     context.update();
     WasmLinker(
       inputs,
+      archiveInputs,
       parsed,
       parsedFeed,
+      archiveParsed,
+      archiveSymIndex,
       symIndex,
       relocPlans,
       relocated,
@@ -267,10 +400,13 @@ class WasmLinker(
     this.inputs.writeArray(context, SKStore.SID(id), Array[])
   }
 
-  // Load all Wasm `.o` members from a static archive `.a` (GNU or BSD ar).
+  // Register Wasm `.o` members from a static archive `.a` / `.sklib`.
+  // When `wholeArchive == false` (default), members are indexed lazily and only
+  // extracted when needed to satisfy undefined symbols!
   fun putArchiveFile(
     context: mutable SKStore.Context,
     archivePath: String,
+    wholeArchive: Bool = false,
   ): void {
     file = IO.File::open(archivePath, IO.OpenOptions{read => true});
     ARParser.Archive::read(file) match {
@@ -280,7 +416,6 @@ class WasmLinker(
     | Success(ar) ->
       for ((hdr, rawBytes) in ar.items()) {
         arr = rawBytes.toArray();
-        // Skip non-Wasm members (e.g. symbol tables, metadata).
         if (
           arr.size() >= 8 &&
           arr[0].toInt() == 0x00 &&
@@ -288,59 +423,256 @@ class WasmLinker(
           arr[2].toInt() == 0x73 &&
           arr[3].toInt() == 0x6D
         ) {
-          this.putObject(context, `${archivePath}(${hdr.identifier})`, arr)
+          memberId = `${archivePath}(${hdr.identifier})`;
+          if (wholeArchive) {
+            this.putObject(context, memberId, arr)
+          } else {
+            this.archiveInputs.writeArray(
+              context,
+              SKStore.SID(memberId),
+              Array[ObjectBytesFile(arr)],
+            )
+          }
         }
       };
       file.close()
     }
   }
 
-  // Link all currently registered objects in `context` and emit a valid `.wasm`
-  // binary. Only modified `.o` files are re-parsed (in `parsed`) and only
-  // objects with changed bytes or moved relocations are re-patched (in `relocated`).
   fun link(
     context: mutable SKStore.Context,
     config: LinkConfig = LinkConfig{},
   ): Array<UInt8> {
     context.update();
 
-    // 1. Collect parsed objects in deterministic sorted order.
-    objects = mutable Vector<WasmObject>[];
+    // 1. Collect direct `.o` objects + build initial global symbol table.
+    activeIds = mutable Vector<String>[];
+    activeSet = mutable UnorderedSet<String>[];
     objById = mutable UnorderedMap<String, WasmObject>[];
+    globalDef = mutable UnorderedMap<String, DefinedSymFile>[];
+
+    addObjectSymbols = (obj: WasmObject) -> {
+      for ((si, sym) in obj.symbols.items()) {
+        if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+          d = DefinedSymFile(obj.id, si, sym.kind, sym.isWeak());
+          globalDef.maybeGet(sym.name) match {
+          | None() -> globalDef.set(sym.name, d)
+          | Some(prev) ->
+            if (prev.isWeak && !d.isWeak) {
+              globalDef.set(sym.name, d)
+            } else if (!prev.isWeak && !d.isWeak && prev.objId != d.objId) {
+              linkError(
+                `duplicate strong symbol '${sym.name}' in '${
+                  prev.objId
+                }' and '${d.objId}'`,
+              )
+            }
+          }
+        }
+      }
+    };
+
     for ((key, valsIter) in this.parsed.items(context)) {
       vals = valsIter.collect(Array);
       if (!vals.isEmpty()) {
         obj = vals[0].obj;
-        objects.push(obj);
-        objById.set(key.value, obj)
+        activeIds.push(key.value);
+        activeSet.insert(key.value);
+        objById.set(key.value, obj);
+        addObjectSymbols(obj)
       }
     };
 
-    // 2. Resolve strong/weak global definitions from reactive `symIndex`.
-    globalDef = mutable UnorderedMap<String, DefinedSymFile>[];
-    for ((symKey, valsIter) in this.symIndex.items(context)) {
-      defs = valsIter.collect(Array);
-      if (defs.isEmpty()) continue;
-      chosen: ?DefinedSymFile = None();
-      for (d in defs) {
-        chosen match {
-        | None() -> !chosen = Some(d)
-        | Some(prev) ->
-          if (prev.isWeak && !d.isWeak) {
-            !chosen = Some(d)
-          } else if (!prev.isWeak && !d.isWeak && prev.objId != d.objId) {
-            linkError(
-              `duplicate strong symbol '${symKey.value}' in '${
-                prev.objId
-              }' and '${d.objId}'`,
-            )
+    // 2. Lazy archive extraction fixpoint: pull archive members only when they
+    //    define an undefined symbol referenced by an active object or explicit export!
+    pendingUndefs = mutable Vector<String>[];
+    for (expName in config.exports) pendingUndefs.push(expName);
+    config.entry.each(e -> pendingUndefs.push(e));
+    for (id in activeIds) {
+      obj = objById[id];
+      for (sym in obj.symbols) {
+        if (sym.isUndefined() && !sym.name.isEmpty()) {
+          pendingUndefs.push(sym.name)
+        }
+      }
+    };
+    checkedUndefs = mutable UnorderedSet<String>[];
+    while (!pendingUndefs.isEmpty()) {
+      symName = pendingUndefs.pop();
+      if (checkedUndefs.contains(symName) || globalDef.containsKey(symName)) {
+        continue
+      };
+      checkedUndefs.insert(symName);
+      this.archiveSymIndex.maybeGet(context, SKStore.SID(symName)).each(def -> {
+        if (!activeSet.contains(def.objId)) {
+          this.archiveParsed.maybeGet(context, SKStore.SID(def.objId)).each(
+            wf -> {
+              obj = wf.obj;
+              activeIds.push(def.objId);
+              activeSet.insert(def.objId);
+              objById.set(def.objId, obj);
+              addObjectSymbols(obj);
+              for (sym in obj.symbols) {
+                if (sym.isUndefined() && !sym.name.isEmpty()) {
+                  pendingUndefs.push(sym.name)
+                }
+              }
+            },
+          )
+        }
+      })
+    };
+
+    // Deterministic object order.
+    objectIds = activeIds.toArray().sorted();
+    objects = objectIds.map(id -> objById[id]);
+
+    // 3. GC reachability (`--gc-sections`) over (objId, localFuncIdx) and
+    //    (objId, segIdx)!
+    liveFuncs = mutable UnorderedSet<(String, Int)>[];
+    liveSegs = mutable UnorderedSet<(String, Int)>[];
+
+    if (!config.gcSections || config.exportAll) {
+      for (obj in objects) {
+        for (li in Range(0, obj.codeBodies.size())) {
+          liveFuncs.insert((obj.id, li))
+        };
+        for (si in Range(0, obj.dataSegments.size())) {
+          liveSegs.insert((obj.id, si))
+        }
+      }
+    } else {
+      // Pre-bucket relocations per body & per segment for fast BFS!
+      codeRelocsByBody = mutable UnorderedMap<
+        (String, Int),
+        mutable Vector<WasmReloc>,
+      >[];
+      dataRelocsBySeg = mutable UnorderedMap<
+        (String, Int),
+        mutable Vector<WasmReloc>,
+      >[];
+      for (obj in objects) {
+        for (rel in obj.codeRelocs) {
+          bi = findBodyForOffset(obj.codeBodies, rel.offset);
+          if (bi >= 0) {
+            codeRelocsByBody
+              .getOrAdd((obj.id, bi), () -> mutable Vector[])
+              .push(rel)
+          }
+        };
+        for (rel in obj.dataRelocs) {
+          si = findSegForOffset(obj.dataSegments, rel.offset);
+          if (si >= 0) {
+            dataRelocsBySeg
+              .getOrAdd((obj.id, si), () -> mutable Vector[])
+              .push(rel)
           }
         }
       };
-      chosen.each(d -> globalDef.set(symKey.value, d))
+
+      funcQueue = mutable Vector<(String, Int)>[];
+      segQueue = mutable Vector<(String, Int)>[];
+      markFunc = (oid: String, li: Int) -> {
+        if (li >= 0 && !liveFuncs.contains((oid, li))) {
+          liveFuncs.insert((oid, li));
+          funcQueue.push((oid, li))
+        }
+      };
+      markSeg = (oid: String, si: Int) -> {
+        if (si >= 0 && !liveSegs.contains((oid, si))) {
+          liveSegs.insert((oid, si));
+          segQueue.push((oid, si))
+        }
+      };
+      markSym = (obj: WasmObject, symIdx: Int) -> {
+        sym = obj.symbols[symIdx];
+        if (sym.kind == kSYMTAB_FUNCTION) {
+          if (!sym.isUndefined()) {
+            markFunc(obj.id, sym.elemIndex - obj.importedFuncCount)
+          } else {
+            globalDef.maybeGet(sym.name).each(def -> {
+              defObj = objById[def.objId];
+              defSym = defObj.symbols[def.symIndex];
+              markFunc(def.objId, defSym.elemIndex - defObj.importedFuncCount)
+            })
+          }
+        } else if (sym.kind == kSYMTAB_DATA) {
+          if (!sym.isUndefined()) {
+            markSeg(obj.id, sym.segIndex)
+          } else {
+            globalDef.maybeGet(sym.name).each(def -> {
+              defObj = objById[def.objId];
+              defSym = defObj.symbols[def.symIndex];
+              markSeg(def.objId, defSym.segIndex)
+            })
+          }
+        }
+      };
+
+      explicitExports = SortedSet::createFromItems(config.exports);
+      // Seed roots: explicit exports, entry, exported/no-strip symbols, initFuncs!
+      for (expName in explicitExports) {
+        globalDef.maybeGet(expName).each(def ->
+          markSym(objById[def.objId], def.symIndex)
+        )
+      };
+      config.entry.each(e ->
+        globalDef.maybeGet(e).each(def ->
+          markSym(objById[def.objId], def.symIndex)
+        )
+      );
+      for (obj in objects) {
+        for (initF in obj.initFuncs) markSym(obj, initF.symIndex);
+        for ((si, sym) in obj.symbols.items()) {
+          if (
+            !sym.isUndefined() &&
+            (sym.isExported() ||
+              sym.isNoStrip() ||
+              (config.exportDynamic && !sym.isLocal() && !sym.isHidden()))
+          ) {
+            markSym(obj, si)
+          }
+        };
+        // Passive segments may be referenced by memory.init
+        for ((si, seg) in obj.dataSegments.items()) {
+          if (seg.isPassive) markSeg(obj.id, si)
+        }
+      };
+
+      // BFS reachability
+      while (!funcQueue.isEmpty() || !segQueue.isEmpty()) {
+        while (!funcQueue.isEmpty()) {
+          (oid, bi) = funcQueue.pop();
+          obj = objById[oid];
+          codeRelocsByBody.maybeGet((oid, bi)).each(rels -> {
+            for (rel in rels) {
+              if (
+                rel.relocType != kR_WASM_TYPE_INDEX_LEB &&
+                rel.relocType != kR_WASM_TABLE_NUMBER_LEB
+              ) {
+                markSym(obj, rel.symIndex)
+              }
+            }
+          })
+        };
+        while (!segQueue.isEmpty()) {
+          (oid, si) = segQueue.pop();
+          obj = objById[oid];
+          dataRelocsBySeg.maybeGet((oid, si)).each(rels -> {
+            for (rel in rels) {
+              if (
+                rel.relocType != kR_WASM_TYPE_INDEX_LEB &&
+                rel.relocType != kR_WASM_TABLE_NUMBER_LEB
+              ) {
+                markSym(obj, rel.symIndex)
+              }
+            }
+          })
+        }
+      }
     };
 
-    // 3. Deduplicate function types.
+    // 4. Deduplicate function types.
     typeList = mutable Vector<WasmFuncType>[];
     typeMap = mutable UnorderedMap<WasmFuncType, Int>[];
     internType = (ft: WasmFuncType) -> {
@@ -355,23 +687,53 @@ class WasmLinker(
     };
     objTypeRemap = mutable UnorderedMap<String, Array<Int>>[];
     for (obj in objects) {
-      remap = obj.types.map(internType);
-      objTypeRemap.set(obj.id, remap)
+      objTypeRemap.set(obj.id, obj.types.map(internType))
     };
 
-    // 4. Discover external function imports (undefined function symbols with no
-    //    definition across the link unit).
-    importFuncs = mutable Vector<ResolvedImportFunc>[];
+    // 5. Discover live external imports (functions & EH tags referenced by live code/data).
+    outImports = mutable Vector<ResolvedImport>[];
     importFuncIdxByName = mutable UnorderedMap<String, Int>[];
+    importTagIdxByName = mutable UnorderedMap<String, Int>[];
+    numImportFuncs = 0;
+    numImportTags = 0;
+
     for (obj in objects) {
       tRemap = objTypeRemap[obj.id];
-      for (sym in obj.symbols) {
-        if (sym.kind == kSYMTAB_FUNCTION && sym.isUndefined()) {
-          if (
-            !globalDef.containsKey(sym.name) &&
-            !importFuncIdxByName.containsKey(sym.name)
-          ) {
-            // Find matching import entry for moduleName and typeIndex.
+      // Collect symbol indices actually referenced by live code/data relocs.
+      usedSyms = mutable UnorderedSet<Int>[];
+      for (rel in obj.codeRelocs) {
+        if (
+          rel.relocType != kR_WASM_TYPE_INDEX_LEB &&
+          rel.relocType != kR_WASM_TABLE_NUMBER_LEB
+        ) {
+          bi = findBodyForOffset(obj.codeBodies, rel.offset);
+          if (bi >= 0 && liveFuncs.contains((obj.id, bi))) {
+            usedSyms.insert(rel.symIndex)
+          }
+        }
+      };
+      for (rel in obj.dataRelocs) {
+        if (
+          rel.relocType != kR_WASM_TYPE_INDEX_LEB &&
+          rel.relocType != kR_WASM_TABLE_NUMBER_LEB
+        ) {
+          si = findSegForOffset(obj.dataSegments, rel.offset);
+          if (si >= 0 && liveSegs.contains((obj.id, si))) {
+            usedSyms.insert(rel.symIndex)
+          }
+        }
+      };
+
+      for (si in usedSyms) {
+        sym = obj.symbols[si];
+        if (!sym.isUndefined()) continue;
+        if (globalDef.containsKey(sym.name)) continue;
+        if (sym.kind == kSYMTAB_FUNCTION) {
+          if (sym.name == "__wasm_call_ctors") continue;
+          if (!importFuncIdxByName.containsKey(sym.name)) {
+            if (!config.allowUndefined) {
+              linkError(`undefined function symbol '${sym.name}'`)
+            };
             seen = 0;
             modName = "env";
             tyIdx = 0;
@@ -385,49 +747,125 @@ class WasmLinker(
                 !seen = seen + 1
               }
             };
-            fidx = importFuncs.size();
-            importFuncs.push(ResolvedImportFunc(modName, sym.name, tyIdx));
-            importFuncIdxByName.set(sym.name, fidx)
+            outImports.push(
+              ResolvedImport(modName, sym.name, kEXT_FUNC, tyIdx),
+            );
+            importFuncIdxByName.set(sym.name, numImportFuncs);
+            !numImportFuncs = numImportFuncs + 1
+          }
+        } else if (sym.kind == kSYMTAB_EVENT) {
+          if (!importTagIdxByName.containsKey(sym.name)) {
+            seen = 0;
+            modName = "env";
+            tyIdx = 0;
+            for (imp in obj.imports) {
+              if (imp.kind == kEXT_TAG) {
+                if (seen == sym.elemIndex) {
+                  !modName = imp.moduleName;
+                  !tyIdx = tRemap[imp.typeIndex];
+                  break void
+                };
+                !seen = seen + 1
+              }
+            };
+            outImports.push(ResolvedImport(modName, sym.name, kEXT_TAG, tyIdx));
+            importTagIdxByName.set(sym.name, numImportTags);
+            !numImportTags = numImportTags + 1
           }
         }
       }
     };
 
-    // 5. Assign output function indices for all defined functions.
-    //    Key: (objId, localFuncElemIdx) -> outputFuncIdx
+    // 6. Assign output indices for live defined functions & tags.
     definedFuncTypes = mutable Vector<Int>[];
     funcIdxMap = mutable UnorderedMap<(String, Int), Int>[];
-    nextFuncIdx = importFuncs.size();
+    nextFuncIdx = numImportFuncs;
     for (obj in objects) {
       tRemap = objTypeRemap[obj.id];
       for ((li, rawTyIdx) in obj.funcTypeIndices.items()) {
-        localElemIdx = obj.importedFuncCount + li;
-        funcIdxMap.set((obj.id, localElemIdx), nextFuncIdx);
-        definedFuncTypes.push(tRemap[rawTyIdx]);
-        !nextFuncIdx = nextFuncIdx + 1
+        if (liveFuncs.contains((obj.id, li))) {
+          localElemIdx = obj.importedFuncCount + li;
+          funcIdxMap.set((obj.id, localElemIdx), nextFuncIdx);
+          definedFuncTypes.push(tRemap[rawTyIdx]);
+          !nextFuncIdx = nextFuncIdx + 1
+        }
       }
     };
 
-    // 6. Assign linear addresses for all data segments starting at `stackSize`.
+    definedTags = mutable Vector<WasmTagDef>[];
+    tagIdxMap = mutable UnorderedMap<(String, Int), Int>[];
+    nextTagIdx = numImportTags;
+    for (obj in objects) {
+      tRemap = objTypeRemap[obj.id];
+      for ((ti, tdef) in obj.tags.items()) {
+        localElemIdx = obj.importedTagCount + ti;
+        tagIdxMap.set((obj.id, localElemIdx), nextTagIdx);
+        definedTags.push(WasmTagDef(tdef.attribute, tRemap[tdef.typeIndex]));
+        !nextTagIdx = nextTagIdx + 1
+      }
+    };
+
+    // Collect & sort init functions for synthetic `__wasm_call_ctors`.
+    explicitExports = SortedSet::createFromItems(config.exports);
+    allInitFuncs = mutable Vector<(Int, Int)>[];
+    for (obj in objects) {
+      for (initF in obj.initFuncs) {
+        sym = obj.symbols[initF.symIndex];
+        fidx = if (!sym.isUndefined()) {
+          funcIdxMap[(obj.id, sym.elemIndex)]
+        } else {
+          def = globalDef[sym.name];
+          defObj = objById[def.objId];
+          funcIdxMap[(def.objId, defObj.symbols[def.symIndex].elemIndex)]
+        };
+        allInitFuncs.push((initF.priority, fidx))
+      }
+    };
+    callCtorsFuncIdx: ?Int = None();
+    callCtorsBody: ?Array<UInt8> = None();
+    if (
+      !allInitFuncs.isEmpty() ||
+      explicitExports.contains("__wasm_call_ctors")
+    ) {
+      sortedInits = allInitFuncs.toArray().sorted().map(p -> p.i1);
+      voidTyIdx = internType(WasmFuncType(Array[], Array[]));
+      !callCtorsFuncIdx = Some(nextFuncIdx);
+      definedFuncTypes.push(voidTyIdx);
+      !callCtorsBody = Some(makeCallCtorsBody(sortedInits));
+      !nextFuncIdx = nextFuncIdx + 1
+    };
+
+    // 7. Assign linear addresses for live data segments starting at `stackSize`.
     curAddr = config.stackSize;
     segAddrsByObj = mutable UnorderedMap<String, Array<Int>>[];
+    anyDataCount = false;
     for (obj in objects) {
+      if (obj.hasDataCount) !anyDataCount = true;
       addrs = Array::fillBy(obj.dataSegments.size(), si -> {
         seg = obj.dataSegments[si];
-        align = 1.shl(seg.p2align);
-        !curAddr = alignUp(curAddr, align);
-        addr = curAddr;
-        !curAddr = curAddr + seg.bytes.size();
-        addr
+        if (!liveSegs.contains((obj.id, si)) || seg.isPassive) {
+          0
+        } else {
+          align = 1.shl(seg.p2align);
+          !curAddr = alignUp(curAddr, align);
+          addr = curAddr;
+          !curAddr = curAddr + seg.bytes.size();
+          addr
+        }
       });
       segAddrsByObj.set(obj.id, addrs)
     };
     dataEnd = curAddr;
     heapBase = alignUp(dataEnd, 16);
 
-    // 7. Globals: global[0] = mutable i32 __stack_pointer initialized to stackSize.
+    // 8. Globals:
+    //    global[0] = mutable i32 __stack_pointer
+    //    global[1] = immutable i32 __data_end
+    //    global[2] = immutable i32 __heap_base
     outGlobals = mutable Vector<WasmGlobalDef>[
       WasmGlobalDef(0x7F, true, makeI32InitExpr(config.stackSize)),
+      WasmGlobalDef(0x7F, false, makeI32InitExpr(dataEnd)),
+      WasmGlobalDef(0x7F, false, makeI32InitExpr(heapBase)),
     ];
     globalIdxMap = mutable UnorderedMap<(String, Int), Int>[];
     for (obj in objects) {
@@ -438,10 +876,12 @@ class WasmLinker(
       }
     };
 
-    // Helper: resolve a symbol `(obj, symIdx)` to its output function index,
-    // linear address, or global index.
     resolveFuncIdx = (obj: WasmObject, symIdx: Int) -> {
       sym = obj.symbols[symIdx];
+      callCtorsFuncIdx match {
+      | Some(cf) if (sym.name == "__wasm_call_ctors") -> return cf
+      | _ -> void
+      };
       if (!sym.isUndefined()) {
         funcIdxMap[(obj.id, sym.elemIndex)]
       } else {
@@ -479,6 +919,8 @@ class WasmLinker(
     resolveGlobalIdx = (obj: WasmObject, symIdx: Int) -> {
       sym = obj.symbols[symIdx];
       if (sym.name == "__stack_pointer") return 0;
+      if (sym.name == "__data_end") return 1;
+      if (sym.name == "__heap_base") return 2;
       if (!sym.isUndefined()) {
         globalIdxMap[(obj.id, sym.elemIndex)]
       } else {
@@ -492,8 +934,26 @@ class WasmLinker(
       }
     };
 
-    // 8. Assign indirect table slots (1-based; 0 = null) on demand and compute
-    //    per-object relocation plans!
+    resolveTagIdx = (obj: WasmObject, symIdx: Int) -> {
+      sym = obj.symbols[symIdx];
+      if (!sym.isUndefined()) {
+        tagIdxMap[(obj.id, sym.elemIndex)]
+      } else {
+        globalDef.maybeGet(sym.name) match {
+        | Some(def) ->
+          defObj = objById[def.objId];
+          defSym = defObj.symbols[def.symIndex];
+          tagIdxMap[(def.objId, defSym.elemIndex)]
+        | None() ->
+          importTagIdxByName.maybeGet(sym.name) match {
+          | Some(idx) -> idx
+          | None() -> linkError(`undefined tag/event symbol '${sym.name}'`)
+          }
+        }
+      }
+    };
+
+    // 9. Indirect table slots (1-based; 0 = null) + per-object relocation plans.
     tableFuncs = mutable Vector<Int>[];
     tableSlotByFunc = mutable UnorderedMap<Int, Int>[];
     internTableSlot = (funcIdx: Int) -> {
@@ -513,76 +973,137 @@ class WasmLinker(
       | 0 ->
         resolveFuncIdx(obj, rel.symIndex) // R_WASM_FUNCTION_INDEX_LEB
       | 1
-      | 2 -> // R_WASM_TABLE_INDEX_SLEB / I32
-        fidx = resolveFuncIdx(obj, rel.symIndex);
-        internTableSlot(fidx)
+      | 2
+      | 12 -> // R_WASM_TABLE_INDEX_SLEB / I32 / REL_SLEB
+        internTableSlot(resolveFuncIdx(obj, rel.symIndex))
       | 3
       | 4
-      | 5 -> // R_WASM_MEMORY_ADDR_LEB / SLEB / I32
+      | 5
+      | 11
+      | 14
+      | 15 -> // R_WASM_MEMORY_ADDR_*
         resolveDataAddr(obj, rel.symIndex) + rel.addend
-      | 6 -> // R_WASM_TYPE_INDEX_LEB (rel.symIndex IS the local type index!)
-        tRemap[rel.symIndex]
+      | 6 ->
+        tRemap[rel.symIndex] // R_WASM_TYPE_INDEX_LEB
       | 7
       | 13 -> // R_WASM_GLOBAL_INDEX_LEB / I32
         resolveGlobalIdx(obj, rel.symIndex)
+      | 10 ->
+        resolveTagIdx(obj, rel.symIndex) // R_WASM_EVENT_INDEX_LEB
       | 20 ->
-        0 // R_WASM_TABLE_NUMBER_LEB (table 0)
+        0 // R_WASM_TABLE_NUMBER_LEB
       | other -> linkError(`unsupported Wasm relocation type ${other}`)
       };
       RelocPatch(rel.relocType, rel.offset, val)
     };
 
-    objectOrder = mutable Vector<String>[];
     for (obj in objects) {
-      objectOrder.push(obj.id);
       tRemap = objTypeRemap[obj.id];
-      codePatches = obj.codeRelocs.map(rel -> resolveReloc(obj, rel));
-      dataPatches = obj.dataRelocs.map(rel -> resolveReloc(obj, rel));
+      liveFuncMask = Array::fillBy(obj.codeBodies.size(), li ->
+        liveFuncs.contains((obj.id, li))
+      );
+      liveSegMask = Array::fillBy(obj.dataSegments.size(), si ->
+        liveSegs.contains((obj.id, si))
+      );
+      codePatches = mutable Vector<RelocPatch>[];
+      for (rel in obj.codeRelocs) {
+        bi = findBodyForOffset(obj.codeBodies, rel.offset);
+        if (bi >= 0 && liveFuncMask[bi]) {
+          codePatches.push(resolveReloc(obj, rel))
+        }
+      };
+      dataPatches = mutable Vector<RelocPatch>[];
+      for (rel in obj.dataRelocs) {
+        si = findSegForOffset(obj.dataSegments, rel.offset);
+        if (si >= 0 && liveSegMask[si]) {
+          dataPatches.push(resolveReloc(obj, rel))
+        }
+      };
+      liveTypes = mutable Vector<Int>[];
+      for ((li, rawTi) in obj.funcTypeIndices.items()) {
+        if (liveFuncMask[li]) liveTypes.push(tRemap[rawTi])
+      };
       plan = ObjectRelocPlanFile(
-        codePatches,
-        dataPatches,
+        liveFuncMask,
+        liveSegMask,
+        codePatches.toArray(),
+        dataPatches.toArray(),
         segAddrsByObj[obj.id],
-        obj.funcTypeIndices.map(ti -> tRemap[ti]),
+        liveTypes.toArray(),
       );
       this.relocPlans.writeArray(context, SKStore.SID(obj.id), Array[plan])
     };
 
-    // Propagate ONLY changed plans / changed objects through reactive `relocated`!
+    // Propagate ONLY changed objects / changed plans through reactive `relocated`!
     context.update();
 
-    // 9. Build exports list.
+    // 10. Build exports list (functions + synthetic globals like `__heap_base`).
     outExports = mutable Vector<ResolvedExport>[];
     if (config.exportMemory) {
       outExports.push(ResolvedExport("memory", kEXT_MEMORY, 0))
     };
-    explicitExports = SortedSet::createFromItems(config.exports);
     exportedNames = mutable UnorderedSet<String>[];
+    addExport = (name: String, kind: Int, idx: Int) -> {
+      if (!exportedNames.contains(name)) {
+        exportedNames.insert(name);
+        outExports.push(ResolvedExport(name, kind, idx))
+      }
+    };
+
+    if (explicitExports.contains("__stack_pointer")) {
+      addExport("__stack_pointer", kEXT_GLOBAL, 0)
+    };
+    if (explicitExports.contains("__data_end")) {
+      addExport("__data_end", kEXT_GLOBAL, 1)
+    };
+    if (explicitExports.contains("__heap_base") || config.exportDynamic) {
+      addExport("__heap_base", kEXT_GLOBAL, 2)
+    };
+    callCtorsFuncIdx.each(cf -> {
+      if (explicitExports.contains("__wasm_call_ctors")) {
+        addExport("__wasm_call_ctors", kEXT_FUNC, cf)
+      }
+    });
+
     for (name => def in globalDef) {
       if (def.kind == kSYMTAB_FUNCTION) {
         defObj = objById[def.objId];
         defSym = defObj.symbols[def.symIndex];
+        li = defSym.elemIndex - defObj.importedFuncCount;
+        if (!liveFuncs.contains((def.objId, li))) continue;
         shouldExport =
           config.exportAll ||
           defSym.isExported() ||
-          explicitExports.contains(name);
-        if (shouldExport && !exportedNames.contains(name)) {
-          exportedNames.insert(name);
-          fidx = funcIdxMap[(def.objId, defSym.elemIndex)];
-          outExports.push(ResolvedExport(name, kEXT_FUNC, fidx))
+          explicitExports.contains(name) ||
+          (config.exportDynamic && !defSym.isHidden()) ||
+          config.entry == Some(name);
+        if (shouldExport) {
+          addExport(name, kEXT_FUNC, funcIdxMap[(def.objId, defSym.elemIndex)])
         }
       }
     };
 
+    startFuncIdx = config.entry.flatMap(entryName ->
+      globalDef.maybeGet(entryName).map(def -> {
+        defObj = objById[def.objId];
+        funcIdxMap[(def.objId, defObj.symbols[def.symIndex].elemIndex)]
+      })
+    );
+
     layout = LinkLayout(
       typeList.toArray(),
-      importFuncs.toArray(),
+      outImports.toArray(),
       definedFuncTypes.toArray(),
+      definedTags.toArray(),
       tableFuncs.toArray(),
       outGlobals.toArray(),
       outExports.toArray(),
-      objectOrder.toArray(),
+      startFuncIdx,
+      callCtorsBody,
+      objectIds,
       dataEnd,
       heapBase,
+      anyDataCount,
     );
 
     this.emitWasm(context, layout, config)
@@ -613,13 +1134,14 @@ class WasmLinker(
     };
 
     // 2. Import section
-    if (!layout.importFuncs.isEmpty()) {
+    if (!layout.imports.isEmpty()) {
       s = mutable BinWriter();
-      s.writeUleb(layout.importFuncs.size());
-      for (imp in layout.importFuncs) {
+      s.writeUleb(layout.imports.size());
+      for (imp in layout.imports) {
         s.writeString(imp.moduleName);
         s.writeString(imp.fieldName);
-        s.writeU8(kEXT_FUNC);
+        s.writeU8(imp.kind);
+        if (imp.kind == kEXT_TAG) s.writeU8(0); // attribute = 0
         s.writeUleb(imp.typeIndex);
       };
       out.writeSection(kSEC_IMPORT, s.toArray())
@@ -633,10 +1155,10 @@ class WasmLinker(
       out.writeSection(kSEC_FUNCTION, s.toArray())
     };
 
-    // 4. Table section (for indirect calls)
+    // 4. Table section
     if (!layout.tableFuncs.isEmpty()) {
       s = mutable BinWriter();
-      s.writeUleb(1); // 1 table
+      s.writeUleb(1);
       s.writeU8(0x70); // funcref
       s.writeU8(0x01); // min + max
       sz = layout.tableFuncs.size() + 1;
@@ -653,9 +1175,27 @@ class WasmLinker(
       );
       s = mutable BinWriter();
       s.writeUleb(1);
-      s.writeU8(0x00); // min only
-      s.writeUleb(minPages);
+      config.maxMemoryPages match {
+      | None() ->
+        s.writeU8(0x00);
+        s.writeUleb(minPages)
+      | Some(maxP) ->
+        s.writeU8(0x01);
+        s.writeUleb(minPages);
+        s.writeUleb(max(minPages, maxP))
+      };
       out.writeSection(kSEC_MEMORY, s.toArray())
+    };
+
+    // 13. Tag section (Wasm Exception Handling — spec places Tag BEFORE Global!)
+    if (!layout.definedTags.isEmpty()) {
+      s = mutable BinWriter();
+      s.writeUleb(layout.definedTags.size());
+      for (t in layout.definedTags) {
+        s.writeU8(t.attribute);
+        s.writeUleb(t.typeIndex)
+      };
+      out.writeSection(kSEC_TAG, s.toArray())
     };
 
     // 6. Global section
@@ -682,10 +1222,17 @@ class WasmLinker(
       out.writeSection(kSEC_EXPORT, s.toArray())
     };
 
-    // 9. Element section (populate indirect function table slots 1..N)
+    // 8. Start section
+    layout.startFuncIdx.each(sidx -> {
+      s = mutable BinWriter();
+      s.writeUleb(sidx);
+      out.writeSection(kSEC_START, s.toArray())
+    });
+
+    // 9. Element section
     if (!layout.tableFuncs.isEmpty()) {
       s = mutable BinWriter();
-      s.writeUleb(1); // 1 active segment
+      s.writeUleb(1);
       s.writeUleb(0); // table 0
       s.writeBytes(makeI32InitExpr(1)); // offset = 1 (slot 0 = null)
       s.writeUleb(layout.tableFuncs.size());
@@ -698,6 +1245,20 @@ class WasmLinker(
       this.relocated.get(context, SKStore.SID(id))
     );
 
+    allSegs = mutable Vector<(Bool, Int, Array<UInt8>)>[];
+    for (ro in relocObjs) {
+      for (seg in ro.dataSegments) {
+        if (!seg.i2.isEmpty() || seg.i0) allSegs.push(seg)
+      }
+    };
+
+    // 12. DataCount section (spec places DataCount BEFORE Code!)
+    if (layout.hasDataCount || !allSegs.isEmpty()) {
+      s = mutable BinWriter();
+      s.writeUleb(allSegs.size());
+      out.writeSection(kSEC_DATACOUNT, s.toArray())
+    };
+
     // 10. Code section
     if (!layout.definedFuncTypes.isEmpty()) {
       s = mutable BinWriter();
@@ -708,22 +1269,24 @@ class WasmLinker(
           s.writeBytes(body)
         }
       };
+      layout.callCtorsBody.each(body -> {
+        s.writeUleb(body.size());
+        s.writeBytes(body)
+      });
       out.writeSection(kSEC_CODE, s.toArray())
     };
 
     // 11. Data section
-    allSegs = mutable Vector<(Int, Array<UInt8>)>[];
-    for (ro in relocObjs) {
-      for (seg in ro.dataSegments) {
-        if (!seg.i1.isEmpty()) allSegs.push(seg)
-      }
-    };
     if (!allSegs.isEmpty()) {
       s = mutable BinWriter();
       s.writeUleb(allSegs.size());
-      for ((addr, segBytes) in allSegs) {
-        s.writeUleb(0); // active, memory 0
-        s.writeBytes(makeI32InitExpr(addr));
+      for ((isPassive, addr, segBytes) in allSegs) {
+        if (isPassive) {
+          s.writeUleb(1); // passive
+        } else {
+          s.writeUleb(0); // active, memory 0
+          s.writeBytes(makeI32InitExpr(addr));
+        };
         s.writeUleb(segBytes.size());
         s.writeBytes(segBytes)
       };
