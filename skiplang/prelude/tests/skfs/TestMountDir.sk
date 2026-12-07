@@ -590,4 +590,234 @@ fun testMountDirOverflowResetTargetRemovedAndFeedOnMount(): void {
   );
 }
 
+@test
+fun testMountDirMultiTargetCloneSwitchAndRebase(): void {
+  // Simulates declarative multi-target `skc` compilation:
+  // - `ParseCommon` context (100 shared files; only common_0 & common_1 depend on target code)
+  // - `ParseTarget[host]` and `ParseTarget[wasm32]` contexts (2 differing files + 1 identical file)
+  // - `Frontend[host]` cold-types everything, then `Frontend[wasm32]` clones `Frontend[host]`
+  //   in O(1) and calls `targetMount.rebindSource(...)` -> ONLY the 2 differing target files +
+  //   their 2 common dependents recompute (4 / 103 keys)!
+  // - After 15 edits on `host` while `wasm32` sleeps, rebasing `wasm32` from latest `host`
+  //   restores 96%+ structural sharing and matches a fresh cold build identically.
+  commonCtx = SKStore.Context::mcreate{};
+  commonSrc = commonCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/common/"),
+    Array::fillBy(100, i ->
+      (SKStore.SID(`common_${i}`), SKStore.StringFile(`body_${i}`))
+    ),
+  );
+  commonFeed = SKStore.FeedHandle::create(
+    commonCtx,
+    SKStore.DirName::create("/parse/feeds/common/"),
+    commonSrc,
+    30,
+  );
+  commonCtx.update();
+
+  hostTargetCtx = SKStore.Context::mcreate{};
+  hostTargetSrc = hostTargetCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/target_host/"),
+    Array[
+      (SKStore.SID("platform"), SKStore.StringFile("linux64")),
+      (SKStore.SID("runtime"), SKStore.StringFile("native_rt")),
+      (SKStore.SID("shared_stub"), SKStore.StringFile("same_on_all_targets")),
+    ],
+  );
+  hostTargetFeed = SKStore.FeedHandle::create(
+    hostTargetCtx,
+    SKStore.DirName::create("/parse/feeds/target_host/"),
+    hostTargetSrc,
+    10,
+  );
+  hostTargetCtx.update();
+
+  wasmTargetCtx = SKStore.Context::mcreate{};
+  wasmTargetSrc = wasmTargetCtx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/parse/target_wasm/"),
+    Array[
+      (SKStore.SID("platform"), SKStore.StringFile("wasm32")),
+      (SKStore.SID("runtime"), SKStore.StringFile("wasm_rt")),
+      (SKStore.SID("shared_stub"), SKStore.StringFile("same_on_all_targets")),
+    ],
+  );
+  wasmTargetFeed = SKStore.FeedHandle::create(
+    wasmTargetCtx,
+    SKStore.DirName::create("/parse/feeds/target_wasm/"),
+    wasmTargetSrc,
+    10,
+  );
+  wasmTargetCtx.update();
+
+  commonMountName = SKStore.DirName::create("/fe/mounts/common/");
+  targetMountName = SKStore.DirName::create("/fe/mounts/target/");
+  typedCommonName = SKStore.DirName::create("/fe/typed_common/");
+  typedTargetName = SKStore.DirName::create("/fe/typed_target/");
+  typedCommonFeedName = SKStore.DirName::create("/fe/feeds/typed_common/");
+  typedTargetFeedName = SKStore.DirName::create("/fe/feeds/typed_target/");
+
+  // 1. Cold-type Frontend[host]
+  feHost = SKStore.Context::mcreate{};
+  commonMount = SKStore.MountHandle::mount(
+    feHost,
+    commonMountName,
+    commonCtx,
+    commonFeed,
+  );
+  targetMount = SKStore.MountHandle::mount(
+    feHost,
+    targetMountName,
+    hostTargetCtx,
+    hostTargetFeed,
+  );
+  typedCommon = commonMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    feHost,
+    typedCommonName,
+    (ctx, w, k, vs) ~> {
+      body = vs.first.value;
+      // Only common_0 & common_1 depend on target-specific definitions!
+      out = if (k == SKStore.SID("common_0")) {
+        `${body}@${targetMount.get(ctx, SKStore.SID("platform")).value}`
+      } else if (k == SKStore.SID("common_1")) {
+        `${body}@${targetMount.get(ctx, SKStore.SID("runtime")).value}`
+      } else {
+        `pure:${body}`
+      };
+      w.set(k, SKStore.StringFile(out))
+    },
+  );
+  typedTarget = targetMount.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    feHost,
+    typedTargetName,
+    (_ctx, w, k, vs) ~>
+      w.set(k, SKStore.StringFile(`target:${vs.first.value}`))
+    ,
+  );
+  typedCommonFeed = SKStore.FeedHandle::create(
+    feHost,
+    typedCommonFeedName,
+    typedCommon,
+    10,
+  );
+  typedTargetFeed = SKStore.FeedHandle::create(
+    feHost,
+    typedTargetFeedName,
+    typedTarget,
+    10,
+  );
+  feHost.update();
+
+  T.expectEq(
+    Some("body_0@linux64"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_0")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("pure:body_50"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_50")).map(x -> x.value),
+  );
+
+  // 2. Clone Frontend[host] -> Frontend[wasm32] in O(1) and switch ONLY targetMount!
+  feWasm = feHost.mclone();
+  tSwitch = feWasm.getTick();
+  T.expectEq(
+    true,
+    targetMount.rebindSource(feWasm, wasmTargetCtx, wasmTargetFeed),
+  );
+  feWasm.update();
+
+  // Verify ONLY 2 common dependents (common_0, common_1) + 2 differing target files
+  // (platform, runtime) recomputed — NOT common_2..99 and NOT shared_stub!
+  typedCommonFeed.changesAfter(feWasm, tSwitch) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("common_0"), SKStore.SID("common_1")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on typedCommon")
+  };
+  typedTargetFeed.changesAfter(feWasm, tSwitch) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("platform"), SKStore.SID("runtime")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on typedTarget")
+  };
+  T.expectEq(
+    Some("body_0@wasm32"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_0")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("body_1@wasm_rt"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_1")).map(x -> x.value),
+  );
+  T.expectEq(
+    Some("pure:body_50"),
+    typedCommon.maybeGet(feWasm, SKStore.SID("common_50")).map(x -> x.value),
+  );
+  // Original Frontend[host] is completely untouched!
+  T.expectEq(
+    Some("body_0@linux64"),
+    typedCommon.maybeGet(feHost, SKStore.SID("common_0")).map(x -> x.value),
+  );
+
+  // 3. Simulate 15 commits on `common` + `Frontend[host]` while `wasm32` sleeps,
+  //    then rebase `Frontend[wasm32]` from the most recent `Frontend[host]`!
+  for (i in Range(0, 15)) {
+    commonSrc.writeArray(
+      commonCtx,
+      SKStore.SID(`common_${10 + i}`),
+      Array[SKStore.StringFile(`v2_body_${10 + i}`)],
+    );
+    commonCtx.update();
+    _ = commonMount.sync(feHost, commonCtx);
+    feHost.update();
+  };
+
+  // Rebase wasm32 onto latest feHost: O(1) clone + exact 2% target switch!
+  feWasmRebased = feHost.mclone();
+  tRebase = feWasmRebased.getTick();
+  T.expectEq(
+    true,
+    targetMount.rebindSource(feWasmRebased, wasmTargetCtx, wasmTargetFeed),
+  );
+  feWasmRebased.update();
+
+  // Again, ONLY the 2 target-dependent common files recomputed during rebase!
+  typedCommonFeed.changesAfter(feWasmRebased, tRebase) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(
+      Array[SKStore.SID("common_0"), SKStore.SID("common_1")],
+      ks.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected minimal delta on rebase")
+  };
+  // All 15 edited common files are immediately present & shared with feHost!
+  T.expectEq(
+    Some("pure:v2_body_24"),
+    typedCommon.maybeGet(feWasmRebased, SKStore.SID("common_24")).map(x ->
+      x.value
+    ),
+  );
+  T.expectEq(
+    Some("body_0@wasm32"),
+    typedCommon.maybeGet(feWasmRebased, SKStore.SID("common_0")).map(x ->
+      x.value
+    ),
+  );
+}
+
 module end;

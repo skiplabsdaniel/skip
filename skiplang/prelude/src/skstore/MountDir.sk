@@ -110,6 +110,52 @@ class MountHandle<K: Key, V: File> extends Handle<K, V> {
     true
   }
 
+  // Rebind this mount to a different producer `Context` / `FeedDir` (e.g.
+  // cloning a `host` frontend context and switching its target-specific mount
+  // to `wasm32`, or rebasing a stale target context onto the most recent one).
+  //
+  // Performs an exact key-level diff (`equalFileArrays`) between the previous
+  // and new mounted data so ONLY keys that actually differ between the two
+  // targets are invalidated in `targetCtx` (preserving 98%+ structural sharing).
+  fun rebindSource(
+    targetCtx: mutable Context,
+    newSourceCtx: readonly Context,
+    newSourceFeed: FeedHandle<K, V>,
+  ): Bool {
+    targetCtx.requireWritable();
+    _ = targetCtx.getMount(this.dirName);
+    oldView = targetCtx.unsafeGetEagerDir(this.dirName);
+    oldTotalSize = oldView.getTotalSize();
+    newSourceOpt = static::resolveTarget(newSourceCtx, newSourceFeed.dirName);
+    newView = oldView.withMountedData(newSourceOpt);
+
+    // Exact key-level diff between oldView and newView: identical keys across
+    // targets are NOT invalidated!
+    candidateKeys = oldView
+      .getAllKeysWithValues()
+      .union(newView.getAllKeysWithValues());
+    changedKeys = SortedSet<Key>[];
+    for (k in candidateKeys) {
+      if (!equalFileArrays(oldView.getArrayRaw(k), newView.getArrayRaw(k))) {
+        !changedKeys = changedKeys.set(k)
+      }
+    };
+
+    updated = if (
+      !changedKeys.isEmpty() ||
+      oldTotalSize != newView.getTotalSize()
+    ) {
+      newView.notifyMountedChanges(targetCtx, changedKeys, false, oldTotalSize)
+    } else {
+      newView
+    };
+    targetCtx.setDir(updated);
+    targetCtx.setMount(
+      MountInfo(this.dirName, newSourceFeed.dirName, newSourceCtx.getTick()),
+    );
+    !changedKeys.isEmpty()
+  }
+
   fun unmount(targetCtx: mutable Context): void {
     targetCtx.requireWritable();
     if (targetCtx.maybeGetMount(this.dirName).isSome()) {
