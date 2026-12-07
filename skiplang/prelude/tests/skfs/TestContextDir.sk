@@ -1,0 +1,186 @@
+/*****************************************************************************/
+/* Unit tests for ContextDir (parallel child contexts, mountFeed, mapFeeds). */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testContextDirParallelUpdatesMapFeedsAndTeardown(): void {
+  parentCtx = SKStore.Context::mcreate{};
+  tenants = SKStore.ContextDir::create(
+    parentCtx,
+    SKStore.DirName::create("/tenants/"),
+    SKStore.SID::keyType,
+  );
+
+  // Shared schema inside every child context:
+  //   /items/ -> mapReduce(sumReducer) -> /total/ -> FeedDir "/feeds/total/"
+  itemsName = SKStore.DirName::create("/items/");
+  totalName = SKStore.DirName::create("/total/");
+  totalFeedName = SKStore.DirName::create("/feeds/total/");
+  totalFeedHdl = SKStore.FeedHandle(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    totalFeedName,
+  );
+
+  // 1. Initialize 8 isolated tenant contexts in parallel across cores!
+  initUpdates = Array::fillBy(8, i -> {
+    tid = SKStore.SID(`tenant_${i}`);
+    baseVal = (i + 1) * 10;
+    (
+      tid,
+      (childCtx: mutable SKStore.Context) ~> {
+        items = childCtx.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          itemsName,
+          Array[
+            (SKStore.IID(0), SKStore.IntFile(baseVal)),
+            (SKStore.IID(1), SKStore.IntFile(baseVal + 1)),
+          ],
+        );
+        total = items.mapReduce(
+          SKStore.UnitID::keyType,
+          SKStore.IntFile::type,
+          childCtx,
+          totalName,
+          (_c, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+          SKStore.sumReducer(),
+        );
+        _ = SKStore.FeedHandle::create(childCtx, totalFeedName, total, 10);
+        childCtx.update();
+      },
+    )
+  });
+  tenants.updateKeysParallel(parentCtx, initUpdates);
+
+  // 2. Parent aggregates every tenant's `/feeds/total/` via `mapFeeds`!
+  tenantTotals = tenants.mapFeeds(
+    parentCtx,
+    SKStore.DirName::create("/parent/tenant_totals/"),
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    totalFeedName,
+    (_pctx, writer, tid, childSnap, _feedOpt) ~> {
+      totalFeedHdl.maybeGet(childSnap, SKStore.UnitID::singleton).each(v ->
+        writer.set(tid, v)
+      )
+    },
+  );
+  // Global grand sum in parent via mapReduce over `tenantTotals`!
+  grandTotal = tenantTotals.mapReduce(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    parentCtx,
+    SKStore.DirName::create("/parent/grand_total/"),
+    (_c, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.first),
+    SKStore.sumReducer(),
+  );
+  parentCtx.update();
+
+  // Tenant i has baseVal + (baseVal + 1) = 20*(i+1) + 1.
+  // Sum for i=0..7: 20*(1+..+8) + 8 = 20*36 + 8 = 728.
+  T.expectEq(8, tenants.size(parentCtx));
+  T.expectEq(
+    Some(SKStore.IntFile(21)),
+    tenantTotals.maybeGet(parentCtx, SKStore.SID("tenant_0")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(161)),
+    tenantTotals.maybeGet(parentCtx, SKStore.SID("tenant_7")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(728)),
+    grandTotal.maybeGet(parentCtx, SKStore.UnitID::singleton),
+  );
+
+  // 3. Zero-copy mount of tenant_3's feed directly into parentCtx!
+  mountT3 = tenants.mountFeed(
+    parentCtx,
+    SKStore.SID("tenant_3"),
+    totalFeedHdl,
+    SKStore.DirName::create("/parent/mount_t3/"),
+  );
+  parentCtx.update();
+  // tenant_3 = 20*4 + 1 = 81
+  T.expectEq(
+    Some(SKStore.IntFile(81)),
+    mountT3.maybeGet(parentCtx, SKStore.UnitID::singleton),
+  );
+
+  // 4. Update ONLY tenant_2 and tenant_3 in parallel (+100 each).
+  deltaUpdates = Array[
+    (
+      SKStore.SID("tenant_2"),
+      (childCtx: mutable SKStore.Context) ~> {
+        itemsHdl = SKStore.EHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          itemsName,
+        );
+        itemsHdl.writeArray(
+          childCtx,
+          SKStore.IID(2),
+          Array[SKStore.IntFile(100)],
+        );
+        childCtx.update();
+      },
+    ),
+    (
+      SKStore.SID("tenant_3"),
+      (childCtx: mutable SKStore.Context) ~> {
+        itemsHdl = SKStore.EHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          itemsName,
+        );
+        itemsHdl.writeArray(
+          childCtx,
+          SKStore.IID(2),
+          Array[SKStore.IntFile(100)],
+        );
+        childCtx.update();
+      },
+    ),
+  ];
+  tenants.updateKeysParallel(parentCtx, deltaUpdates);
+  T.expectEq(
+    true,
+    tenants.syncMountFeed(parentCtx, SKStore.SID("tenant_3"), mountT3),
+  );
+  parentCtx.update();
+
+  T.expectEq(
+    Some(SKStore.IntFile(161)),
+    tenantTotals.maybeGet(parentCtx, SKStore.SID("tenant_2")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(181)),
+    tenantTotals.maybeGet(parentCtx, SKStore.SID("tenant_3")),
+  );
+  T.expectEq(
+    Some(SKStore.IntFile(181)),
+    mountT3.maybeGet(parentCtx, SKStore.UnitID::singleton),
+  );
+  // 728 + 200 = 928
+  T.expectEq(
+    Some(SKStore.IntFile(928)),
+    grandTotal.maybeGet(parentCtx, SKStore.UnitID::singleton),
+  );
+
+  // 5. O(1) teardown of tenant_7: automatically removed from parent outputs!
+  tenants.remove(parentCtx, SKStore.SID("tenant_7"));
+  parentCtx.update();
+  T.expectEq(7, tenants.size(parentCtx));
+  T.expectEq(None(), tenantTotals.maybeGet(parentCtx, SKStore.SID("tenant_7")));
+  // 928 - 161 = 767
+  T.expectEq(
+    Some(SKStore.IntFile(767)),
+    grandTotal.maybeGet(parentCtx, SKStore.UnitID::singleton),
+  );
+}
+
+module end;

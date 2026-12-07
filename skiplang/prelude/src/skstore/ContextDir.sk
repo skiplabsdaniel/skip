@@ -1,0 +1,190 @@
+/*****************************************************************************/
+/* ContextDir: first-class reactive directory of isolated child Contexts. */
+/*****************************************************************************/
+
+module SKStore;
+
+class ContextFile(context: Context) extends File
+
+private class ContextDirParallelJob(
+  items: Array<(Key, Context, mutable Context ~> void)>,
+) extends ParallelMapJob {
+  fun evaluate(index: Int): ParallelOutcome {
+    try {
+      (k, childSnap, fn) = this.items[index];
+      mchild = childSnap.mclone();
+      fn(mchild);
+      committed = mchild.clone();
+      ParallelOutcome(
+        Some(
+          ParallelRowResult(
+            SortedMap[k => Array[ContextFile(committed)]],
+            SortedSet[],
+          ),
+        ),
+        None(),
+      )
+    } catch {
+    | exn -> ParallelOutcome(None(), Some(exn))
+    }
+  }
+}
+
+// A directory inside a parent `Context` mapping each key `K` to an isolated
+// child `Context` (e.g. one package in `skc`, one tenant in `SKDB`, or one
+// document/window in `skui`).
+//
+// Each child context owns its own `Tick`, `Deps`, `TimeStack`, and thread-local
+// heap, enabling:
+// - native key-level parallelism across child contexts (`updateKeysParallel`),
+// - zero-copy `MountHandle` observation of any child's `FeedDir` (`mountFeed`),
+// - O(|changedChildren|) parent aggregation via `mapFeeds`,
+// - O(1) teardown of an entire child context via `remove(parentCtx, key)`.
+class ContextDir<K: Key>(handle: EHandle<K, ContextFile>) {
+  static fun create(
+    parentCtx: mutable Context,
+    dirName: DirName,
+    keyType: Key ~> K,
+  ): ContextDir<K> {
+    handle = parentCtx.mkdir(keyType, ContextFile::type, dirName, Array[]);
+    ContextDir(handle)
+  }
+
+  fun dirName(): DirName {
+    this.handle.dirName
+  }
+
+  fun set(parentCtx: mutable Context, key: K, childCtx: Context): void {
+    this.handle.writeArray(parentCtx, key, Array[ContextFile(childCtx)])
+  }
+
+  fun maybeGet(parentCtx: mutable Context, key: K): ?Context {
+    this.handle.maybeGet(parentCtx, key).map(cf -> cf.context)
+  }
+
+  fun get(parentCtx: mutable Context, key: K): Context {
+    this.handle.get(parentCtx, key).context
+  }
+
+  fun unsafeMaybeGet(parentCtx: readonly Context, key: K): ?Context {
+    this.handle.unsafeMaybeGet(parentCtx, key).map(cf -> cf.context)
+  }
+
+  // O(1) teardown of an entire child context (automatically invalidates any
+  // parent `mapFeeds` / readers observing `key`).
+  fun remove(parentCtx: mutable Context, key: K): void {
+    this.handle.writeArray(parentCtx, key, Array[])
+  }
+
+  fun size(parentCtx: mutable Context): Int {
+    this.handle.size(parentCtx)
+  }
+
+  fun updateKey<T>(
+    parentCtx: mutable Context,
+    key: K,
+    f: mutable Context -> T,
+  ): T {
+    childSnap = this.unsafeMaybeGet(parentCtx, key).default(Context::create{});
+    mchild = childSnap.mclone();
+    res = f(mchild);
+    this.set(parentCtx, key, mchild.clone());
+    res
+  }
+
+  // Update multiple child contexts in parallel across CPU cores
+  // (`SKIP_skstore_parallel_map` on native, serial on Wasm32). Each child runs
+  // in complete isolation on its own mutable clone and worker arena, then the
+  // resulting frozen snapshots are committed back into `parentCtx`.
+  fun updateKeysParallel(
+    parentCtx: mutable Context,
+    updates: Array<(K, mutable Context ~> void)>,
+    workers: Int = 0,
+  ): void {
+    if (updates.isEmpty()) return void;
+    if (updates.size() == 1) {
+      (k, fn) = updates[0];
+      this.updateKey(parentCtx, k, fn);
+      return void
+    };
+    items = updates.map(u -> {
+      (k, fn) = u;
+      childSnap = this.unsafeMaybeGet(parentCtx, k).default(Context::create{});
+      ((k : Key), childSnap, fn)
+    });
+    outcomes = parallelMapRun(
+      ContextDirParallelJob(items),
+      items.size(),
+      workers,
+      false,
+    );
+    for ((i, u) in updates.items()) {
+      outcome = outcomes[i];
+      outcome.exception.each(exn -> throw exn);
+      outcome.result.each(res -> {
+        res.writes.maybeGet(u.i0).each(files -> {
+          if (!files.isEmpty()) {
+            this.set(parentCtx, u.i0, ContextFile::type(files[0]).context)
+          }
+        })
+      })
+    }
+  }
+
+  // Zero-copy mount of a `FeedDir` exposed by child `key` into `parentCtx`.
+  fun mountFeed<FK: Key, FV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    feed: FeedHandle<FK, FV>,
+    mountName: DirName,
+  ): MountHandle<FK, FV> {
+    childSnap = this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> invariant_violation(`Child context '${key}' does not exist`)
+    | Some(c) -> c
+    };
+    MountHandle::mount(parentCtx, mountName, childSnap, feed)
+  }
+
+  // Incrementally synchronize a previously mounted child feed against the
+  // child's latest snapshot in `this`.
+  fun syncMountFeed<FK: Key, FV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    mount: MountHandle<FK, FV>,
+  ): Bool {
+    this.unsafeMaybeGet(parentCtx, key) match {
+    | None() ->
+      mount.unmount(parentCtx);
+      true
+    | Some(childSnap) -> mount.sync(parentCtx, childSnap)
+    }
+  }
+
+  // Reactive parent aggregation over a `FeedDir` exposed by each child context.
+  // Invoked ONLY for child keys whose snapshot changed (`O(|changedChildren|)`),
+  // with zero-copy read access to the child's frozen `Context` and its
+  // `FeedDir` (`feedName`). Removing a child context automatically removes its
+  // emitted entries from `outDirName`.
+  fun mapFeeds<K2: Key, V2: File>(
+    parentCtx: mutable Context,
+    outDirName: DirName,
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    feedName: DirName,
+    f: (mutable Context, mutable TWriter<K2, V2>, K, Context, ?FeedDir) ~> void,
+  ): EHandle<K2, V2> {
+    this.handle.map(
+      typeOutputKey,
+      typeOutput,
+      parentCtx,
+      outDirName,
+      (ctx, writer, childKey, values) ~> {
+        childSnap = values.first.context;
+        feedOpt = childSnap.maybeGetFeedDir(feedName);
+        f(ctx, writer, childKey, childSnap, feedOpt)
+      },
+    )
+  }
+}
+
+module end;
