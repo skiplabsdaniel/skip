@@ -47,7 +47,7 @@ int main(void) {
   free(ptrs56);
   assert(ginfo->total_palloc_size == 0);
   assert(ginfo->pool.free_seg_count >= 50);
-  assert(ginfo->pool.punched_bytes >= 50 * (SK_SEG_SIZE - SK_OS_PAGE_SIZE));
+  assert(ginfo->pool.punched_bytes >= 50 * (SK_SEG_SIZE - sk_os_page_size()));
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
     assert(ginfo->pool.partial[s] == NULL);
   }
@@ -63,10 +63,13 @@ int main(void) {
     memset(ptrs4k[i], 0x3c, 4096);
   }
   // Head must NOT have bumped at all — 100% cross-class segment reuse!
+  // Reused segments must also decrement pool.punched_bytes.
   assert(ginfo->head == head_after_56);
   assert(ginfo->total_palloc_size == n4k * 4096);
+  assert(ginfo->pool.punched_bytes < (uint64_t)(ginfo->head - (char*)ginfo));
 
-  // Free half, re-allocate, then free all (tests full -> partial -> full -> empty).
+  // Free half, re-allocate, then free all (tests full -> partial -> full ->
+  // empty).
   for (size_t i = 0; i < n4k; i += 2) {
     sk_pfree_size(ptrs4k[i], 4096);
   }
@@ -81,7 +84,8 @@ int main(void) {
   free(ptrs4k);
   assert(ginfo->total_palloc_size == 0);
 
-  // 3. Large extents (> 16 KiB): 64 KiB reuses free_segs; 512 KiB uses large_free.
+  // 3. Large extents (> 16 KiB): 64 KiB reuses free_segs; 512 KiB uses
+  // large_free.
   void* l64 = sk_palloc(64 * 1024);
   assert(ginfo->head == head_after_56);
   memset(l64, 0xaa, 64 * 1024);

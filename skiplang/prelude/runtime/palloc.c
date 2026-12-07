@@ -931,11 +931,16 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
                                  -1, 0);
   } else {
     char* bpath = sk_blobs_path(fileName);
-    bfd = open(bpath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    bfd = open(bpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     free(bpath);
     if (bfd == -1) {
       perror("ERROR: could not create persistent blobs mapping");
       exit(ERROR_FILE_IO);
+    }
+    if (sk_flock(bfd, LOCK_EX | LOCK_NB) != 0) {
+      perror("ERROR: persistent blobs mapping is already in use");
+      close(bfd);
+      exit(ERROR_LOCKING);
     }
     if (ftruncate(bfd, (off_t)initial + 1) != 0) {
       perror("ERROR: could not size persistent blobs mapping");
@@ -943,6 +948,10 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
     }
     bmap = (blob_mapping_t*)mmap(BLOBS_BOTTOM_ADDR, icapacity, prot,
                                  MAP_SHARED | MAP_FIXED, bfd, 0);
+    if (bmap != MAP_FAILED && sk_flock(bfd, LOCK_SH) != 0) {
+      perror("ERROR: could not share persistent blobs lock");
+      exit(ERROR_LOCKING);
+    }
   }
   if (bmap == MAP_FAILED) {
     perror("ERROR (BLOBS MAP FAILED)");
@@ -985,6 +994,12 @@ static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
             bpath, fileName);
     free(bpath);
     exit(ERROR_MAPPING_VERSION);
+  }
+  if (sk_flock(bfd, LOCK_SH) != 0) {
+    perror("ERROR: could not lock persistent blobs file");
+    free(bpath);
+    close(bfd);
+    exit(ERROR_LOCKING);
   }
   blob_mapping_t bmeta;
   ssize_t bytes = read(bfd, &bmeta, sizeof(bmeta));
@@ -1047,6 +1062,15 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
     mapping = mmap(NULL, initial, prot,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   } else {
+    size_t max_file_cap =
+        (size_t)((uintptr_t)BLOBS_BOTTOM_ADDR - (uintptr_t)BOTTOM_ADDR);
+    if (icapacity > max_file_cap) {
+      fprintf(stderr,
+              "Error: requested persistent capacity (%zu) exceeds maximum "
+              "non-overlapping range (%zu)\n",
+              icapacity, max_file_cap);
+      exit(ERROR_MAPPING_MEMORY);
+    }
     sk_mapping_identity(&identity);
     fd = open(fileName, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd == -1) {
@@ -1093,6 +1117,9 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   char* persistent_fileName = mapping->persistent_fileName;
 
   char* head = persistent_fileName + fileName_length;
+  // Align head to SK_SEG_SIZE (64 KiB) BEFORE bounds-checking against `end`,
+  // so every segment header is found by masking low 16 bits and head <= end.
+  head = (char*)(((uintptr_t)head + SK_SEG_MASK) & ~SK_SEG_MASK);
   char* end = (char*)mapping + initial;
 
   if (head >= end) {
@@ -1108,10 +1135,6 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
 
   memset(&ginfo->pool, 0, sizeof(ginfo->pool));
   ginfo->total_palloc_size = 0;
-
-  // Align head to SK_SEG_SIZE (64 KiB) so every segment header is found by
-  // masking the low 16 bits of any chunk pointer.
-  head = (char*)(((uintptr_t)head + SK_SEG_MASK) & ~SK_SEG_MASK);
 
   ginfo->head = head;
   ginfo->end = end;
@@ -1226,11 +1249,14 @@ void sk_load_mapping(char* fileName) {
 int obstack_intervals_contains(void*);
 
 static int sk_is_blob_ptr(void* ptr) {
-  return binfo != NULL && (char*)binfo <= (char*)ptr && (char*)ptr < binfo->end;
+  uintptr_t p = (uintptr_t)ptr;
+  return binfo != NULL && (uintptr_t)binfo <= p && p < (uintptr_t)binfo->end;
 }
 
 int sk_is_static(void* ptr) {
-  int in_graph = ((char*)ginfo <= (char*)ptr && (char*)ptr < ginfo->end);
+  uintptr_t p = (uintptr_t)ptr;
+  int in_graph =
+      (ginfo != NULL && (uintptr_t)ginfo <= p && p < (uintptr_t)ginfo->end);
   return !(in_graph || sk_is_blob_ptr(ptr));
 }
 
@@ -1238,23 +1264,53 @@ int sk_is_static(void* ptr) {
 /* Homogeneous 64 KiB segment allocator with OS page reclamation. */
 /*****************************************************************************/
 
-static void sk_reclaim_tail_pages(void* base_addr, int fd, void* extent,
-                                  size_t bytes) {
-  if (bytes <= SK_OS_PAGE_SIZE) return;
-  char* tail = (char*)extent + SK_OS_PAGE_SIZE;
-  size_t tail_len = bytes - SK_OS_PAGE_SIZE;
-  (void)madvise(tail, tail_len, MADV_DONTNEED);
+static size_t sk_os_page_size(void) {
+  static size_t cached = 0;
+  if (cached == 0) {
+    long ps = sysconf(_SC_PAGESIZE);
+    cached = (ps > (long)SK_OS_PAGE_SIZE) ? (size_t)ps : SK_OS_PAGE_SIZE;
+  }
+  return cached;
+}
+
+static size_t sk_reclaim_tail_pages(void* base_addr, int fd, void* extent,
+                                    size_t bytes) {
+  size_t os_page = sk_os_page_size();
+  if (bytes <= os_page) return 0;
+  char* tail = (char*)extent + os_page;
+  size_t tail_len = bytes - os_page;
+  int reclaimed = 0;
+#ifdef __APPLE__
+  if (fd < 0) {
+    if (madvise(tail, tail_len, MADV_FREE) == 0) reclaimed = 1;
+  } else {
+    if (madvise(tail, tail_len, MADV_DONTNEED) == 0) reclaimed = 1;
+  }
+#else
+  if (madvise(tail, tail_len, MADV_DONTNEED) == 0) reclaimed = 1;
+#endif
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && \
     defined(SYS_fallocate)
   if (fd >= 0 && base_addr != NULL) {
     off_t off = (off_t)(tail - (char*)base_addr);
-    (void)syscall(SYS_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                  off, (off_t)tail_len);
+    if (syscall(SYS_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                off, (off_t)tail_len) == 0) {
+      reclaimed = 1;
+    }
   }
 #else
   (void)base_addr;
   (void)fd;
 #endif
+  return reclaimed ? tail_len : 0;
+}
+
+static void sk_pool_unpunch_bytes(sk_pool_t* pool, size_t extent_bytes) {
+  size_t os_page = sk_os_page_size();
+  if (extent_bytes <= os_page) return;
+  uint64_t tail = (uint64_t)(extent_bytes - os_page);
+  pool->punched_bytes =
+      pool->punched_bytes > tail ? (pool->punched_bytes - tail) : 0;
 }
 
 static void sk_partial_push(sk_pool_t* pool, slot_t slot, sk_seg_t* seg) {
@@ -1284,8 +1340,9 @@ static void sk_partial_unlink(sk_pool_t* pool, slot_t slot, sk_seg_t* seg) {
 static void* sk_pool_bump_segs(char** head_ptr, char** end_ptr,
                                int (*grow_fn)(size_t), size_t bytes,
                                const char* oom_msg) {
-  if (*head_ptr + bytes >= *end_ptr) {
-    if (!grow_fn(bytes) || *head_ptr + bytes >= *end_ptr) {
+  if (*head_ptr >= *end_ptr || bytes >= (size_t)(*end_ptr - *head_ptr)) {
+    if (!grow_fn(bytes) || *head_ptr >= *end_ptr ||
+        bytes >= (size_t)(*end_ptr - *head_ptr)) {
       fprintf(stderr, "%s", oom_msg);
       exit(ERROR_OUT_OF_MEMORY);
     }
@@ -1324,6 +1381,7 @@ static void* sk_pool_alloc(sk_pool_t* pool, char** head_ptr, char** end_ptr,
       seg = pool->free_segs;
       pool->free_segs = seg->next;
       pool->free_seg_count--;
+      sk_pool_unpunch_bytes(pool, SK_SEG_SIZE);
     } else {
       seg = (sk_seg_t*)sk_pool_bump_segs(head_ptr, end_ptr, grow_fn,
                                          SK_SEG_SIZE, oom_msg);
@@ -1348,6 +1406,7 @@ static void* sk_pool_alloc(sk_pool_t* pool, char** head_ptr, char** end_ptr,
     sk_seg_t* seg = pool->free_segs;
     pool->free_segs = seg->next;
     pool->free_seg_count--;
+    sk_pool_unpunch_bytes(pool, SK_SEG_SIZE);
     return seg;
   }
   void** lptr = pool->large_free[slot];
@@ -1355,6 +1414,7 @@ static void* sk_pool_alloc(sk_pool_t* pool, char** head_ptr, char** end_ptr,
     pool->large_free[slot] = *lptr;
     pool->large_free_count--;
     pool->large_free_bytes -= ext_bytes;
+    sk_pool_unpunch_bytes(pool, ext_bytes);
     return lptr;
   }
   return sk_pool_bump_segs(head_ptr, end_ptr, grow_fn, ext_bytes, oom_msg);
@@ -1374,8 +1434,8 @@ static void sk_pool_free(sk_pool_t* pool, void* base_addr, int fd, void* chunk,
     seg->live_count--;
     if (seg->live_count == 0) {
       sk_partial_unlink(pool, slot, seg);
-      sk_reclaim_tail_pages(base_addr, fd, seg, SK_SEG_SIZE);
-      pool->punched_bytes += SK_SEG_SIZE - SK_OS_PAGE_SIZE;
+      pool->punched_bytes +=
+          sk_reclaim_tail_pages(base_addr, fd, seg, SK_SEG_SIZE);
       seg->next = pool->free_segs;
       seg->prev = NULL;
       pool->free_segs = seg;
@@ -1387,8 +1447,7 @@ static void sk_pool_free(sk_pool_t* pool, void* base_addr, int fd, void* chunk,
   }
 
   size_t ext_bytes = (chunk_sz + SK_SEG_MASK) & ~SK_SEG_MASK;
-  sk_reclaim_tail_pages(base_addr, fd, chunk, ext_bytes);
-  pool->punched_bytes += ext_bytes - SK_OS_PAGE_SIZE;
+  pool->punched_bytes += sk_reclaim_tail_pages(base_addr, fd, chunk, ext_bytes);
   if (ext_bytes == SK_SEG_SIZE) {
     sk_seg_t* seg = (sk_seg_t*)chunk;
     seg->next = pool->free_segs;

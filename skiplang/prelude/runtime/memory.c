@@ -58,9 +58,13 @@ static void sk32_partial_push(sk32_seg_t** table, slot_t slot,
   sk32_seg_t* head = table[slot];
   seg->prev = NULL;
   seg->next = head;
-  if (head != NULL) head->prev = seg;
+  if (head != NULL) {
+    head->prev = seg;
+    sk_persistent_write((char*)&head->prev, sizeof(head->prev));
+  }
   table[slot] = seg;
   seg->in_partial = 1;
+  sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
 }
 
 static void sk32_partial_unlink(sk32_seg_t** table, slot_t slot,
@@ -68,15 +72,18 @@ static void sk32_partial_unlink(sk32_seg_t** table, slot_t slot,
   if (!seg->in_partial) return;
   if (seg->prev != NULL) {
     seg->prev->next = seg->next;
+    sk_persistent_write((char*)&seg->prev->next, sizeof(seg->prev->next));
   } else {
     table[slot] = seg->next;
   }
   if (seg->next != NULL) {
     seg->next->prev = seg->prev;
+    sk_persistent_write((char*)&seg->next->prev, sizeof(seg->next->prev));
   }
   seg->prev = NULL;
   seg->next = NULL;
   seg->in_partial = 0;
+  sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
 }
 #endif
 
@@ -108,6 +115,7 @@ void sk_memory_check_init_over() {
 
 #ifdef SKIP32
 extern unsigned char __heap_base;
+extern unsigned char* heap_end;
 
 unsigned char* bump_pointer = &__heap_base;
 unsigned long total_size = 0;
@@ -115,7 +123,14 @@ unsigned char* decr_heap_end(size_t size);
 
 static void* sk32_bump_segs(size_t bytes) {
   uintptr_t cur = (uintptr_t)bump_pointer;
+  if (cur > UINTPTR_MAX - SK32_SEG_MASK) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   uintptr_t aligned = (cur + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+  if (bytes > UINTPTR_MAX - aligned ||
+      (heap_end != NULL && aligned + bytes > (uintptr_t)heap_end)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   bump_pointer = (unsigned char*)(aligned + bytes);
   return (void*)aligned;
 }
@@ -123,7 +138,6 @@ static void* sk32_bump_segs(size_t bytes) {
 static void* sk32_alloc_pool(size_t size, int is_noscan) {
   slot_t slot = sk_slot_of_size(size);
   size_t chunk_sz = sk_size_of_slot(slot);
-  total_size += chunk_sz;
 
   if (chunk_sz <= SK32_SEG_SMALL_MAX) {
     sk32_seg_t** table = is_noscan ? sk32_noscan_partial : sk32_graph_partial;
@@ -138,9 +152,11 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
         seg->bump_off += (uint32_t)chunk_sz;
       }
       seg->live_count++;
+      sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
       if (seg->free_list == NULL && seg->bump_off + chunk_sz > SK32_SEG_SIZE) {
         sk32_partial_unlink(table, slot, seg);
       }
+      total_size += chunk_sz;
       return ptr;
     }
 
@@ -159,9 +175,11 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
     seg->free_list = NULL;
     seg->prev = NULL;
     seg->next = NULL;
+    sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
     if (seg->bump_off + chunk_sz <= SK32_SEG_SIZE) {
       sk32_partial_push(table, slot, seg);
     }
+    total_size += chunk_sz;
     return (char*)seg + SK32_SEG_HDR_SIZE;
   }
 
@@ -170,14 +188,18 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
     sk32_seg_t* seg = sk32_free_segs;
     sk32_free_segs = seg->next;
     sk32_free_seg_count--;
+    total_size += chunk_sz;
     return seg;
   }
   void** lptr = sk32_large_free[slot];
   if (lptr != NULL) {
     sk32_large_free[slot] = *lptr;
+    total_size += chunk_sz;
     return lptr;
   }
-  return sk32_bump_segs(ext_bytes);
+  void* res = sk32_bump_segs(ext_bytes);
+  total_size += chunk_sz;
+  return res;
 }
 
 void* sk_malloc(size_t size) {
@@ -195,16 +217,20 @@ void sk_free_size(void* ptr, size_t size) {
         seg->is_noscan ? sk32_noscan_partial : sk32_graph_partial;
     int was_full = !seg->in_partial;
     *(void**)ptr = seg->free_list;
+    sk_persistent_write((char*)ptr, sizeof(void*));
     seg->free_list = ptr;
     seg->live_count--;
     if (seg->live_count == 0) {
       sk32_partial_unlink(table, slot, seg);
       seg->next = sk32_free_segs;
       seg->prev = NULL;
+      sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
       sk32_free_segs = seg;
       sk32_free_seg_count++;
     } else if (was_full) {
       sk32_partial_push(table, slot, seg);
+    } else {
+      sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
     }
     return;
   }
@@ -214,10 +240,12 @@ void sk_free_size(void* ptr, size_t size) {
     sk32_seg_t* seg = (sk32_seg_t*)ptr;
     seg->next = sk32_free_segs;
     seg->prev = NULL;
+    sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
     sk32_free_segs = seg;
     sk32_free_seg_count++;
   } else {
     *(void**)ptr = sk32_large_free[slot];
+    sk_persistent_write((char*)ptr, sizeof(void*));
     sk32_large_free[slot] = ptr;
   }
 }
