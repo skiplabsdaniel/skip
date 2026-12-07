@@ -433,13 +433,6 @@ base class MInfo {
 /* The class used for subscriptions. */
 /*****************************************************************************/
 
-// Untracked because it writes the notification file: the write IS the
-// notification, so two identical calls must not be merged into one.
-@allow_tracked_call
-@cpp_extern("SKIP_notify")
-@no_alloc
-untracked native fun unixNotify(String, Int32): Int32;
-
 /*****************************************************************************/
 /* The map containing the new data. */
 /*****************************************************************************/
@@ -893,55 +886,6 @@ base class EagerDir protected {
     });
 
     this
-  }
-
-  protected fun writeDiff(
-    isReset: Bool,
-    changes: mutable Iterator<Key>,
-    writer: mutable Debug.BufferedWriter,
-    entity: String, // the name that this dir goes under during replication
-    format: OutputFormat,
-    filter: (Key -> Bool),
-    destinationTime: ?Tick,
-    checkpointInterval: Int = Int::max,
-  ): Bool {
-    if (isReset) {
-      theirTime = destinationTime match {
-      | None() -> ""
-      | Some(t) -> ` ${t.value}`
-      };
-      writer.write(`^${entity}${theirTime}\n`);
-      writer.write("!rebuild\n");
-      return true
-    };
-
-    changesWritten = 0;
-
-    for (key in changes) {
-      if (!filter(key)) continue;
-      if (changesWritten % checkpointInterval == 0) {
-        // output a header for the dir
-        theirTime = destinationTime match {
-        | None() -> ""
-        | Some(t) -> ` ${t.value}`
-        };
-        writer.write(`^${entity}${theirTime}\n`)
-      };
-      values = this.getArrayRaw(key);
-      if (values.size() == 0) {
-        writer.write(key.toKVStringRemove(format))
-      } else {
-        key.writeKVString(writer.write, format, values);
-      };
-      !changesWritten = changesWritten + 1;
-      if (changesWritten % checkpointInterval == 0) {
-        writer.write(":0\n");
-        writer.flush();
-        flushStdout();
-      };
-    };
-
-    changesWritten > 0
   }
 
   protected fun purgeOld(): FixedSourceMap {
@@ -2548,34 +2492,6 @@ base class EagerDir protected {
 
   fun unsafeRemove(context: mutable Context, baseName: Key): void {
     this.unsafeWriteArray(context, baseName, Array[]);
-  }
-
-  fun notifySubUpdates(
-    context: readonly Context,
-    startOpt: ?Tick,
-    writer: mutable Debug.BufferedWriter,
-    entity: String,
-    format: OutputFormat,
-    filter: (Key -> Bool),
-    destinationTime: ?Tick,
-  ): Bool {
-    (shouldRebuild, changes) = startOpt match {
-    | Some(start) ->
-      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, start);
-      (shouldRebuild, changes.iterator())
-    | None() ->
-      (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
-    };
-    producedOutput = this.writeDiff(
-      shouldRebuild,
-      changes,
-      writer,
-      entity,
-      format,
-      filter,
-      destinationTime,
-    );
-    producedOutput
   }
 
   fun import{
