@@ -443,4 +443,133 @@ fun testElf64TlsCppExceptionsComdatAndBuildId(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testElf64LibSearchDashLSharedSonameLinkerScriptAndRunpath(): void {
+  // 1. Unit-test GNU ld script parsing (`GROUP`, `INPUT`, `AS_NEEDED`, block comments).
+  script =
+    "/* GNU ld script */\n" +
+    "OUTPUT_FORMAT(elf64-littleaarch64)\n" +
+    "GROUP ( /lib/aarch64-linux-gnu/libc.so.6 /usr/lib/aarch64-linux-gnu/libc_nonshared.a AS_NEEDED ( /lib/ld-linux-aarch64.so.1 ) )\n";
+  T.expectEq(
+    Array[
+      "/lib/aarch64-linux-gnu/libc.so.6",
+      "/usr/lib/aarch64-linux-gnu/libc_nonshared.a",
+      "/lib/ld-linux-aarch64.so.1",
+    ],
+    Skld.parseLinkerScriptEntries(script),
+  );
+
+  // 2. End-to-end `-L` resolution of a custom `.a` + custom `.so` (with `DT_SONAME`)
+  //    + `DT_RUNPATH` + system `-lc` linker script!
+  tmpDir = `/tmp/opencode/skld-libsearch-${Time.time_ns()}`;
+  libDir = `${tmpDir}/libs`;
+  _ = runCmd(Array["mkdir", "-p", libDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/static_add.c`,
+    "int static_add(int a, int b) { return a + b; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dyn_mul.c`,
+    "int dyn_mul(int a, int b) { return a * b; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int static_add(int, int);\n" +
+      "extern int dyn_mul(int, int);\n" +
+      "int main() {\n" +
+      "  printf(\"res=%d\\n\", dyn_mul(static_add(3, 4), 6));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fno-pie",
+      "-fno-PIC",
+      "-c",
+      `${tmpDir}/static_add.c`,
+      "-o",
+      `${tmpDir}/static_add.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${libDir}/libmymath.a`, `${tmpDir}/static_add.o`],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-shared",
+      "-fPIC",
+      "-O2",
+      "-Wl,-soname,libmydyn.so.1",
+      `${tmpDir}/dyn_mul.c`,
+      "-o",
+      `${libDir}/libmydyn.so.1`,
+    ],
+  );
+  _ = runCmd(Array["ln", "-sf", "libmydyn.so.1", `${libDir}/libmydyn.so`]);
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fno-pie",
+      "-fno-PIC",
+      "-c",
+      `${tmpDir}/main.c`,
+      "-o",
+      `${tmpDir}/main.o`,
+    ],
+  );
+
+  // Resolve via `resolveElfLibrary` (`-L<libDir>`, `-lmydyn`, `-lmymath`, `-lc`)!
+  searchDirs = Array[libDir].concat(Skld.defaultElfSearchDirs());
+  resolved = mutable Vector<Skld.ResolvedInput>[];
+  visited = mutable UnorderedSet<String>[];
+  Skld.resolveElfLibrary("mydyn", searchDirs, false, false, visited, resolved);
+  Skld.resolveElfLibrary("mymath", searchDirs, false, false, visited, resolved);
+  Skld.resolveElfLibrary("c", searchDirs, false, false, visited, resolved);
+
+  context = SKStore.Context::mcreate{};
+  linker = Skld.ElfLinker::create(context);
+  linker.putObject(
+    context,
+    "crt1.o",
+    Skld.readFileBytes("/usr/lib/aarch64-linux-gnu/crt1.o"),
+  );
+  linker.putObject(context, "main.o", Skld.readFileBytes(`${tmpDir}/main.o`));
+  needed = mutable Vector<String>[];
+  for (item in resolved) {
+    item match {
+    | Skld.ResolvedObject(p) ->
+      linker.putObject(context, p, Skld.readFileBytes(p))
+    | Skld.ResolvedArchive(p, w) -> linker.putArchiveFile(context, p, w)
+    | Skld.ResolvedShared(sn) -> needed.push(sn)
+    }
+  };
+  T.expectTrue(needed.contains("libmydyn.so.1"));
+  T.expectTrue(needed.contains("libc.so.6"));
+
+  elfBytes = linker.link(
+    context,
+    Skld.ElfLinkConfig{
+      entry => "_start",
+      neededLibs => needed.toArray(),
+      runpath => Some(libDir),
+      gcSections => true,
+    },
+  );
+  Skld.writeFileBytes(`${tmpDir}/app`, elfBytes);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/app`]);
+
+  // Execute WITHOUT LD_LIBRARY_PATH — proves `DT_RUNPATH` + `DT_SONAME` work end-to-end!
+  out = runCmd(Array[`${tmpDir}/app`]);
+  T.expectEq("res=42", out);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;

@@ -29,6 +29,8 @@ class ElfLinkConfig{
   // with `DF_BIND_NOW` + `R_*_GLOB_DAT`.
   neededLibs: Array<String> = Array[],
   interpreter: ?String = None(),
+  // Optional colon-separated runtime library search path (`DT_RUNPATH`).
+  runpath: ?String = None(),
 }
 
 // Sentinel in `ElfRelocPlanFile.relocSymAddrs` indicating a dynamic ABS64
@@ -850,13 +852,25 @@ class ElfLinker(
     dynstrW = mutable BinWriter();
     dynstrW.writeU8(0); // offset 0 = ""
     neededNameOffs = mutable Vector<Int>[];
+    seenNeeded = mutable UnorderedSet<String>[];
+    runpathNameOff: ?Int = None();
     dynSymNameOffs = mutable Vector<Int>[];
     if (isDynamic) {
       for (lib in config.neededLibs) {
-        neededNameOffs.push(dynstrW.size());
-        for (b in lib.utf8()) dynstrW.writeU8(b.toInt());
-        dynstrW.writeU8(0)
+        if (!seenNeeded.contains(lib)) {
+          seenNeeded.insert(lib);
+          neededNameOffs.push(dynstrW.size());
+          for (b in lib.utf8()) dynstrW.writeU8(b.toInt());
+          dynstrW.writeU8(0)
+        }
       };
+      config.runpath.each(rp -> {
+        if (!rp.isEmpty()) {
+          !runpathNameOff = Some(dynstrW.size());
+          for (b in rp.utf8()) dynstrW.writeU8(b.toInt());
+          dynstrW.writeU8(0)
+        }
+      });
       for (nm in dynSymNames) {
         dynSymNameOffs.push(dynstrW.size());
         for (b in nm.utf8()) dynstrW.writeU8(b.toInt());
@@ -1654,6 +1668,7 @@ class ElfLinker(
         dw.writeU64LE(val)
       };
       for (nOff in neededNameOffs) writeDyn(1, nOff);
+      runpathNameOff.each(rpOff -> writeDyn(29, rpOff)); // DT_RUNPATH
       writeDyn(4, hashVaddr);
       writeDyn(5, dynstrVaddr);
       writeDyn(6, dynsymVaddr);

@@ -1,32 +1,45 @@
 /*****************************************************************************/
-/* skld CLI entrypoint (wasm-ld-compatible Wasm32 incremental linker). */
+/* skld CLI entrypoint (Wasm32 & ELF64 SKStore incremental linker). */
 /*****************************************************************************/
 
 module Skld;
 
+base class CliInput {
+  children =
+  | CliFile(path: String, wholeArchive: Bool)
+  | CliLib(name: String, preferStatic: Bool, wholeArchive: Bool)
+}
+
 fun main(): void {
   args = Environ.args().collect(Array).drop(1);
-  outPath = "a.wasm";
+  outPath = "a.out";
   exportAll = false;
   exportDynamic = false;
   allowUndefined = false;
   gcSections = true;
   wholeArchive = false;
+  preferStatic = false;
   entry: ?String = None();
   initialMemoryPages = 16;
   maxMemoryPages: ?Int = None();
   stackSize = 65536;
   exports = mutable Vector<String>[];
-  neededLibs = mutable Vector<String>[];
+  searchDirs = mutable Vector<String>[];
+  rpaths = mutable Vector<String>[];
   interpreter: ?String = None();
   slotSlack = 256;
-  inputs = mutable Vector<(String, Bool)>[];
+  cliInputs = mutable Vector<CliInput>[];
+  firstFilePath: ?String = None();
+
   i = 0;
   while (i < args.size()) {
     a = args[i];
     if (a == "-o" && i + 1 < args.size()) {
       !outPath = args[i + 1];
       !i = i + 2
+    } else if (a.startsWith("-o") && a.length() > 2) {
+      !outPath = a.stripPrefix("-o");
+      !i = i + 1
     } else if (a == "--export-all") {
       !exportAll = true;
       !i = i + 1
@@ -39,7 +52,7 @@ fun main(): void {
     } else if (a == "--no-entry") {
       !entry = None();
       !i = i + 1
-    } else if (a == "--entry" && i + 1 < args.size()) {
+    } else if ((a == "--entry" || a == "-e") && i + 1 < args.size()) {
       !entry = Some(args[i + 1]);
       !i = i + 2
     } else if (a.startsWith("--entry=")) {
@@ -56,6 +69,35 @@ fun main(): void {
       !i = i + 1
     } else if (a == "--no-whole-archive") {
       !wholeArchive = false;
+      !i = i + 1
+    } else if (
+      a == "-Bstatic" ||
+      a == "-dn" ||
+      a == "-non_shared" ||
+      a == "-static"
+    ) {
+      !preferStatic = true;
+      !i = i + 1
+    } else if (a == "-Bdynamic" || a == "-dy" || a == "-call_shared") {
+      !preferStatic = false;
+      !i = i + 1
+    } else if (a == "-L" && i + 1 < args.size()) {
+      searchDirs.push(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("-L") && a.length() > 2) {
+      searchDirs.push(a.stripPrefix("-L"));
+      !i = i + 1
+    } else if (a.startsWith("--library-path=")) {
+      searchDirs.push(a.stripPrefix("--library-path="));
+      !i = i + 1
+    } else if ((a == "-rpath" || a == "--rpath") && i + 1 < args.size()) {
+      rpaths.push(args[i + 1]);
+      !i = i + 2
+    } else if (a.startsWith("-rpath=")) {
+      rpaths.push(a.stripPrefix("-rpath="));
+      !i = i + 1
+    } else if (a.startsWith("--rpath=")) {
+      rpaths.push(a.stripPrefix("--rpath="));
       !i = i + 1
     } else if (a == "--export" && i + 1 < args.size()) {
       exports.push(args[i + 1]);
@@ -92,35 +134,30 @@ fun main(): void {
     } else if (a.startsWith("--slot-slack=")) {
       !slotSlack = a.stripPrefix("--slot-slack=").toInt();
       !i = i + 1
-    } else if (a.startsWith("-l")) {
-      lib = a.stripPrefix("-l");
-      soname = lib match {
-      | "c" -> "libc.so.6"
-      | "m" -> "libm.so.6"
-      | "stdc++" -> "libstdc++.so.6"
-      | "gcc_s" -> "libgcc_s.so.1"
-      | "pthread" -> "libpthread.so.0"
-      | "dl" -> "libdl.so.2"
-      | s if (s.startsWith(":")) -> s.stripPrefix(":")
-      | s -> `lib${s}.so`
-      };
-      neededLibs.push(soname);
+    } else if (a == "-l" && i + 1 < args.size()) {
+      cliInputs.push(CliLib(args[i + 1], preferStatic, wholeArchive));
+      !i = i + 2
+    } else if (a.startsWith("-l") && a.length() > 2) {
+      cliInputs.push(CliLib(a.stripPrefix("-l"), preferStatic, wholeArchive));
       !i = i + 1
     } else if (!a.startsWith("-")) {
-      inputs.push((a, wholeArchive));
+      if (firstFilePath.isNone()) !firstFilePath = Some(a);
+      cliInputs.push(CliFile(a, wholeArchive));
       !i = i + 1
     } else {
       !i = i + 1
     }
   };
-  if (inputs.isEmpty()) {
+
+  if (cliInputs.isEmpty() || firstFilePath.isNone()) {
     print_error(
-      "Usage: skld -o <out.wasm> [--export-all|--export-dynamic|--export=<sym>] [--no-entry] [--allow-undefined] [--initial-memory=<bytes>] <obj.o|lib.a>...",
+      "Usage: skld -o <out> [-L<dir>] [-l<lib>] [--rpath=<dir>] [--gc-sections] <obj.o|lib.a|lib.so>...",
     );
     skipExit(1)
   };
+
   // Auto-detect target object format from first input file (`\x7fELF` vs `\0asm`)!
-  firstBytes = readFileBytes(inputs[0].i0);
+  firstBytes = readFileBytes(firstFilePath.fromSome());
   isElf =
     firstBytes.size() >= 4 &&
     firstBytes[0].toInt() == 0x7F &&
@@ -130,15 +167,44 @@ fun main(): void {
 
   context = SKStore.Context::mcreate{};
   outBytes = if (isElf) {
+    fullSearchDirs = searchDirs.toArray().concat(defaultElfSearchDirs());
+    resolved = mutable Vector<ResolvedInput>[];
+    visited = mutable UnorderedSet<String>[];
+    for (inp in cliInputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        resolveElfInputPath(path, isWhole, fullSearchDirs, visited, resolved)
+      | CliLib(name, isStatic, isWhole) ->
+        resolveElfLibrary(
+          name,
+          fullSearchDirs,
+          isStatic,
+          isWhole,
+          visited,
+          resolved,
+        )
+      }
+    };
+
     linker = ElfLinker::create(context);
-    for ((path, isWhole) in inputs) {
-      SKStore.withRegion(context, (_, ctx) ~> {
-        if (path.endsWith(".a")) {
-          linker.putArchiveFile(ctx, path, isWhole)
-        } else {
+    neededLibs = mutable Vector<String>[];
+    for (item in resolved) {
+      item match {
+      | ResolvedObject(path) ->
+        SKStore.withRegion(context, (_, ctx) ~>
           linker.putObject(ctx, path, readFileBytes(path))
-        }
-      })
+        )
+      | ResolvedArchive(path, isWhole) ->
+        SKStore.withRegion(context, (_, ctx) ~>
+          linker.putArchiveFile(ctx, path, isWhole)
+        )
+      | ResolvedShared(soname) -> neededLibs.push(soname)
+      }
+    };
+    runpathOpt = if (rpaths.isEmpty()) {
+      None()
+    } else {
+      Some(rpaths.toArray().join(":"))
     };
     linker.link(
       context,
@@ -148,15 +214,33 @@ fun main(): void {
         slotSlack,
         neededLibs => neededLibs.toArray(),
         interpreter,
+        runpath => runpathOpt,
       },
     )
   } else {
     linker = WasmLinker::create(context);
-    for ((path, isWhole) in inputs) {
-      if (path.endsWith(".a") || path.endsWith(".sklib")) {
-        linker.putArchiveFile(context, path, isWhole)
-      } else {
-        linker.putObject(context, path, readFileBytes(path))
+    wasmDirs = searchDirs.toArray();
+    for (inp in cliInputs) {
+      inp match {
+      | CliFile(path, isWhole) ->
+        if (path.endsWith(".a") || path.endsWith(".sklib")) {
+          linker.putArchiveFile(context, path, isWhole)
+        } else {
+          linker.putObject(context, path, readFileBytes(path))
+        }
+      | CliLib(name, _, isWhole) ->
+        found: ?String = None();
+        for (dir in wasmDirs) {
+          cand = Path.join(dir, `lib${name}.a`);
+          if (FileSystem.exists(cand)) {
+            !found = Some(cand);
+            break void
+          }
+        };
+        found match {
+        | Some(p) -> linker.putArchiveFile(context, p, isWhole)
+        | None() -> linkError(`cannot find -l${name} in Wasm -L search paths`)
+        }
       }
     };
     linker.link(

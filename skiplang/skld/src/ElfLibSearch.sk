@@ -1,0 +1,260 @@
+/*****************************************************************************/
+/* ELF64 `-L` library search, `DT_SONAME` probing, and GNU ld script parser. */
+/*****************************************************************************/
+
+module Skld;
+
+base class ResolvedInput {
+  children =
+  | ResolvedObject(path: String)
+  | ResolvedArchive(path: String, wholeArchive: Bool)
+  | ResolvedShared(soname: String)
+}
+
+private fun isElfMagic(bytes: Array<UInt8>): Bool {
+  bytes.size() >= 4 &&
+    bytes[0].toInt() == 0x7F &&
+    bytes[1].toInt() == 0x45 &&
+    bytes[2].toInt() == 0x4C &&
+    bytes[3].toInt() == 0x46
+}
+
+private fun isArchiveMagic(bytes: Array<UInt8>): Bool {
+  bytes.size() >= 8 &&
+    bytes[0].toInt() == 0x21 && // '!'
+    bytes[1].toInt() == 0x3C && // '<'
+    bytes[2].toInt() == 0x61 && // 'a'
+    bytes[3].toInt() == 0x72 && // 'r'
+    bytes[4].toInt() == 0x63 && // 'c'
+    bytes[5].toInt() == 0x68 && // 'h'
+    bytes[6].toInt() == 0x3E && // '>'
+    bytes[7].toInt() ==
+      0x0A // '\n'
+}
+
+private fun stripBlockComments(text: String): String {
+  chars = text.chars();
+  out = mutable Vector<Char>[];
+  i = 0;
+  n = chars.size();
+  while (i < n) {
+    if (i + 1 < n && chars[i] == '/' && chars[i + 1] == '*') {
+      !i = i + 2;
+      while (i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/')) {
+        !i = i + 1
+      };
+      !i = min(n, i + 2);
+      out.push(' ')
+    } else {
+      out.push(chars[i]);
+      !i = i + 1
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Parse entries inside `GROUP(...)` and `INPUT(...)` directives of a GNU ld text
+// script (e.g. Debian/Ubuntu `libc.so`, `libm.so`, `libgcc_s.so`).
+fun parseLinkerScriptEntries(text: String): Array<String> {
+  cleaned = stripBlockComments(text);
+  chars = cleaned.chars();
+  tokens = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  flush = () -> {
+    if (!cur.isEmpty()) {
+      tokens.push(String::fromChars(cur.toArray()));
+      cur.clear()
+    }
+  };
+  for (c in chars) {
+    if (c == '(' || c == ')' || c == ',' || c == ';') {
+      flush();
+      tokens.push(c.toString())
+    } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      flush()
+    } else if (c == '"') {
+      void
+    } else {
+      cur.push(c)
+    }
+  };
+  flush();
+
+  entries = mutable Vector<String>[];
+  i = 0;
+  nt = tokens.size();
+  while (i < nt) {
+    tok = tokens[i];
+    if (tok == "GROUP" || tok == "INPUT") {
+      !i = i + 1;
+      if (i < nt && tokens[i] == "(") {
+        depth = 1;
+        !i = i + 1;
+        while (i < nt && depth > 0) {
+          t = tokens[i];
+          if (t == "(") {
+            !depth = depth + 1
+          } else if (t == ")") {
+            !depth = depth - 1
+          } else if (t != "," && t != ";" && t != "AS_NEEDED") {
+            entries.push(t)
+          };
+          !i = i + 1
+        }
+      }
+    } else {
+      !i = i + 1
+    }
+  };
+  entries.toArray()
+}
+
+private fun readHeaderPrefix(path: String, maxBytes: Int): Array<UInt8> {
+  // Read the full file when small (linker scripts are < 4 KiB) or check magic cleanly.
+  file = IO.File::open(path, IO.OpenOptions{read => true});
+  buf = Array::mfill(maxBytes, UInt8::truncate(0));
+  n = file.read(buf.mbytes()) match {
+  | Success(k) -> k
+  | Failure(err) ->
+    file.close();
+    linkError(`failed reading '${path}': ${err}`)
+  };
+  file.close();
+  buf.slice(0, n).chill()
+}
+
+fun defaultElfSearchDirs(): Array<String> {
+  candidates = Array[
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib64",
+    "/usr/lib64",
+    "/lib",
+    "/usr/lib",
+  ];
+  out = mutable Vector<String>[];
+  for (d in candidates) {
+    if (FileSystem.exists(d) && FileSystem.isDirectory(d)) out.push(d)
+  };
+  out.toArray()
+}
+
+private fun classifyAndResolveFile(
+  path: String,
+  wholeArchive: Bool,
+  searchDirs: Array<String>,
+  visited: mutable UnorderedSet<String>,
+  out: mutable Vector<ResolvedInput>,
+): void {
+  if (visited.contains(path)) return void;
+  visited.insert(path);
+
+  prefix = readHeaderPrefix(path, 64);
+  if (isArchiveMagic(prefix)) {
+    out.push(ResolvedArchive(path, wholeArchive))
+  } else if (isElfMagic(prefix)) {
+    eType = if (prefix.size() >= 18) readBufU16LE(prefix, 16) else 0;
+    if (eType == 3) { // ET_DYN shared object
+      bytes = readFileBytes(path);
+      soname = readElfSoname(bytes).default(Path.basename(path));
+      if (!soname.startsWith("ld-linux")) {
+        out.push(ResolvedShared(soname))
+      }
+    } else {
+      out.push(ResolvedObject(path))
+    }
+  } else {
+    // GNU ld linker script (e.g. `libc.so`, `libm.so`, `libgcc_s.so`).
+    text = FileSystem.readTextFile(path);
+    entries = parseLinkerScriptEntries(text);
+    scriptDir = Path.dirname(path);
+    localSearch = Array[scriptDir].concat(searchDirs);
+    for (entry in entries) {
+      if (entry.startsWith("-l")) {
+        resolveElfLibrary(
+          entry.stripPrefix("-l"),
+          localSearch,
+          false,
+          wholeArchive,
+          visited,
+          out,
+        )
+      } else if (entry.startsWith("/")) {
+        if (FileSystem.exists(entry)) {
+          classifyAndResolveFile(entry, wholeArchive, searchDirs, visited, out)
+        }
+      } else {
+        found: ?String = None();
+        for (dir in localSearch) {
+          cand = Path.join(dir, entry);
+          if (FileSystem.exists(cand)) {
+            !found = Some(cand);
+            break void
+          }
+        };
+        found match {
+        | Some(p) ->
+          classifyAndResolveFile(p, wholeArchive, searchDirs, visited, out)
+        | None() ->
+          // Fallback: treat bare `.so.*` soname as DT_NEEDED if not found on disk.
+          if (entry.contains(".so") && !entry.startsWith("ld-linux")) {
+            out.push(ResolvedShared(entry))
+          }
+        }
+      }
+    }
+  }
+}
+
+// Resolve a `-l<lib>` specification across `searchDirs` (supporting `-l:<exact>`,
+// `.so`, `.a`, `DT_SONAME`, and GNU ld `GROUP`/`INPUT` scripts).
+fun resolveElfLibrary(
+  lib: String,
+  searchDirs: Array<String>,
+  preferStatic: Bool,
+  wholeArchive: Bool,
+  visited: mutable UnorderedSet<String>,
+  out: mutable Vector<ResolvedInput>,
+): void {
+  if (lib.startsWith(":")) {
+    exact = lib.stripPrefix(":");
+    for (dir in searchDirs) {
+      cand = Path.join(dir, exact);
+      if (FileSystem.exists(cand)) {
+        classifyAndResolveFile(cand, wholeArchive, searchDirs, visited, out);
+        return void
+      }
+    };
+    linkError(`cannot find -l${lib} in library search paths`)
+  };
+
+  for (dir in searchDirs) {
+    if (!preferStatic) {
+      soPath = Path.join(dir, `lib${lib}.so`);
+      if (FileSystem.exists(soPath)) {
+        classifyAndResolveFile(soPath, wholeArchive, searchDirs, visited, out);
+        return void
+      }
+    };
+    aPath = Path.join(dir, `lib${lib}.a`);
+    if (FileSystem.exists(aPath)) {
+      classifyAndResolveFile(aPath, wholeArchive, searchDirs, visited, out);
+      return void
+    }
+  };
+  linkError(`cannot find -l${lib} in library search paths`)
+}
+
+fun resolveElfInputPath(
+  path: String,
+  wholeArchive: Bool,
+  searchDirs: Array<String>,
+  visited: mutable UnorderedSet<String>,
+  out: mutable Vector<ResolvedInput>,
+): void {
+  classifyAndResolveFile(path, wholeArchive, searchDirs, visited, out)
+}
+
+module end;

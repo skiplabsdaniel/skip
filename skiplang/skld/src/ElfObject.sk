@@ -291,4 +291,57 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
   ElfObject(id, machine, sections, symbols, comdats.toArray())
 }
 
+// Read `DT_SONAME` from an ELF64 shared library (`ET_DYN`), if present.
+// Returns `None()` for non-ELF or non-ET_DYN inputs, or if no `DT_SONAME` tag exists.
+fun readElfSoname(bytes: Array<UInt8>): ?String {
+  if (bytes.size() < 64) return None();
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46 ||
+    bytes[4].toInt() != 2 ||
+    bytes[5].toInt() != 1
+  ) {
+    return None()
+  };
+  eType = readBufU16LE(bytes, 16);
+  if (eType != 3) return None(); // ET_DYN
+  eShoff = readBufU64LE(bytes, 40);
+  eShentsize = readBufU16LE(bytes, 58);
+  eShnum = readBufU16LE(bytes, 60);
+  if (
+    eShoff == 0 ||
+    eShnum == 0 ||
+    eShoff + eShnum * eShentsize > bytes.size()
+  ) {
+    return None()
+  };
+  for (i in Range(0, eShnum)) {
+    base = eShoff + i * eShentsize;
+    shType = readBufU32LE(bytes, base + 4);
+    if (shType == 6) { // SHT_DYNAMIC
+      dynOff = readBufU64LE(bytes, base + 24);
+      dynSize = readBufU64LE(bytes, base + 32);
+      shLink = readBufU32LE(bytes, base + 40);
+      if (shLink >= eShnum) return None();
+      strBase = eShoff + shLink * eShentsize;
+      strOff = readBufU64LE(bytes, strBase + 24);
+      strEnd = strOff + readBufU64LE(bytes, strBase + 32);
+      pos = 0;
+      while (pos + 16 <= dynSize) {
+        tag = readBufU64LE(bytes, dynOff + pos);
+        val = readBufU64LE(bytes, dynOff + pos + 8);
+        if (tag == 0) break void;
+        if (tag == 14) { // DT_SONAME
+          nm = readCStr(bytes, strOff, strEnd, val);
+          if (!nm.isEmpty()) return Some(nm)
+        };
+        !pos = pos + 16
+      }
+    }
+  };
+  None()
+}
+
 module end;
