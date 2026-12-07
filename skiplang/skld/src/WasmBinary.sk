@@ -227,13 +227,25 @@ fun patchU32LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
   buf![offset + 3] = UInt8::truncate(value.ushr(24).and(0xFF));
 }
 
-// Read a 4-byte little-endian u32 from a mutable byte buffer.
+// Read a 2-byte little-endian u16 from a byte buffer (zero allocation).
+fun readBufU16LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  buf[offset + 0].toInt().or(buf[offset + 1].toInt().shl(8))
+}
+
+// Read a 4-byte little-endian u32 from a byte buffer (zero allocation).
 fun readBufU32LE(buf: readonly Array<UInt8>, offset: Int): Int {
   buf[offset + 0]
     .toInt()
     .or(buf[offset + 1].toInt().shl(8))
     .or(buf[offset + 2].toInt().shl(16))
     .or(buf[offset + 3].toInt().shl(24))
+}
+
+// Read an 8-byte little-endian u64/i64 from a byte buffer (zero allocation).
+fun readBufU64LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  lo = readBufU32LE(buf, offset);
+  hi = readBufU32LE(buf, offset + 4);
+  lo.or(hi.shl(32))
 }
 
 // Patch an 8-byte little-endian i64 value in place.

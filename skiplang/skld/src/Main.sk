@@ -132,11 +132,13 @@ fun main(): void {
   outBytes = if (isElf) {
     linker = ElfLinker::create(context);
     for ((path, isWhole) in inputs) {
-      if (path.endsWith(".a")) {
-        linker.putArchiveFile(context, path, isWhole)
-      } else {
-        linker.putObject(context, path, readFileBytes(path))
-      }
+      SKStore.withRegion(context, (_, ctx) ~> {
+        if (path.endsWith(".a")) {
+          linker.putArchiveFile(ctx, path, isWhole)
+        } else {
+          linker.putObject(ctx, path, readFileBytes(path))
+        }
+      })
     };
     linker.link(
       context,

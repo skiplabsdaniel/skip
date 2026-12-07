@@ -77,7 +77,9 @@ class ElfSection(
   flags: Int,
   align: Int,
   size: Int,
-  bytes: Array<UInt8>, // empty for SHT_NOBITS (.bss)
+  fileOffset: Int, // offset in raw object bytes (0 for SHT_NOBITS / empty)
+  relaOffset: Int, // offset of SHT_RELA table in raw object bytes
+  relaSize: Int, // byte size of SHT_RELA table (24 B/entry)
 ) {
   fun isAlloc(): Bool {
     this.flags.and(kSHF_ALLOC) != 0
@@ -97,6 +99,10 @@ class ElfSection(
 
   fun isNoBits(): Bool {
     this.shType == kSHT_NOBITS
+  }
+
+  fun relaCount(): Int {
+    this.relaSize / 24
   }
 }
 
@@ -121,14 +127,6 @@ class ElfSym(
   }
 }
 
-class ElfRela(
-  targetSecIdx: Int,
-  offset: Int,
-  symIndex: Int,
-  relocType: Int,
-  addend: Int,
-)
-
 class ElfComdatGroup(signature: String, memberSecIndices: Array<Int>)
 
 class ElfObject(
@@ -136,15 +134,21 @@ class ElfObject(
   machine: Int,
   sections: Array<ElfSection>,
   symbols: Array<ElfSym>,
-  relas: Array<ElfRela>,
   comdats: Array<ElfComdatGroup>,
 )
 
-private fun readCStr(bytes: Array<UInt8>, start: Int): String {
-  if (start < 0 || start >= bytes.size()) return "";
-  end = start;
-  while (end < bytes.size() && bytes[end].toInt() != 0) !end = end + 1;
-  String::fromUtf8(bytes.slice(start, end))
+private fun readCStr(
+  bytes: Array<UInt8>,
+  base: Int,
+  endLimit: Int,
+  start: Int,
+): String {
+  pos = base + start;
+  if (start < 0 || pos >= endLimit) return "";
+  end = pos;
+  while (end < endLimit && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == pos) return "";
+  String::fromUtf8(bytes.slice(pos, end))
 }
 
 fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
@@ -163,143 +167,128 @@ fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
     linkError(`object '${id}' must be ELF64 little-endian`)
   };
 
-  r = BinReader::create(bytes, 16, 64);
-  eType = r.readU16LE();
+  eType = readBufU16LE(bytes, 16);
   if (eType != 1) {
     linkError(`ELF object '${id}' is not relocatable (e_type=${eType})`)
   };
-  machine = r.readU16LE();
-  _eVersion = r.readU32LE();
-  _eEntry = r.readU64LE();
-  _ePhoff = r.readU64LE();
-  eShoff = r.readU64LE();
-  _eFlags = r.readU32LE();
-  _eEhsize = r.readU16LE();
-  _ePhentsize = r.readU16LE();
-  _ePhnum = r.readU16LE();
-  eShentsize = r.readU16LE();
-  eShnum = r.readU16LE();
-  eShstrndx = r.readU16LE();
+  machine = readBufU16LE(bytes, 18);
+  eShoff = readBufU64LE(bytes, 40);
+  eShentsize = readBufU16LE(bytes, 58);
+  eShnum = readBufU16LE(bytes, 60);
+  eShstrndx = readBufU16LE(bytes, 62);
 
-  // Read raw section header tuples:
+  // Read raw section header tuples directly (zero BinReader allocation):
   // (shNameOff, shType, shFlags, shOffset, shSize, shLink, shInfo, shAlign, shEntsize)
   rawShdrs = Array::fillBy(eShnum, i -> {
-    sr = BinReader::create(bytes, eShoff + i * eShentsize);
-    shName = sr.readU32LE();
-    shType = sr.readU32LE();
-    shFlags = sr.readU64LE();
-    _shAddr = sr.readU64LE();
-    shOffset = sr.readU64LE();
-    shSize = sr.readU64LE();
-    shLink = sr.readU32LE();
-    shInfo = sr.readU32LE();
-    shAlign = sr.readU64LE();
-    shEntsize = sr.readU64LE();
+    base = eShoff + i * eShentsize;
     (
-      shName,
-      shType,
-      shFlags,
-      shOffset,
-      shSize,
-      shLink,
-      shInfo,
-      shAlign,
-      shEntsize,
+      readBufU32LE(bytes, base),
+      readBufU32LE(bytes, base + 4),
+      readBufU64LE(bytes, base + 8),
+      readBufU64LE(bytes, base + 24),
+      readBufU64LE(bytes, base + 32),
+      readBufU32LE(bytes, base + 40),
+      readBufU32LE(bytes, base + 44),
+      readBufU64LE(bytes, base + 48),
+      readBufU64LE(bytes, base + 56),
     )
   });
 
-  shstrOff = if (eShstrndx < eShnum) rawShdrs[eShstrndx].i3 else 0;
-  shstrSize = if (eShstrndx < eShnum) rawShdrs[eShstrndx].i4 else 0;
-  shstrBytes = bytes.slice(shstrOff, shstrOff + shstrSize);
-
-  sections = Array::fillBy(eShnum, i -> {
-    (shName, shType, shFlags, shOffset, shSize, _, _, shAlign, _) = rawShdrs[i];
-    sName = readCStr(shstrBytes, shName);
-    secBytes = if (
-      shType == kSHT_NOBITS ||
-      shType == kSHT_NULL ||
-      shSize == 0
-    ) {
-      Array<UInt8>[]
-    } else {
-      bytes.slice(shOffset, shOffset + shSize)
-    };
-    ElfSection(i, sName, shType, shFlags, max(1, shAlign), shSize, secBytes)
-  });
-
-  // Parse symbol table (`SHT_SYMTAB`), relocations (`SHT_RELA`), and COMDAT groups (`SHT_GROUP`).
-  symbols = mutable Vector<ElfSym>[];
-  relas = mutable Vector<ElfRela>[];
-  comdats = mutable Vector<ElfComdatGroup>[];
-
+  // Map each target section index -> its raw SHT_RELA `(offset, size)` in `bytes` (zero copy!).
+  relaOffByTarget = Array::mfill(eShnum, 0);
+  relaSizeByTarget = Array::mfill(eShnum, 0);
   for (sh in rawShdrs) {
-    (_, shType, _, shOffset, shSize, shLink, _, _, shEntsize) = sh;
-    if (shType == kSHT_SYMTAB) {
-      strOff = rawShdrs[shLink].i3;
-      strSize = rawShdrs[shLink].i4;
-      strBytes = bytes.slice(strOff, strOff + strSize);
-      entSz = if (shEntsize > 0) shEntsize else 24;
-      count = shSize / entSz;
-      for (k in Range(0, count)) {
-        sr = BinReader::create(bytes, shOffset + k * entSz);
-        stName = sr.readU32LE();
-        stInfo = sr.readU8();
-        _stOther = sr.readU8();
-        stShndx = sr.readU16LE();
-        stValue = sr.readU64LE();
-        stSize = sr.readU64LE();
-        symbols.push(
-          ElfSym(
-            readCStr(strBytes, stName),
-            stInfo.ushr(4),
-            stInfo.and(0xF),
-            stShndx,
-            stValue,
-            stSize,
-          ),
-        )
+    (_, shType, _, shOffset, shSize, _, shInfo, _, _) = sh;
+    if (shType == kSHT_RELA && shSize > 0 && shInfo > 0 && shInfo < eShnum) {
+      targetFlags = rawShdrs[shInfo].i2;
+      if (targetFlags.and(kSHF_ALLOC) != 0) {
+        relaOffByTarget![shInfo] = shOffset;
+        relaSizeByTarget![shInfo] = shSize
       }
     }
   };
 
-  for ((si, sh) in rawShdrs.items()) {
-    (_, shType, _, shOffset, shSize, _, shInfo, _, shEntsize) = sh;
-    if (shType == kSHT_RELA) {
-      entSz = if (shEntsize > 0) shEntsize else 24;
-      count = shSize / entSz;
-      targetSecIdx = shInfo;
-      for (k in Range(0, count)) {
-        sr = BinReader::create(bytes, shOffset + k * entSz);
-        rOffset = sr.readU64LE();
-        rInfo = sr.readU64LE();
-        rAddend = sr.readU64LE();
-        rSym = rInfo.ushr(32);
-        rType = rInfo.and(0xFFFFFFFF);
-        relas.push(ElfRela(targetSecIdx, rOffset, rSym, rType, rAddend))
-      }
-    } else if (shType == kSHT_GROUP && shSize >= 4) {
-      sr = BinReader::create(bytes, shOffset, shOffset + shSize);
-      grpFlags = sr.readU32LE();
-      if (grpFlags.and(1) != 0) { // GRP_COMDAT
-        sigName = if (shInfo < symbols.size()) symbols[shInfo].name else "";
-        members = mutable Vector<Int>[];
-        while (sr.remaining() >= 4) members.push(sr.readU32LE());
-        if (!sigName.isEmpty()) {
-          comdats.push(ElfComdatGroup(sigName, members.toArray()))
-        }
-      }
-    };
-    _ = si
+  shstrOff = if (eShstrndx < eShnum) rawShdrs[eShstrndx].i3 else 0;
+  shstrEnd = if (eShstrndx < eShnum) {
+    shstrOff + rawShdrs[eShstrndx].i4
+  } else {
+    0
   };
 
-  ElfObject(
-    id,
-    machine,
-    sections,
-    symbols.toArray(),
-    relas.toArray(),
-    comdats.toArray(),
-  )
+  sections = Array::fillBy(eShnum, i -> {
+    (shName, shType, shFlags, shOffset, shSize, _, _, shAlign, _) = rawShdrs[i];
+    sName = readCStr(bytes, shstrOff, shstrEnd, shName);
+    fOff = if (
+      shFlags.and(kSHF_ALLOC) == 0 ||
+      shType == kSHT_NOBITS ||
+      shType == kSHT_NULL ||
+      shSize == 0
+    ) {
+      0
+    } else {
+      shOffset
+    };
+    ElfSection(
+      i,
+      sName,
+      shType,
+      shFlags,
+      max(1, shAlign),
+      shSize,
+      fOff,
+      relaOffByTarget[i],
+      relaSizeByTarget[i],
+    )
+  });
+
+  // Parse symbol table (`SHT_SYMTAB`) directly without allocating BinReader per symbol.
+  symbols = Array<ElfSym>[];
+  for (sh in rawShdrs) {
+    (_, shType, _, shOffset, shSize, shLink, _, _, shEntsize) = sh;
+    if (shType == kSHT_SYMTAB) {
+      strOff = rawShdrs[shLink].i3;
+      strEnd = strOff + rawShdrs[shLink].i4;
+      entSz = if (shEntsize > 0) shEntsize else 24;
+      count = shSize / entSz;
+      !symbols = Array::fillBy(count, k -> {
+        p = shOffset + k * entSz;
+        stName = readBufU32LE(bytes, p);
+        stInfo = bytes[p + 4].toInt();
+        stShndx = readBufU16LE(bytes, p + 6);
+        stValue = readBufU64LE(bytes, p + 8);
+        stSize = readBufU64LE(bytes, p + 16);
+        ElfSym(
+          readCStr(bytes, strOff, strEnd, stName),
+          stInfo.ushr(4),
+          stInfo.and(0xF),
+          stShndx,
+          stValue,
+          stSize,
+        )
+      })
+    }
+  };
+
+  // Parse COMDAT groups (`SHT_GROUP`).
+  comdats = mutable Vector<ElfComdatGroup>[];
+  for (sh in rawShdrs) {
+    (_, shType, _, shOffset, shSize, _, shInfo, _, _) = sh;
+    if (shType == kSHT_GROUP && shSize >= 4) {
+      grpFlags = readBufU32LE(bytes, shOffset);
+      if (grpFlags.and(1) != 0) { // GRP_COMDAT
+        sigName = if (shInfo < symbols.size()) symbols[shInfo].name else "";
+        if (!sigName.isEmpty()) {
+          nMembers = (shSize - 4) / 4;
+          members = Array::fillBy(nMembers, m ->
+            readBufU32LE(bytes, shOffset + 4 + m * 4)
+          );
+          comdats.push(ElfComdatGroup(sigName, members))
+        }
+      }
+    }
+  };
+
+  ElfObject(id, machine, sections, symbols, comdats.toArray())
 }
 
 module end;
