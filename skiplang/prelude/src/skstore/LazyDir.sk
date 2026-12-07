@@ -53,11 +53,18 @@ base class LazyDir protected {
     refCountsOpt: ?KeyMap<Int>,
     newKeysOpt: ?KeySet,
     deadKeysOpt: ?KeySet,
+    hasActiveReaders: Key -> Bool = _ -> false,
   ): (?KeyMap<Int>, ?this, Int);
 
   fun purgeTransientValues(): (this, Int);
 
   fun totalEntryBytes(): Int;
+
+  fun isCollect(): Bool {
+    this.collect
+  }
+
+  fun recomputeEntryBytes(): (this, Int);
 
   fun update(
     context: mutable Context,
@@ -85,6 +92,22 @@ class TLazyDir{
 } extends LazyDir, TDir {
   fun totalEntryBytes(): Int {
     this.cachedTotalBytes
+  }
+
+  fun recomputeEntryBytes(): (this, Int) {
+    if (!this.collect) return (this, 0);
+    entryBytes = SortedMap<Key, Int>[];
+    total = 0;
+    for (key => value in this.data) {
+      value match {
+      | LDefined(arr, _) ->
+        b = estimateArrayBytes(arr);
+        !entryBytes[key] = b;
+        !total = total + b
+      | _ -> void
+      }
+    };
+    (this with {entryBytes, cachedTotalBytes => total}, total)
   }
 
   fun purgeTransientValues(): (this, Int) {
@@ -125,6 +148,7 @@ class TLazyDir{
     refCountsOpt: ?KeyMap<Int>,
     newKeysOpt: ?KeySet,
     deadKeysOpt: ?KeySet,
+    hasActiveReaders: Key -> Bool = _ -> false,
   ): (?KeyMap<Int>, ?this, Int) {
     refCounts = this.castOrEmptyKeyMap(refCountsOpt);
     previousRefCounts = refCounts;
@@ -187,14 +211,10 @@ class TLazyDir{
         entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
         !entryBytes = entryBytes.remove(key);
         !definedKeys = definedKeys.remove(key);
-        // When a key is GC'd by lazy retention (no active readers), drop its
-        // transient digest too so it isn't leaked or eagerly recomputed forever.
-        // Note: if the key was LDefined under DSTransientHashed with an active
-        // downstream reader, its digest is already computed in doGet().
-        if (
-          this.storage == DSTransientHashed() &&
-          this.data.maybeGet(key) is Some(LRemoved _)
-        ) {
+        // Keep transient digests while downstream readers still depend on
+        // `key` (preserving early cutoff beyond `lazyCapacity` ticks); drop
+        // them once no active readers remain (avoiding leaks under MSEphemeral).
+        if (this.storage == DSTransientHashed() && !hasActiveReaders(key)) {
           !digests = digests.remove(key)
         }
       };
@@ -442,6 +462,8 @@ class TLazyDir{
     | exn ->
       !dir = context.unsafeGetLazyDir(dirName).typed();
       !dir.data[key] = LAbsent();
+      !dir.definedKeys = dir.definedKeys.remove(key);
+      !dir.digests = dir.digests.remove(key);
       context.setDir(dir);
       context.!reads = readsCopy;
       throw exn
@@ -479,7 +501,9 @@ class TLazyDir{
         };
         context.markTransientTouched(dirName)
       }
-    | _ -> !dir.definedKeys = dir.definedKeys.remove(key)
+    | _ ->
+      !dir.definedKeys = dir.definedKeys.remove(key);
+      !dir.digests = dir.digests.remove(key)
     };
     context.setDir(dir);
 
@@ -579,10 +603,19 @@ class TLazyDir{
     ) if (
       ldir.typed().compute == compute &&
       ldir.typed().compareOnUpdate == compareOnUpdate &&
+      ldir.isCollect() == collect &&
       ldir.storage == storage
     ) ->
       if (context.debugMode) {
         print_string(`REUSING: ${dirName}`);
+      };
+      oldBytes = context
+        .unsafeMaybeGetLazyDir(dirName)
+        .map(d -> d.totalEntryBytes())
+        .default(0);
+      newBytes = if (ldir.isCollect()) ldir.totalEntryBytes() else 0;
+      if (newBytes != oldBytes) {
+        context.adjustLazyCachedBytes(newBytes - oldBytes)
       };
       context.setDir(ldir);
       ldir

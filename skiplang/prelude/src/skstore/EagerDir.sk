@@ -884,27 +884,31 @@ base class EagerDir protected {
   optOnDelete: ?Postponable = None(),
   storage: DirStorage = DSPersisted(),
   protected purged: Bool = false,
+  protected purgedKeys: SortedSet<Key> = SortedSet[],
   protected digests: SortedMap<Key, String> = SortedMap[],
 } extends Dir {
   fun purgeTransientValues(): this {
     if (this.storage == DSPersisted()) return this;
     digests = this.digests;
-    if (this.storage == DSTransientHashed()) {
-      for (k in this.keys()) {
-        vals = this.getArrayRaw(k);
-        if (!vals.isEmpty()) {
+    purgedKeys = this.purgedKeys;
+    for (k in this.keys()) {
+      vals = this.getArrayRaw(k);
+      if (!vals.isEmpty()) {
+        !purgedKeys = purgedKeys.set(k);
+        if (this.storage == DSTransientHashed()) {
           !digests = digests.set(k, canonicalBlake3(vals))
         }
       }
     };
-    // Preserve `old` and `fixedOld` (structural metadata: emitted keys,
-    // read deps, owned subdirs) so subsequent updates properly delete removed
-    // keys and retire stale dependencies.
+    // Preserve `old`, `fixedOld`, `purgedKeys`, and `totalSize` so subsequent
+    // updates properly delete removed keys, retire stale dependencies, and
+    // skip absent keys in O(1) without rescanning parent directories.
     this with {
       fixedData => FixedDataMap::create(mutable Vector[]),
       data => DataMap::empty(),
-      totalSize => 0,
+      totalSize => purgedKeys.size(),
       purged => true,
+      purgedKeys,
       digests,
     }
   }
@@ -2214,44 +2218,82 @@ base class EagerDir protected {
     context: mutable Context,
     key: Key,
   ): Array<File> {
+    // O(1) short-circuit: if `key` was not present before the purge (absent or
+    // already deleted), do not scan parent directories.
+    if (!this.purgedKeys.contains(key)) return Array[];
     context.incTransientRecomputes();
     readsCopy = context.reads;
     newDirsCopy = context.newDirs;
     context.!reads = SortedSet<Path>[];
     context.!newDirs = SortedSet<DirName>[];
     out = mutable Vector<File>[];
+    keyCls = key.getClassName();
     try {
       for (parentName => parentArr in this.parents) {
         parent = context.unsafeGetEagerDir(parentName);
         beforeParent = out.size();
-        // Fast O(1) path for key-preserving (1-to-1) mappers.
-        pVals = parent.getArrayOrRecomputeRaw(context, key);
-        if (!pVals.isEmpty()) {
-          for (p in parentArr) {
-            if (static::keyInRanges(p.ranges, key)) {
-              writer = mutable Writer{};
-              p.mapper.map(context, writer, key, pVals.iterator());
-              writer.writes.maybeGet(key).each(wvals ->
-                for (v in wvals) out.push(v)
-              )
+        parentKeys = parent.keys();
+        // Only probe the parent with `key` directly when parent keys share the
+        // same dynamic Key class (avoiding cross-type `Key.compare` violations).
+        sameKeyClass = parentKeys
+          .min()
+          .map(pk -> pk.getClassName() == keyCls)
+          .default(false);
+        if (sameKeyClass) {
+          pVals = parent.getArrayOrRecomputeRaw(context, key);
+          if (!pVals.isEmpty()) {
+            arrowKey = TArrowKey::create{
+              parentName,
+              childName => this.dirName,
+              key,
+            };
+            context.enter(arrowKey, this.timeStack);
+            try {
+              for (p in parentArr) {
+                if (static::keyInRanges(p.ranges, key)) {
+                  writer = mutable Writer{};
+                  p.mapper.map(context, writer, key, pVals.iterator());
+                  writer.writes.maybeGet(key).each(wvals ->
+                    for (v in wvals) out.push(v)
+                  )
+                }
+              };
+              context.leave(arrowKey)
+            } catch {
+            | exn ->
+              context.leave(arrowKey);
+              throw exn
             }
           }
         };
         // Fallback for non-key-preserving mappers if fast path produced nothing
         // for this parent.
         if (out.size() == beforeParent) {
-          for (pk in parent.keys()) {
-            if (pk != key) {
+          for (pk in parentKeys) {
+            if (!sameKeyClass || pk != key) {
               vals = parent.getArrayOrRecomputeRaw(context, pk);
               if (!vals.isEmpty()) {
-                for (p in parentArr) {
-                  if (static::keyInRanges(p.ranges, pk)) {
-                    writer = mutable Writer{};
-                    p.mapper.map(context, writer, pk, vals.iterator());
-                    writer.writes.maybeGet(key).each(wvals ->
-                      for (v in wvals) out.push(v)
-                    )
-                  }
+                arrowKey = TArrowKey::create{
+                  parentName,
+                  childName => this.dirName,
+                  key => pk,
+                };
+                context.enter(arrowKey, this.timeStack);
+                try {
+                  for (p in parentArr) {
+                    if (static::keyInRanges(p.ranges, pk)) {
+                      writer = mutable Writer{};
+                      p.mapper.map(context, writer, pk, vals.iterator());
+                      writer.writes.maybeGet(key).each(wvals ->
+                        for (v in wvals) out.push(v)
+                      )
+                    }
+                  };
+                  context.leave(arrowKey)
+                } catch {
+                | exn ->
+                  context.leave(arrowKey);
+                  throw exn
                 }
               }
             }
@@ -2324,13 +2366,17 @@ base class EagerDir protected {
     force: Bool = false,
   ): this {
     oldValues = this.getArraySourceKey(origSource, k);
+    wasPurgedKey =
+      this.purged &&
+      this.storage != DSPersisted() &&
+      this.purgedKeys.contains(k);
 
     // When a transient directory was purged, oldValues is empty even for keys
     // that existed before the purge. Never short-circuit tombstone writes
-    // (`rvalues.isEmpty()`) before checking digests / notifying downstream.
+    // (`rvalues.isEmpty()`) for keys that existed in `purgedKeys`.
     if (
       equalFileArrays(rvalues, oldValues) &&
-      !(this.purged && this.storage != DSPersisted() && rvalues.isEmpty())
+      !(wasPurgedKey && rvalues.isEmpty())
     ) {
       return this;
     };
@@ -2339,8 +2385,11 @@ base class EagerDir protected {
       context.markTransientTouched(this.dirName);
       if (this.storage == DSTransientHashed() && this.purged) {
         if (rvalues.isEmpty()) {
-          if (!this.digests.containsKey(k)) return this;
-          !this.digests = this.digests.remove(k)
+          if (!this.digests.containsKey(k)) {
+            if (!wasPurgedKey) return this
+          } else {
+            !this.digests = this.digests.remove(k)
+          }
         } else {
           newDigest = canonicalBlake3(rvalues);
           if (this.digests.maybeGet(k) == Some(newDigest)) {
@@ -2348,6 +2397,9 @@ base class EagerDir protected {
           };
           !this.digests = this.digests.set(k, newDigest)
         }
+      };
+      if (wasPurgedKey) {
+        !this.purgedKeys = this.purgedKeys.remove(k)
       }
     };
 
@@ -2366,10 +2418,11 @@ base class EagerDir protected {
       context.addToPurge(this.dirName);
     };
 
-    totalSize = if (oldValues.size() == 0 && rvalues.size() > 0) {
+    hadValue = oldValues.size() > 0 || wasPurgedKey;
+    totalSize = if (!hadValue && rvalues.size() > 0) {
       this.totalSize + 1
-    } else if (oldValues.size() > 0 && rvalues.size() == 0) {
-      this.totalSize - 1
+    } else if (hadValue && rvalues.size() == 0) {
+      if (this.totalSize > 0) this.totalSize - 1 else 0
     } else {
       this.totalSize
     };
@@ -3019,6 +3072,22 @@ class TEagerDir extends EagerDir, TDir {
       reducerOpt.isNone() || storage == DSPersisted(),
       "Transient EagerDir storage is not supported with reducers",
     );
+    if (storage != DSPersisted()) {
+      parentCount = 0;
+      for (_ => arr in parents) {
+        !parentCount = parentCount + arr.size();
+        for (p in arr) {
+          invariant(
+            !(p.mapper is ParallelMapper _),
+            "Transient EagerDir storage is not supported with ParallelMapper",
+          )
+        }
+      };
+      invariant(
+        parentCount <= 1,
+        "Transient EagerDir storage is only supported for single-parent 1-mapper directories",
+      )
+    };
     (context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetEagerDir(childName)
     ) match {
