@@ -610,12 +610,12 @@ fun ensureBackend(
 fun checkSupported(config: Config.Config): void {
   if (config.asan) {
     throw SkipError.CompileFailureException{
-      message => "--asan is not supported by the reactive backend; pass --no-incremental-backend.\n",
+      message => "--asan is not supported.\n",
     }
   };
   if (config.sampleRate != 0) {
     throw SkipError.CompileFailureException{
-      message => "--sample-rate is not supported by the reactive backend; pass --no-incremental-backend.\n",
+      message => "--sample-rate is not supported.\n",
     }
   }
 }

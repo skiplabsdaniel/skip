@@ -590,7 +590,7 @@ run_cli_asan_rejected() {
       --asan --export-function-as main=skip_main -O0 -o "min-asan.bin" min.sk \
       > "min-asan.log" 2>&1); then
     echo "FAIL --asan: unexpectedly succeeded"; return 1
-  elif ! grep -q -- "--no-incremental-backend" "$out/min-asan.log"; then
+  elif ! grep -q -- "--asan is not supported" "$out/min-asan.log"; then
     echo "FAIL --asan: missing guidance in diagnostic"; return 1
   else
     echo "ok   --asan rejected"

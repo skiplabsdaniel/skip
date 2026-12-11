@@ -1,10 +1,10 @@
 # Reactive incremental backend
 
-Default backend of `skc` (`--incremental-backend`, default `true`; disable with
-`--no-incremental-backend` to select the sequential pipeline). Design notes:
+Backend of `skc` (used for both persistent `--init`/`--data` builds and
+disposable `--one-shot` builds). Design notes:
 [SPECIALIZATION.md](SPECIALIZATION.md), [LOWERING.md](LOWERING.md),
-[CODEGEN.md](CODEGEN.md), [DWARF.md](DWARF.md). Differences with the
-sequential backend: [DIFFERENCES.md](DIFFERENCES.md).
+[CODEGEN.md](CODEGEN.md), [DWARF.md](DWARF.md). Historical comparison with the
+removed sequential backend: [DIFFERENCES.md](DIFFERENCES.md).
 
 ## Layout
 

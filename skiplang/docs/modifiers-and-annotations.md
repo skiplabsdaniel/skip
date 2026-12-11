@@ -564,8 +564,7 @@ extend a base class — violating that is a compile error during naming (caught 
 > while write-barrier escape detection falls back to a safe O(1) merge if
 > caller-owned objects were mutated to point into the `@gc` scope. `localGC()`
 > triggers a major collection (`SKIP_gc_collect()`), and `@no_gc` suppresses an
-> explicit `@gc` annotation on the same function. Under `--no-gc` (or
-> `--one-shot` / `--no-incremental-backend`), the classic obstack runtime is
+> explicit `@gc` annotation on the same function. Under `--no-gc`, the classic obstack runtime is
 > used where `SKIP_Obstack_collect{,0,1}` are no-ops and `@gc` / `@no_gc` have
 > no runtime effect. What follows describes what the annotations tell the
 > *compiler*.

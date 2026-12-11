@@ -178,15 +178,6 @@ class ReactiveModeParityTests(unittest.TestCase):
             ),
             inc_2,
         )
-        self.assertEqual(
-            self.compile_and_run(
-                sources,
-                self.root / "seq_s2",
-                ["--no-incremental-backend"],
-            ),
-            inc_2,
-        )
-
         # State 3: revert `Op::eval` back to `final`, retract subclasses back
         # to 1 concrete live subtype, mutate `AddOp` layout with a GC-pointer
         # field + `with`, drop `Cell<Int>` match arm and add `Cell<Bool>`.
@@ -235,12 +226,11 @@ class ReactiveModeParityTests(unittest.TestCase):
         inc_3 = self.build_incremental_and_run(sources)
         expected_3 = "k:26|14|20|other,s:hi,b:true"
         self.assertEqual(inc_3, expected_3)
-        # Verify full 4-way parity: incremental reactive == cold reactive
-        # (--verify) == --one-shot == --no-incremental-backend.
+        # Verify full 3-way parity: incremental reactive == cold reactive
+        # (--verify) == --one-shot.
         for label, flags in (
             ("cold_reactive", ["--verify"]),
             ("oneshot", ["--one-shot"]),
-            ("sequential", ["--no-incremental-backend"]),
         ):
             with self.subTest(backend=label):
                 out = self.compile_and_run(
