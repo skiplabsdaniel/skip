@@ -27,6 +27,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -138,6 +139,19 @@ size_t* capacity = NULL;
 // file-backed limit.
 static int sk_data_fd = -1;
 static int sk_blobs_fd = -1;
+
+// Bounds of the initial anonymous graph and blobs heaps retained read-only
+// after a deferred `sk_open_persistent_heap()` call so live stack/GC/obstack
+// references survive while `intern.c` deep-copies them before persisting.
+char* sk_bootstrap_heap_start = NULL;
+char* sk_bootstrap_heap_end = NULL;
+char* sk_bootstrap_blobs_start = NULL;
+char* sk_bootstrap_blobs_end = NULL;
+static void* sk_anon_mapping_base = NULL;
+static void* sk_anon_blobs_base = NULL;
+#ifdef __APPLE__
+static char** sk_saved_argv = NULL;
+#endif
 
 /*****************************************************************************/
 /* Gensym. */
@@ -741,12 +755,12 @@ void sk_commit(Contexts new_root, uint32_t sync) {
 typedef struct file_mapping file_mapping_t;
 
 // A persistent heap holds absolute pointers into the executable that wrote it
-// (vtables, type descriptors, constants), so only that exact executable may
-// reopen it. The header records the executable's GNU build-id: the linker
-// derives it from the linked contents, so it is stable when the same inputs
-// are rebuilt (e.g. in a fresh checkout) and changes with any change to code,
-// runtime, layouts, flags or toolchain (#1606).
-#define SK_MAPPING_MAGIC 0x35504d4e504b53ULL  // "SKPNMP5" (little-endian)
+// (vtables, type descriptors, closures, constants), so only that exact image
+// loaded at the same base address may reopen it. The header records both the
+// image's GNU build-id / Mach-O LC_UUID (#1606) and its runtime `image_base`
+// so a PIC/ASLR shared library (`.so`/`.dylib`) loaded at a different address
+// is rejected cleanly instead of segfaulting on stale vtable/code pointers.
+#define SK_MAPPING_MAGIC 0x36504d4e504b53ULL  // "SKPNMP6" (little-endian)
 #define SK_BLOBS_MAGIC 0x34424c42504b53ULL    // "SKPBLB4" (little-endian)
 #define SK_BUILD_ID_MAX 64
 
@@ -754,6 +768,7 @@ typedef struct {
   uint64_t magic;
   file_mapping_t* bottom_addr;
   uint64_t db_nonce;
+  uint64_t image_base;
   uint32_t build_id_size;
   unsigned char build_id[SK_BUILD_ID_MAX];
 } file_mapping_header_t;
@@ -799,10 +814,14 @@ static int sk_flock(int fd, int operation) {
 /*****************************************************************************/
 
 #ifdef __ELF__
-// Defined by the linker at the start of the executable's ELF header. Weak, so
-// a link without it yields NULL instead of failing.
+// Defined by the linker at the start of the ELF image containing this code
+// (main executable or shared library). Weak, so a link without it yields NULL.
 extern const Elf64_Ehdr __ehdr_start
     __attribute__((weak, visibility("hidden")));
+
+static uint64_t sk_read_image_base(void) {
+  return (uint64_t)(uintptr_t)&__ehdr_start;
+}
 
 // Copies the NT_GNU_BUILD_ID note of the object containing this code into
 // `out` and returns its size, or 0 when it has none.
@@ -851,11 +870,22 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   return 0;
 }
 #elif defined(__APPLE__)
+// Returns the load base of the Mach-O image containing this code (main
+// executable or `.dylib`), falling back to image 0 if dladdr fails.
+static uint64_t sk_read_image_base(void) {
+  Dl_info info;
+  if (dladdr((const void*)&sk_read_image_base, &info) != 0 &&
+      info.dli_fbase != NULL) {
+    return (uint64_t)(uintptr_t)info.dli_fbase;
+  }
+  return (uint64_t)(uintptr_t)_dyld_get_image_header(0);
+}
+
 // Mach-O has no GNU build-id; ld64 always records an LC_UUID derived from the
 // linked contents, which plays the same role.
 static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   const struct mach_header_64* mh =
-      (const struct mach_header_64*)_dyld_get_image_header(0);
+      (const struct mach_header_64*)(uintptr_t)sk_read_image_base();
   if (mh == NULL || mh->magic != MH_MAGIC_64) {
     return 0;
   }
@@ -874,6 +904,10 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   return 0;
 }
 #else
+static uint64_t sk_read_image_base(void) {
+  return 0;
+}
+
 static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   (void)out;
   (void)max;
@@ -881,11 +915,12 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
 }
 #endif
 
-// Fills `header` with this executable's identity. A persistent heap cannot be
-// checked without one, so refuse to create or load it.
+// Fills `header` with this image's identity and runtime load base. A persistent
+// heap cannot be checked without one, so refuse to create or load it.
 static void sk_mapping_identity(file_mapping_header_t* header) {
   memset(header, 0, sizeof(*header));
   header->magic = SK_MAPPING_MAGIC;
+  header->image_base = sk_read_image_base();
   header->build_id_size = sk_read_build_id(header->build_id, SK_BUILD_ID_MAX);
   if (header->build_id_size == 0) {
     fprintf(stderr,
@@ -987,6 +1022,9 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
     bmap = (blob_mapping_t*)mmap(NULL, initial, prot,
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                                  -1, 0);
+    if (bmap != MAP_FAILED) {
+      sk_anon_blobs_base = bmap;
+    }
   } else {
     char* bpath = sk_blobs_path(fileName);
     bfd = open(bpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1119,6 +1157,9 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
     initial = icapacity;
     mapping = mmap(NULL, initial, prot,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mapping != MAP_FAILED) {
+      sk_anon_mapping_base = mapping;
+    }
   } else {
     size_t max_file_cap =
         (size_t)((uintptr_t)BLOBS_BOTTOM_ADDR - (uintptr_t)BOTTOM_ADDR);
@@ -1256,6 +1297,14 @@ void sk_load_mapping(char* fileName) {
             "executable (build-id mismatch); delete it and rerun with "
             "--init\n",
             fileName);
+    exit(ERROR_MAPPING_VERSION);
+  }
+  if (meta.header.image_base != identity.image_base) {
+    fprintf(stderr,
+            "Error: cannot reload %s: image load address changed "
+            "(ASLR/PIC: was 0x%" PRIx64 ", now 0x%" PRIx64
+            "); persistent mmap requires a fixed load address\n",
+            fileName, meta.header.image_base, identity.image_base);
     exit(ERROR_MAPPING_VERSION);
   }
 
@@ -1708,8 +1757,12 @@ static void sk_disable_aslr(char** argv) {
 }
 #endif  // __APPLE__
 
-int sk_is_nofile_mode() {
+int sk_is_nofile_mode(void) {
   return (ginfo->fileName == NULL);
+}
+
+uint32_t SKIP_is_nofile_mode(void) {
+  return (uint32_t)sk_is_nofile_mode();
 }
 
 /*****************************************************************************/
@@ -1719,8 +1772,15 @@ int sk_is_nofile_mode() {
 extern SKIP_gc_type_t* epointer_ty;
 
 void SKIP_memory_init(int argc, char** argv) {
+#ifdef __APPLE__
+  sk_saved_argv = argv;
+#endif
   int is_create = 0;
-  char* fileName = parse_args(argc, argv, &is_create);
+  char* fileName = NULL;
+  int cli_enabled = !SKIP_disable_runtime_cli_args();
+  if (cli_enabled) {
+    fileName = parse_args(argc, argv, &is_create);
+  }
 
 #ifdef __APPLE__
   if (fileName != NULL) {
@@ -1729,7 +1789,8 @@ void SKIP_memory_init(int argc, char** argv) {
 #endif
 
   if (is_create || fileName == NULL) {
-    size_t capacity = parse_capacity(argc, argv);
+    size_t capacity =
+        cli_enabled ? parse_capacity(argc, argv) : parse_capacity(0, NULL);
     sk_create_mapping(fileName, capacity);
   } else {
     sk_load_mapping(fileName);
@@ -1743,6 +1804,84 @@ void SKIP_memory_init(int argc, char** argv) {
 
   char* obj = sk_get_external_pointer();
   epointer_ty = get_gc_type(obj);
+}
+
+static void sk_protect_bootstrap_mapping(void* base, char* head) {
+  if (base == NULL || head <= (char*)base) return;
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size > 0) {
+    size_t ps = (size_t)page_size;
+    size_t used = (size_t)(head - (char*)base);
+    size_t prot_len = (used + ps - 1) & ~(ps - 1);
+    (void)mprotect(base, prot_len, PROT_READ);
+  }
+}
+
+void sk_open_persistent_heap(const char* fileName, int is_create,
+                             size_t icapacity) {
+  if (fileName == NULL || fileName[0] == '\0') {
+    fprintf(stderr, "Error: persistent heap path must not be empty\n");
+    exit(ERROR_ARG_PARSE);
+  }
+  if (!sk_is_nofile_mode()) {
+    fprintf(stderr, "Error: persistent heap is already open\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (ginfo->contexts != NULL) {
+    fprintf(
+        stderr,
+        "Error: cannot open persistent heap after SKStore context creation\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (sk_external_pointers != NULL) {
+    fprintf(stderr,
+            "Error: cannot open persistent heap after creating external "
+            "pointers\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+
+#ifdef __APPLE__
+  if (sk_saved_argv != NULL) {
+    sk_disable_aslr(sk_saved_argv);
+  }
+#endif
+
+  void* old_base = sk_anon_mapping_base;
+  char* old_start = (char*)ginfo;
+  char* old_head = ginfo->head;
+  void* old_blobs_base = sk_anon_blobs_base;
+  char* old_blobs_start = (char*)binfo;
+  char* old_blobs_head = binfo != NULL ? binfo->head : NULL;
+
+  if (is_create) {
+    size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
+    sk_create_mapping((char*)fileName, cap);
+  } else {
+    sk_load_mapping((char*)fileName);
+  }
+
+#ifdef __APPLE__
+  sk_global_lock_open(fileName);
+#endif
+
+  // Retain both initial anonymous heaps (graph + blobs) read-only so any live
+  // local/GC references created before this call remain valid, while intern.c
+  // deep-copies any pointer into either range before persisting it.
+  sk_bootstrap_heap_start = old_start;
+  sk_bootstrap_heap_end = old_head;
+  sk_bootstrap_blobs_start = old_blobs_start;
+  sk_bootstrap_blobs_end = old_blobs_head;
+  sk_protect_bootstrap_mapping(old_base, old_head);
+  sk_protect_bootstrap_mapping(old_blobs_base, old_blobs_head);
+
+  sk_rebind_consts_for_persistent_heap(is_create);
+}
+
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity) {
+  sk_string_check_c_safe(path_obj);
+  size_t cap = capacity > 0 ? (size_t)capacity : 0;
+  sk_open_persistent_heap(path_obj, is_create != 0, cap);
 }
 
 /*****************************************************************************/
