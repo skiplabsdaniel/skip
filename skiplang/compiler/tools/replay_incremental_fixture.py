@@ -114,9 +114,9 @@ def main():
         parser.error("The target must be inside the monitored scratch root")
     if Path(args.label).name != args.label or args.label in (".", ".."):
         parser.error("The label must be one directory name")
-    source = args.fixture / "skiplang/compiler/src/skipError.sk"
+    source = args.fixture / "skiplang/compiler/src/frontend/skipError.sk"
     frozen = subprocess.check_output(
-        ["git", "show", "HEAD:skiplang/compiler/src/skipError.sk"],
+        ["git", "show", "HEAD:skiplang/compiler/src/frontend/skipError.sk"],
         cwd=args.fixture,
     )
     original_stat = source.stat()
