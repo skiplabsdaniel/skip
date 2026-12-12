@@ -231,6 +231,10 @@ static void child_create_and_persist(const char* path) {
 
   sk_open_persistent_heap(path, 1, 2 * 1024 * 1024);
   assert(!sk_is_nofile_mode());
+  // Unused VA tails of both 4 MiB anonymous bootstrap heaps must be munmap'd.
+  assert(sk_bootstrap_va_len > 0 && sk_bootstrap_va_len < 4 * 1024 * 1024);
+  assert(sk_bootstrap_blobs_va_len > 0 &&
+         sk_bootstrap_blobs_va_len < 4 * 1024 * 1024);
 
   // All const global slots must now point into the persistent mapping, and
   // cross-constant sharing between slot4 and slot1 must be preserved.
@@ -364,18 +368,65 @@ static void child_changing_const_fails(const char* path) {
 
   void* slot1 = NULL;
   void* slot2 = NULL;
-  slot1 = SKIP_intern_const(make_obstack_string("const-DIFFERENT"), &slot1);
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  // Diverge on slot #2 (after matching slot #1) to verify two-pass validation.
+  slot2 = SKIP_intern(make_obstack_string("const-DIFFERENT"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  // Must exit cleanly with ERROR_CHANGING_CONST.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_const_count_mismatch_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
   slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
   SKIP_register_const_slot(&slot2);
   sk_persist_consts();
   SKIP_destroy_Obstack(saved);
 
-  // Must exit with ERROR_CHANGING_CONST.
+  // File has 5 constants, process has 2 -> must fail with ERROR_MAPPING_MEMORY.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_zero_consts_mismatch_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  // File has 5 constants, process has 0 -> must fail with ERROR_MAPPING_MEMORY.
   sk_open_persistent_heap(path, 0, 0);
 }
 
 static void child_double_open_fails(const char* path) {
   sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
   sk_open_persistent_heap(path, 0, 0);
   // Second call must fail with ERROR_MAPPING_FAILED.
   sk_open_persistent_heap(path, 0, 0);
@@ -414,14 +465,24 @@ int main(void) {
     cleanup_paths(path);
     return 4;
   }
-  if (run_in_child(child_double_open_fails, path) != ERROR_MAPPING_FAILED) {
+  if (run_in_child(child_const_count_mismatch_fails, path) !=
+      ERROR_MAPPING_MEMORY) {
     cleanup_paths(path);
     return 5;
+  }
+  if (run_in_child(child_zero_consts_mismatch_fails, path) !=
+      ERROR_MAPPING_MEMORY) {
+    cleanup_paths(path);
+    return 6;
+  }
+  if (run_in_child(child_double_open_fails, path) != ERROR_MAPPING_FAILED) {
+    cleanup_paths(path);
+    return 7;
   }
   if (run_in_child(child_open_after_context_fails, path) !=
       ERROR_MAPPING_FAILED) {
     cleanup_paths(path);
-    return 6;
+    return 8;
   }
 
   cleanup_paths(path);

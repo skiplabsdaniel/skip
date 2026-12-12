@@ -12,6 +12,6 @@
 // `SKIP_disable_runtime_cli_args` (returning non-zero) overrides it cleanly on
 // ELF, Mach-O, and ThinLTO without breaking downstream binaries (`skjs`,
 // `mistigri`, etc.) that still rely on C runtime flag parsing.
-int32_t SKIP_disable_runtime_cli_args(void) {
+__attribute__((weak)) int32_t SKIP_disable_runtime_cli_args(void) {
   return 0;
 }

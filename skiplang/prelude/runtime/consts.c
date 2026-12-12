@@ -26,6 +26,7 @@
 
 // pconsts = persistent consts (the array is in the persistent heap).
 extern void*** pconsts;
+extern size_t* pconsts_len;
 size_t pconsts_count = 0;
 
 // mconsts = malloced consts (the array is allocated with malloc).
@@ -46,6 +47,13 @@ void SKIP_unsafe_disable_new_const_mode(void) {
 
 static char* sk_new_const_slot(char* cst, void** slot) {
   if ((*pconsts) != NULL) {
+    if (pconsts_len != NULL && pconsts_count >= *pconsts_len) {
+      fprintf(stderr,
+              "Error: persistent mapping constants count mismatch "
+              "(file has %zu)\n",
+              *pconsts_len);
+      exit(ERROR_MAPPING_MEMORY);
+    }
     void* pcst = (*pconsts)[pconsts_count];
     if (SKIP_isEq(pcst, cst) == 0) {
       pconsts_count++;
@@ -146,6 +154,9 @@ void sk_persist_consts(void) {
   if ((*pconsts) != NULL) return;
   sk_global_lock();
   *pconsts = (void**)sk_palloc(mconsts_count * sizeof(void*));
+  if (pconsts_len != NULL) {
+    *pconsts_len = mconsts_count;
+  }
   if (mconsts_count > 0) {
     memcpy(*pconsts, mconsts, mconsts_count * sizeof(void*));
   }
@@ -163,17 +174,37 @@ void sk_persist_consts(void) {
 
 void sk_rebind_consts_for_persistent_heap(int is_create) {
   if (mconsts == NULL) {
-    if (is_create && (*pconsts) == NULL) {
-      sk_global_lock();
-      *pconsts = (void**)sk_palloc(0);
-      sk_global_unlock();
+    if (is_create) {
+      if ((*pconsts) == NULL) {
+        sk_global_lock();
+        *pconsts = (void**)sk_palloc(0);
+        if (pconsts_len != NULL) {
+          *pconsts_len = 0;
+        }
+        sk_global_unlock();
+      }
+      return;
     }
+    sk_global_lock();
+    if (pconsts_len != NULL && *pconsts_len != 0) {
+      size_t expected = *pconsts_len;
+      sk_global_unlock();
+      fprintf(stderr,
+              "Error: persistent mapping constants count mismatch "
+              "(file has %zu, process has 0)\n",
+              expected);
+      exit(ERROR_MAPPING_MEMORY);
+    }
+    sk_global_unlock();
     return;
   }
 
   if (is_create) {
     sk_global_lock();
     *pconsts = (void**)sk_palloc(mconsts_count * sizeof(void*));
+    if (pconsts_len != NULL) {
+      *pconsts_len = mconsts_count;
+    }
     sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
     for (size_t i = 0; i < mconsts_count; i++) {
       void* new_ptr = sk_intern_shared_with_ro_fwd(mconsts[i], &ro_fwd);
@@ -188,22 +219,45 @@ void sk_rebind_consts_for_persistent_heap(int is_create) {
     return;
   }
 
+  sk_global_lock();
   if ((*pconsts) == NULL) {
     if (mconsts_count > 0) {
+      sk_global_unlock();
       fprintf(stderr, "Error: persistent mapping is missing constants table\n");
       exit(ERROR_MAPPING_MEMORY);
     }
     sk_free_mconsts();
+    sk_global_unlock();
     return;
   }
 
+  if (pconsts_len != NULL && *pconsts_len != mconsts_count) {
+    size_t expected = *pconsts_len;
+    sk_global_unlock();
+    fprintf(stderr,
+            "Error: persistent mapping constants count mismatch "
+            "(file has %zu, process has %zu)\n",
+            expected, mconsts_count);
+    exit(ERROR_MAPPING_MEMORY);
+  }
+
+  // Pass 1: validate every constant before mutating any global slot so a
+  // diverging constant never leaves half-rebound state.
+  if (!unsafe_new_const_mode) {
+    for (size_t i = 0; i < mconsts_count; i++) {
+      void* pcst = (*pconsts)[i];
+      if (SKIP_isEq(pcst, mconsts[i]) != 0) {
+        sk_global_unlock();
+        fprintf(stderr, "Cannot have a changing constant in persistent mode\n");
+        exit(ERROR_CHANGING_CONST);
+      }
+    }
+  }
+
+  // Pass 2: rebind all matching global slots atomically under sk_global_lock.
   for (size_t i = 0; i < mconsts_count; i++) {
     void* pcst = (*pconsts)[i];
-    if (SKIP_isEq(pcst, mconsts[i]) != 0) {
-      if (!unsafe_new_const_mode) {
-        fprintf(stderr, "Cannot have a changing constant in persistent mode\n");
-        SKIP_throw_cruntime(ERROR_CHANGING_CONST);
-      }
+    if (unsafe_new_const_mode && SKIP_isEq(pcst, mconsts[i]) != 0) {
       continue;
     }
     if (mconst_slots != NULL && mconst_slots[i] != NULL) {
@@ -212,4 +266,5 @@ void sk_rebind_consts_for_persistent_heap(int is_create) {
   }
   pconsts_count = mconsts_count;
   sk_free_mconsts();
+  sk_global_unlock();
 }

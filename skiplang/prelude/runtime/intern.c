@@ -397,12 +397,13 @@ typedef struct {
 } sk_ro_fwd_t;
 #else
 static inline int sk_is_bootstrap_heap(void* ptr) {
+  uintptr_t p = (uintptr_t)ptr;
   return (sk_bootstrap_heap_start != NULL &&
-          sk_bootstrap_heap_start <= (char*)ptr &&
-          (char*)ptr < sk_bootstrap_heap_end) ||
+          (uintptr_t)sk_bootstrap_heap_start <= p &&
+          p < (uintptr_t)sk_bootstrap_heap_end) ||
          (sk_bootstrap_blobs_start != NULL &&
-          sk_bootstrap_blobs_start <= (char*)ptr &&
-          (char*)ptr < sk_bootstrap_blobs_end);
+          (uintptr_t)sk_bootstrap_blobs_start <= p &&
+          p < (uintptr_t)sk_bootstrap_blobs_end);
 }
 
 void sk_ro_fwd_free(sk_ro_fwd_t* m) {
@@ -674,10 +675,9 @@ void* SKIP_intern_shared(void* obj) {
                        ? sk_intern_gc_owns_hook(toCopy)
                        : 0;
 #ifdef SKIP64
-    int bootstrap_owned =
-        (obstack_idx >= nbr_pages && gc_owned == 0)
-            ? sk_is_bootstrap_heap(toCopy)
-            : 0;
+    int bootstrap_owned = (obstack_idx >= nbr_pages && gc_owned == 0)
+                              ? sk_is_bootstrap_heap(toCopy)
+                              : 0;
 #else
     int bootstrap_owned = 0;
 #endif

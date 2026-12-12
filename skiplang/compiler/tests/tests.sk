@@ -3065,12 +3065,22 @@ private fun deferredPersistentHeap(): void {
         "const kOuter: Array<Array<String>> = Array[kLabels, kLabels];\n" +
         "const kPair: (Array<String>, Array<String>) = (Array[\"p1\"], Array[\"p2\"]);\n" +
         "const kNums: Array<Int> = Array[10, 20, 30];\n" +
+        "// Runtime-computed constants that cannot be constant-folded to .rodata\n" +
+        "// on either backend (exercises SKIP_intern / SKIP_register_const_slot).\n" +
+        "const kDynLabels: Array<String> = Array[\"alpha\", \"beta\", \"gamma\"].map(x -> x + \"!\");\n" +
+        "const kDynOuter: Array<Array<String>> = Array[kDynLabels, kDynLabels];\n" +
+        "const kDynPair: (Array<String>, Array<String>) = (\n" +
+        "  Array[\"p1\"].map(x -> x + \"!\"),\n" +
+        "  Array[\"p2\"].map(x -> x + \"!\"),\n" +
+        ");\n" +
+        "const kDynNums: Array<Int> = Array[10, 20, 30].map(x -> x + 1);\n" +
         "class StoredLabels(items: Array<String>) extends SKStore.File\n" +
         "class StoredNums(items: Array<Int>) extends SKStore.File\n" +
         "@no_inline\n" +
         "fun doInit(preOpenLabels: Array<String>, preOpenNums: Array<Int>): void {\n" +
         "  localGC();\n" +
         "  invariant(Runtime.phys_eq(kOuter[0], kLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynOuter[0], kDynLabels));\n" +
         "  ctx = SKStore.run(context ~> {\n" +
         "    _ = context.mkdir(\n" +
         "      SKStore.SID::keyType,\n" +
@@ -3081,6 +3091,9 @@ private fun deferredPersistentHeap(): void {
         "        (SKStore.SID(\"preopen\"), StoredLabels(preOpenLabels)),\n" +
         "        (SKStore.SID(\"pair0\"), StoredLabels(kPair.i0)),\n" +
         "        (SKStore.SID(\"pair1\"), StoredLabels(kPair.i1)),\n" +
+        "        (SKStore.SID(\"dyn\"), StoredLabels(kDynLabels)),\n" +
+        "        (SKStore.SID(\"dyn0\"), StoredLabels(kDynPair.i0)),\n" +
+        "        (SKStore.SID(\"dyn1\"), StoredLabels(kDynPair.i1)),\n" +
         "      ],\n" +
         "    );\n" +
         "    _ = context.mkdir(\n" +
@@ -3090,16 +3103,18 @@ private fun deferredPersistentHeap(): void {
         "      Array[\n" +
         "        (SKStore.SID(\"rebound\"), StoredNums(kNums)),\n" +
         "        (SKStore.SID(\"preopen\"), StoredNums(preOpenNums)),\n" +
+        "        (SKStore.SID(\"dyn\"), StoredNums(kDynNums)),\n" +
         "      ],\n" +
         "    )\n" +
         "  });\n" +
         "  SKStore.gContextInit(ctx.clone());\n" +
-        "  print_raw(\"INIT:\" + kLabels.join(\",\"))\n" +
+        "  print_raw(\"INIT:\" + kLabels.join(\",\") + \":\" + kDynLabels.join(\",\"))\n" +
         "}\n" +
         "@no_inline\n" +
         "fun doLoad(): void {\n" +
         "  localGC();\n" +
         "  invariant(Runtime.phys_eq(kOuter[0], kLabels));\n" +
+        "  invariant(Runtime.phys_eq(kDynOuter[0], kDynLabels));\n" +
         "  out = SKStore.runWithResult(ctx ~> {\n" +
         "    dir = SKStore.EHandle(\n" +
         "      SKStore.SID::keyType,\n" +
@@ -3115,10 +3130,22 @@ private fun deferredPersistentHeap(): void {
         "    r2 = dir.get(ctx, SKStore.SID(\"preopen\")).items;\n" +
         "    p0 = dir.get(ctx, SKStore.SID(\"pair0\")).items;\n" +
         "    p1 = dir.get(ctx, SKStore.SID(\"pair1\")).items;\n" +
+        "    d1 = dir.get(ctx, SKStore.SID(\"dyn\")).items;\n" +
+        "    dp0 = dir.get(ctx, SKStore.SID(\"dyn0\")).items;\n" +
+        "    dp1 = dir.get(ctx, SKStore.SID(\"dyn1\")).items;\n" +
         "    n1 = ndir.get(ctx, SKStore.SID(\"rebound\")).items;\n" +
         "    n2 = ndir.get(ctx, SKStore.SID(\"preopen\")).items;\n" +
-        "    sameAll = Runtime.phys_eq(kLabels, r1) && Runtime.phys_eq(kPair.i0, p0) && Runtime.phys_eq(kPair.i1, p1) && Runtime.phys_eq(kNums, n1);\n" +
-        "    \"LOAD:\" + sameAll.toString() + \":\" + r1.join(\",\") + \":\" + r2.join(\",\") + \":\" + n2.map(x -> x.toString()).join(\",\")\n" +
+        "    dn1 = ndir.get(ctx, SKStore.SID(\"dyn\")).items;\n" +
+        "    sameAll =\n" +
+        "      Runtime.phys_eq(kLabels, r1) &&\n" +
+        "      Runtime.phys_eq(kPair.i0, p0) &&\n" +
+        "      Runtime.phys_eq(kPair.i1, p1) &&\n" +
+        "      Runtime.phys_eq(kNums, n1) &&\n" +
+        "      Runtime.phys_eq(kDynLabels, d1) &&\n" +
+        "      Runtime.phys_eq(kDynPair.i0, dp0) &&\n" +
+        "      Runtime.phys_eq(kDynPair.i1, dp1) &&\n" +
+        "      Runtime.phys_eq(kDynNums, dn1);\n" +
+        "    \"LOAD:\" + sameAll.toString() + \":\" + r1.join(\",\") + \":\" + r2.join(\",\") + \":\" + d1.join(\",\") + \":\" + n2.map(x -> x.toString()).join(\",\")\n" +
         "  });\n" +
         "  print_raw(out.fromSuccess())\n" +
         "}\n" +
@@ -3126,8 +3153,8 @@ private fun deferredPersistentHeap(): void {
         "  args = Environ.args().collect(Array);\n" +
         "  mode = args[1];\n" +
         "  dbPath = args[2];\n" +
-        "  preOpenLabels = kLabels;\n" +
-        "  preOpenNums = kNums;\n" +
+        "  preOpenLabels = kDynLabels;\n" +
+        "  preOpenNums = kDynNums;\n" +
         "  // Even though --init/--data were passed on argv, SKIP_disable_runtime_cli_args\n" +
         "  // kept the C runtime in anonymous mode so Skip handles them itself.\n" +
         "  invariant(!Runtime.isPersistentHeapOpen());\n" +
@@ -3154,12 +3181,12 @@ private fun deferredPersistentHeap(): void {
       T.expectTrue(compiled.success(), `${tag}: ${compiled.stderr}`);
       r1 = System.subprocess(Array[bin, "--init", db]).fromSuccess();
       T.expectTrue(r1.success(), `${tag} init: ${r1.stderr}`);
-      T.expectEq(r1.stdout, "INIT:alpha,beta,gamma");
+      T.expectEq(r1.stdout, "INIT:alpha,beta,gamma:alpha!,beta!,gamma!");
       r2 = System.subprocess(Array[bin, "--data", db]).fromSuccess();
       T.expectTrue(r2.success(), `${tag} load: ${r2.stderr}`);
       T.expectEq(
         r2.stdout,
-        "LOAD:true:alpha,beta,gamma:alpha,beta,gamma:10,20,30",
+        "LOAD:true:alpha,beta,gamma:alpha!,beta!,gamma!:alpha!,beta!,gamma!:11,21,31",
       );
     };
   } catch {

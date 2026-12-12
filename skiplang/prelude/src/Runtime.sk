@@ -40,9 +40,17 @@ untracked fun isPersistentHeapOpen(): Bool {
 }
 
 // One-way switch from the initial anonymous heap to a persistent mmap file at
-// `path`. Must be called before creating any SKStore.Context or external
-// pointer. When `capacity` is None(), falls back to SKIP_CAPACITY or the
-// runtime default (64 GiB).
+// `path`.
+//
+// Preconditions:
+// - Must be called while single-threaded (before spawning `parallel_map`
+//   workers or FFI threads) and before creating any `SKStore.Context` or
+//   `ExternalPointer`.
+// - `capacity` is only valid when `create => true` (when `None()`, falls back
+//   to `SKIP_CAPACITY`, then the runtime default of 64 GiB).
+// - On macOS (PIE/ASLR), opening a persistent heap from an ASLR-enabled
+//   process may re-exec the binary from `main()` with ASLR disabled; call
+//   `Runtime.openPersistentHeap` before any non-idempotent side effects.
 untracked fun openPersistentHeap(
   path: String,
 ){
@@ -51,6 +59,10 @@ untracked fun openPersistentHeap(
 }: void {
   cap = capacity match {
   | Some(c) ->
+    invariant(
+      create,
+      "persistent heap capacity is only valid with create => true",
+    );
     invariant(c > 0, "persistent heap capacity must be positive");
     c
   | None() -> 0

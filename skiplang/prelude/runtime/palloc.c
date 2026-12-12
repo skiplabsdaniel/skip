@@ -125,6 +125,7 @@ typedef struct sk_pool {
 /*****************************************************************************/
 
 void*** pconsts = NULL;
+size_t* pconsts_len = NULL;
 
 /*****************************************************************************/
 /* Database capacity. */
@@ -148,7 +149,13 @@ char* sk_bootstrap_heap_end = NULL;
 char* sk_bootstrap_blobs_start = NULL;
 char* sk_bootstrap_blobs_end = NULL;
 static void* sk_anon_mapping_base = NULL;
+static size_t sk_anon_mapping_size = 0;
 static void* sk_anon_blobs_base = NULL;
+static size_t sk_anon_blobs_size = 0;
+static uintptr_t sk_bootstrap_va_start = 0;
+static size_t sk_bootstrap_va_len = 0;
+static uintptr_t sk_bootstrap_blobs_va_start = 0;
+static size_t sk_bootstrap_blobs_va_len = 0;
 #ifdef __APPLE__
 static char** sk_saved_argv = NULL;
 #endif
@@ -789,6 +796,7 @@ struct file_mapping {
   uint64_t gid;
   size_t capacity;
   void** pconsts;
+  size_t pconsts_count;
   char persistent_fileName[1];
 };
 _Static_assert(sizeof(blob_mapping_t) <= SK_SEG_SIZE,
@@ -1010,6 +1018,28 @@ static int sk_grow_blob_mapping(size_t size) {
   return 1;
 }
 
+static int sk_ranges_overlap(uintptr_t a_start, size_t a_len, uintptr_t b_start,
+                             size_t b_len) {
+  if (a_len == 0 || b_len == 0) return 0;
+  uintptr_t a_end = a_start + a_len;
+  uintptr_t b_end = b_start + b_len;
+  return a_start < b_end && b_start < a_end;
+}
+
+static void sk_check_no_bootstrap_overlap(void* target_addr, size_t map_size) {
+  uintptr_t t = (uintptr_t)target_addr;
+  if (sk_ranges_overlap(t, map_size, sk_bootstrap_va_start,
+                        sk_bootstrap_va_len) ||
+      sk_ranges_overlap(t, map_size, sk_bootstrap_blobs_va_start,
+                        sk_bootstrap_blobs_va_len)) {
+    fprintf(stderr,
+            "Error: persistent mapping at %p (%zu bytes) overlaps retained "
+            "anonymous bootstrap heap\n",
+            target_addr, map_size);
+    exit(ERROR_MAPPING_FAILED);
+  }
+}
+
 static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
                                    uint64_t nonce) {
   blob_mapping_t* bmap;
@@ -1024,6 +1054,7 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
                                  -1, 0);
     if (bmap != MAP_FAILED) {
       sk_anon_blobs_base = bmap;
+      sk_anon_blobs_size = initial;
     }
   } else {
     char* bpath = sk_blobs_path(fileName);
@@ -1042,6 +1073,7 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
       perror("ERROR: could not size persistent blobs mapping");
       exit(ERROR_FILE_IO);
     }
+    sk_check_no_bootstrap_overlap(BLOBS_BOTTOM_ADDR, icapacity);
     bmap = (blob_mapping_t*)mmap(BLOBS_BOTTOM_ADDR, icapacity, prot,
                                  MAP_SHARED | MAP_FIXED, bfd, 0);
     if (bmap != MAP_FAILED && sk_flock(bfd, LOCK_SH) != 0) {
@@ -1114,6 +1146,7 @@ static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
   free(bpath);
   size_t fsize = (size_t)(raw_size - 1);
   size_t map_size = bmeta.capacity > fsize ? bmeta.capacity : fsize;
+  sk_check_no_bootstrap_overlap(bmeta.bottom_addr, map_size);
   blob_mapping_t* bmap =
       (blob_mapping_t*)mmap(bmeta.bottom_addr, map_size, PROT_READ | PROT_WRITE,
                             MAP_SHARED | MAP_FIXED, bfd, 0);
@@ -1159,6 +1192,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (mapping != MAP_FAILED) {
       sk_anon_mapping_base = mapping;
+      sk_anon_mapping_size = initial;
     }
   } else {
     size_t max_file_cap =
@@ -1186,6 +1220,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
       perror("ERROR: could not size persistent mapping");
       exit(ERROR_FILE_IO);
     }
+    sk_check_no_bootstrap_overlap(BOTTOM_ADDR, icapacity);
     mapping = mmap(BOTTOM_ADDR, icapacity, prot, MAP_SHARED | MAP_FIXED, fd, 0);
   }
 
@@ -1211,6 +1246,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   gid = &mapping->gid;
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
+  pconsts_len = &mapping->pconsts_count;
 
   size_t fileName_length = (fileName != NULL) ? strlen(fileName) + 1 : 0;
   char* persistent_fileName = mapping->persistent_fileName;
@@ -1242,6 +1278,7 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   *gid = 1;
   *capacity = icapacity;  // the upper bound; the mapping grows up to this
   *pconsts = NULL;
+  *pconsts_len = 0;
 
   if (ginfo->fileName != NULL) {
     sk_global_lock_init();
@@ -1317,6 +1354,7 @@ void sk_load_mapping(char* fileName) {
   size_t fsize = (size_t)(raw_size - 1);
   size_t map_size = meta.capacity > fsize ? meta.capacity : fsize;
   int prot = PROT_READ | PROT_WRITE;
+  sk_check_no_bootstrap_overlap(meta.header.bottom_addr, map_size);
   file_mapping_t* mapping = mmap(meta.header.bottom_addr, map_size, prot,
                                  MAP_SHARED | MAP_FIXED, fd, 0);
 
@@ -1336,6 +1374,7 @@ void sk_load_mapping(char* fileName) {
   gid = &mapping->gid;
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
+  pconsts_len = &mapping->pconsts_count;
   sk_load_blob_mapping(fileName, meta.header.db_nonce, first_user);
   if (first_user) {
     sk_global_lock_init();
@@ -1806,15 +1845,20 @@ void SKIP_memory_init(int argc, char** argv) {
   epointer_ty = get_gc_type(obj);
 }
 
-static void sk_protect_bootstrap_mapping(void* base, char* head) {
-  if (base == NULL || head <= (char*)base) return;
+// Release the unused virtual address tail [base + kept_len, base + total_size)
+// of an initial anonymous mapping so deferred persistent opening does not leak
+// ~128 GiB of virtual address space, and return the page-aligned retained size.
+static size_t sk_trim_anon_tail(void* base, char* head, size_t total_size) {
+  if (base == NULL || total_size == 0 || head <= (char*)base) return 0;
   long page_size = sysconf(_SC_PAGESIZE);
-  if (page_size > 0) {
-    size_t ps = (size_t)page_size;
-    size_t used = (size_t)(head - (char*)base);
-    size_t prot_len = (used + ps - 1) & ~(ps - 1);
-    (void)mprotect(base, prot_len, PROT_READ);
+  size_t ps = page_size > 0 ? (size_t)page_size : 4096;
+  size_t used = (size_t)(head - (char*)base);
+  size_t kept = (used + ps - 1) & ~(ps - 1);
+  if (kept > total_size) kept = total_size;
+  if (kept < total_size) {
+    (void)munmap((char*)base + kept, total_size - kept);
   }
+  return kept;
 }
 
 void sk_open_persistent_heap(const char* fileName, int is_create,
@@ -1847,11 +1891,29 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
 #endif
 
   void* old_base = sk_anon_mapping_base;
+  size_t old_size = sk_anon_mapping_size;
   char* old_start = (char*)ginfo;
   char* old_head = ginfo->head;
   void* old_blobs_base = sk_anon_blobs_base;
+  size_t old_blobs_size = sk_anon_blobs_size;
   char* old_blobs_start = (char*)binfo;
   char* old_blobs_head = binfo != NULL ? binfo->head : NULL;
+
+  // Trim unused VA tails BEFORE mapping the file at fixed addresses so we
+  // neither leak ~128 GiB of VA nor falsely collide with MAP_FIXED ranges.
+  size_t old_kept = sk_trim_anon_tail(old_base, old_head, old_size);
+  if (old_kept > 0) {
+    ginfo->end = (char*)old_base + old_kept;
+    sk_bootstrap_va_start = (uintptr_t)old_base;
+    sk_bootstrap_va_len = old_kept;
+  }
+  size_t old_blobs_kept =
+      sk_trim_anon_tail(old_blobs_base, old_blobs_head, old_blobs_size);
+  if (old_blobs_kept > 0 && binfo != NULL) {
+    binfo->end = (char*)old_blobs_base + old_blobs_kept;
+    sk_bootstrap_blobs_va_start = (uintptr_t)old_blobs_base;
+    sk_bootstrap_blobs_va_len = old_blobs_kept;
+  }
 
   if (is_create) {
     size_t cap = icapacity > 0 ? icapacity : parse_capacity(0, NULL);
@@ -1871,8 +1933,12 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
   sk_bootstrap_heap_end = old_head;
   sk_bootstrap_blobs_start = old_blobs_start;
   sk_bootstrap_blobs_end = old_blobs_head;
-  sk_protect_bootstrap_mapping(old_base, old_head);
-  sk_protect_bootstrap_mapping(old_blobs_base, old_blobs_head);
+  if (old_kept > 0) {
+    (void)mprotect(old_base, old_kept, PROT_READ);
+  }
+  if (old_blobs_kept > 0) {
+    (void)mprotect(old_blobs_base, old_blobs_kept, PROT_READ);
+  }
 
   sk_rebind_consts_for_persistent_heap(is_create);
 }
