@@ -573,17 +573,14 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
     for (opt in Array["-O0", "-O2"]) {
       bin = `${dir}/prog_${opt}`;
       compiled = System.subprocess(
-        kSkcDispatch.concat(Array["skc", "--local-gc", opt, "-o", bin, source]),
+        kSkcDispatch.concat(Array["skc", opt, "-o", bin, source]),
       ).fromSuccess();
-      T.expectTrue(
-        compiled.success(),
-        `compile --local-gc ${opt}: ${compiled.stderr}`,
-      );
+      T.expectTrue(compiled.success(), `compile ${opt}: ${compiled.stderr}`);
       ran = System.subprocess(
         Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
       ).fromSuccess();
-      T.expectTrue(ran.success(), `run --local-gc ${opt}: ${ran.stderr}`);
-      T.expectEq(ran.stdout, expected, `output --local-gc ${opt}`);
+      T.expectTrue(ran.success(), `run ${opt}: ${ran.stderr}`);
+      T.expectEq(ran.stdout, expected, `output ${opt}`);
     }
   } catch {
   | exn ->
@@ -1860,16 +1857,14 @@ private fun rewritePreambleTargetTest(): void {
     Array["-mcpu=mvp"],
   );
 
-  // Coalesced allocation piece stride: under --gc every piece must be at least
+  // Coalesced allocation piece stride: every piece must be at least
   // SK_GC_MIN_ALLOC (24) bytes and 8-byte granule-aligned (including wasm32
   // 4-byte-rounded object sizes such as 28 -> 32).
-  T.expectEq(ReactiveEmit.coalescedPieceSize(12, false), 12);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(28, false), 28);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(12, true), 24);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(24, true), 24);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(28, true), 32);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(32, true), 32);
-  T.expectEq(ReactiveEmit.coalescedPieceSize(36, true), 40);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(24), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(32), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(36), 40);
 
   // Batched alloc_bits 512-byte window grouping: offsets (24, 48, 72) share
   // window 0 with mask (1<<3)|(1<<6)|(1<<9) = 584; an offset at 520 starts a

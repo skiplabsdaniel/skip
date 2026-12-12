@@ -37,15 +37,6 @@ fun main(): void {
     .arg(Cli.Arg::string("opt-level").short("O").default("3"))
     .arg(Cli.Arg::bool("asan"))
     .arg(Cli.Arg::bool("autogc").default(true).negatable())
-    .arg(
-      Cli.Arg::bool("gc")
-        .default(true)
-        .negatable()
-        .about(
-          "Enable thread-local hybrid generational GC (default: true; use --no-gc to fall back to obstack).",
-        ),
-    )
-    .arg(Cli.Arg::bool("local-gc").about("Alias for --gc."))
     .arg(Cli.Arg::string("sample-rate").default("0"))
     .arg(Cli.Arg::bool("use-specialized-names"))
     .arg(
@@ -160,28 +151,7 @@ fun main(): void {
       ),
     )
     .arg(Cli.Arg::string("files").positional().repeatable());
-  // When several GC flags appear (e.g. a build driver passes --gc and the user
-  // passes --skcopt=--no-gc, or vice versa), keep the last one.
-  rawArgv = Environ.args().drop(1).collect(Array);
-  lastGCArg: ?String = None();
-  argvVec = mutable Vector<String>[];
-  trailingVec = mutable Vector<String>[];
-  afterDoubleDash = false;
-  for (arg in rawArgv) {
-    if (afterDoubleDash) {
-      trailingVec.push(arg)
-    } else if (arg == "--") {
-      !afterDoubleDash = true;
-      trailingVec.push(arg)
-    } else if (arg == "--gc" || arg == "--no-gc") {
-      !lastGCArg = Some(arg)
-    } else {
-      argvVec.push(arg)
-    }
-  };
-  lastGCArg.each(a -> argvVec.push(a));
-  trailingVec.each(a -> argvVec.push(a));
-  argv = argvVec.toArray();
+  argv = Environ.args().drop(1).collect(Array);
   results = Cli.parseArgsFrom(cmd, argv);
   if (results.error.isNone() && results.getBool("help")) {
     print_string(Cli.usage(cmd, true));
@@ -211,10 +181,6 @@ fun main(): void {
     print_error(
       "--one-shot cannot be combined with --init, --data or --batch\n",
     );
-    skipExit(2)
-  };
-  if (results.getBool("local-gc") && !results.getBool("gc")) {
-    print_error("--local-gc cannot be combined with --no-gc\n");
     skipExit(2)
   };
   cacheMetadata =

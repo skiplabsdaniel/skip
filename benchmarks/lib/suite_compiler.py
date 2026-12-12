@@ -801,8 +801,6 @@ def _run_skc_self(
     ]
     if cfg.skip_mode == "one-shot":
         cmd.append("--one-shot")
-    elif cfg.skip_mode == "no-gc":
-        cmd.append("--skcopt=--no-gc")
     for opt in cfg.extra_skc_opts:
         cmd.append(f"--skcopt={opt}")
 

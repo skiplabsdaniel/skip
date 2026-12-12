@@ -41,7 +41,7 @@ snapshots or via counterbalanced interleaved A/B runs.
 | `--runs N` / `--warmup W` | Timed iterations (default `5`) and warmup iterations (default `1`) |
 | `--quick` | Fast smoke run (`1` timed run, `0` warmups, reduced inner iterations) |
 | `--opt-level O0\|O2\|O3` | Clang optimization level for C/Wasm runtime benchmarks (default `O2`) |
-| `--skip-mode default\|one-shot\|no-gc` | Compiler mode for `.sk` benchmarks (`default` = reactive `--gc`) |
+| `--skip-mode default\|one-shot` | Compiler mode for `.sk` benchmarks (`default` = incremental reactive) |
 | `--skcopt <flag>` | Extra flag forwarded to `skc` (repeatable, e.g. `--skcopt=--mcpu=native`) |
 | `--toolchain <dir>` | Directory containing `skc`/`skargo`/`skfmt` (default: `stage1/bin`, `stage0/bin`, `PATH`) |
 | `--base-toolchain <dir>` | Toolchain directory for baseline A in `ab` mode (compare two compiler stages) |

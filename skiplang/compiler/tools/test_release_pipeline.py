@@ -64,15 +64,12 @@ untracked fun main(): void {
         return binary, result
 
     def test_oneshot_codegen_modes(self):
-        # Reactive --one-shot (default with --gc, plus --no-gc obstack mode)
-        # matches cold non-one-shot output.
+        # Reactive --one-shot matches cold non-one-shot output.
         control, _ = self.compile("control")
         self.assertEqual(subprocess.check_output([control]), b"23")
         for flags in (
             [],
             ["--no-inline", "--no-ipa"],
-            ["--local-gc"],
-            ["--no-gc"],
         ):
             with self.subTest(mode="reactive", flags=flags):
                 binary, result = self.compile(
@@ -166,14 +163,6 @@ untracked fun main(): void {
             success=False,
         )
         self.assertIn("cannot be combined", rejected.stderr)
-        _, rejected_gc_conflict = self.compile(
-            "invalid_gc_conflict",
-            "--local-gc",
-            "--no-gc",
-            success=False,
-        )
-        self.assertEqual(rejected_gc_conflict.returncode, 2)
-        self.assertIn("--no-gc", rejected_gc_conflict.stderr)
         binary, checked = self.compile(
             "checked", "--one-shot", "--check", "--init", str(database)
         )
