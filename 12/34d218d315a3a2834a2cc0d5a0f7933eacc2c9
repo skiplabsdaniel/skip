@@ -1,1 +1,1 @@
-testing 1234d218d by fixer
+to-review 1234d218d bench:OK tagged-int: alloc -82.6%, match -57.5%, vcall -67.7%, native_eq -98.1%, region_copy -88.8%, gc_pause -96.1%, peak_live -64.4%, evac_objs 2.45M->0; runtime-graph A/B broadly flat (free-sparse -12.9%, intern-sparse -4.1%, hash-graph +6.9%/+17.4%, native-eq-sparse +11..30% within VM jitter)
