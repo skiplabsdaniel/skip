@@ -1,0 +1,852 @@
+/**
+ * Reactive SKStore FFI binding generator for TypeScript, Wasm, and N-API C++.
+ *
+ * Exposes `SkbindJs.graph(context, abiDirs, prefix)` returning a `ContextDir`
+ * (`EHandle<SKStore.SID, SKStore.StringFile>`) mapping output filenames
+ * (`binding.generated.ts`, `wasm.generated.ts`, `tojs.generated.cc`,
+ * `fromjs.generated.cc`) to their generated contents with per-symbol and
+ * per-file SKStore incrementality.
+ */
+
+module SkbindJs;
+
+private fun mapAbiTypeToTs(ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "never"
+  | Skbind.AbiPrim(name) ->
+    name match {
+    | "Void" -> "void"
+    | "Bool" -> "boolean"
+    | "Int" -> "bigint"
+    | "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" | "Float"
+    | "Char" ->
+      "number"
+    | "String" -> "string"
+    | _ -> "unknown"
+    }
+  | Skbind.AbiTparam(name) -> Skbind.sanitizeIdent(name)
+  | Skbind.AbiApply(name, args) ->
+    if (name == "Option" && args.size() == 1) {
+      `${mapAbiTypeToTs(args[0])} | null`
+    } else {
+      `OpaqueHandle<"${name}">`
+    }
+  | Skbind.AbiFun(params, ret) ->
+    ps = params
+      .mapWithIndex((i, p) -> `arg${i}: ${mapAbiTypeToTs(p)}`)
+      .join(", ");
+    `(${ps}) => ${mapAbiTypeToTs(ret)}`
+  | Skbind.AbiMutable(inner)
+  | Skbind.AbiReadonly(inner) ->
+    mapAbiTypeToTs(inner)
+  }
+}
+
+private fun paramName(p: Skbind.AbiParam, index: Int): String {
+  if (p.name.isEmpty()) `arg${index}` else Skbind.sanitizeIdent(p.name)
+}
+
+private fun renderTsMethodSig(f: Skbind.AbiFunction, isExport: Bool): String {
+  params = f.params
+    .mapWithIndex((i, p) -> `${paramName(p, i)}: ${mapAbiTypeToTs(p.type)}`)
+    .join(", ");
+  rawRet = mapAbiTypeToTs(f.returnType);
+  ret = if (isExport && f.executionMode == "async_worker") {
+    `Promise<${rawRet}>`
+  } else {
+    rawRet
+  };
+  `  ${Skbind.sanitizeIdent(f.symbol)}(${params}): ${ret};`
+}
+
+private fun renderTsTypeDef(t: Skbind.AbiTypeDef): String {
+  tsName = Skbind.sanitizeIdent(t.name);
+  tparams = if (t.tparams.isEmpty()) {
+    ""
+  } else {
+    `<${t.tparams.map(Skbind.sanitizeIdent).join(", ")}>`
+  };
+  if (t.kind == "base" && !t.variants.isEmpty()) {
+    union = t.variants.map(Skbind.sanitizeIdent).join(" | ");
+    return `export type ${tsName}${tparams} = ${union};`
+  };
+  lines = mutable Vector<String>[
+    `export interface ${tsName}${tparams} {`,
+    `  readonly kind: "${t.name}";`,
+  ];
+  for (f in t.fields) {
+    lines.push(
+      `  readonly ${Skbind.sanitizeIdent(f.name)}: ${mapAbiTypeToTs(f.type)};`,
+    )
+  };
+  lines.push("}");
+  lines.toArray().join("\n")
+}
+
+// --- Wasm helpers ---
+
+private fun wasmRawType(ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "never"
+  | Skbind.AbiPrim("Void") -> "void"
+  | Skbind.AbiPrim("Int") -> "bigint"
+  | _ -> "number"
+  }
+}
+
+private fun isVoid(ty: Skbind.AbiType): Bool {
+  ty.unwrapModifiers() is Skbind.AbiPrim("Void")
+}
+
+private fun marshalJsToWasm(expr: String, ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("String") -> `helpers.exportString(${expr})`
+  | Skbind.AbiPrim("Bool") -> `${expr} ? 1 : 0`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    `${expr} === null ? 0 : ${marshalJsToWasm(expr, args[0])}`
+  | _ -> expr
+  }
+}
+
+private fun marshalWasmToJs(expr: String, ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("String") -> `helpers.importString(${expr})`
+  | Skbind.AbiPrim("Bool") -> `${expr} !== 0`
+  | Skbind.AbiApply("Option", args) if (args.size() == 1) ->
+    `${expr} === 0 ? null : ${marshalWasmToJs(expr, args[0])}`
+  | _ -> expr
+  }
+}
+
+private fun renderWasmRawExportSig(f: Skbind.AbiFunction): String {
+  params = f.params
+    .mapWithIndex((i, p) -> `${paramName(p, i)}: ${wasmRawType(p.type)}`)
+    .join(", ");
+  `  ${Skbind.sanitizeIdent(f.symbol)}(${params}): ${wasmRawType(
+    f.returnType,
+  )};`
+}
+
+private fun renderWasmExportWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  pNames = f.params.mapWithIndex((i, p) -> paramName(p, i));
+  callArgs = f.params
+    .mapWithIndex((i, p) -> marshalJsToWasm(pNames[i], p.type))
+    .join(", ");
+  invoke = `raw.${sym}(${callArgs})`;
+  body = if (isVoid(f.returnType)) {
+    `${invoke};`
+  } else {
+    `const rawRes = ${invoke};\n        return ${marshalWasmToJs(
+      "rawRes",
+      f.returnType,
+    )} as never;`
+  };
+  if (f.executionMode == "async_worker") {
+    Array[
+      `    ${sym}(${pNames.join(", ")}) {`,
+      `      return Promise.resolve().then(() =>`,
+      `        helpers.runWithGC(() => {`,
+      `          ${body}`,
+      `        }),`,
+      `      );`,
+      `    },`,
+    ].join("\n")
+  } else {
+    Array[
+      `    ${sym}(${pNames.join(", ")}) {`,
+      `      return helpers.runWithGC(() => {`,
+      `        ${body}`,
+      `      });`,
+      `    },`,
+    ].join("\n")
+  }
+}
+
+private fun renderWasmImportWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  pDecls = f.params
+    .mapWithIndex((i, p) -> `${paramName(p, i)}: ${wasmRawType(p.type)}`)
+    .join(", ");
+  jsArgs = f.params
+    .mapWithIndex((i, p) -> marshalWasmToJs(paramName(p, i), p.type))
+    .join(", ");
+  call = `toBinding.${sym}(${jsArgs})`;
+  if (isVoid(f.returnType)) {
+    Array[`    ${sym}(${pDecls}): void {`, `      ${call};`, `    },`].join(
+      "\n",
+    )
+  } else {
+    Array[
+      `    ${sym}(${pDecls}): ${wasmRawType(f.returnType)} {`,
+      `      const res = ${call};`,
+      `      return ${marshalJsToWasm("res", f.returnType)};`,
+      `    },`,
+    ].join("\n")
+  }
+}
+
+// --- N-API C++ helpers ---
+
+private fun mapAbiTypeToC(ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiNever() -> "void"
+  | Skbind.AbiPrim(name) ->
+    name match {
+    | "Void" -> "void"
+    | "Bool" -> "uint32_t"
+    | "Int" -> "int64_t"
+    | "Int8" -> "int8_t"
+    | "Int16" -> "int16_t"
+    | "Int32" | "Char" -> "int32_t"
+    | "UInt8" -> "uint8_t"
+    | "UInt16" -> "uint16_t"
+    | "UInt32" -> "uint32_t"
+    | "Float" -> "double"
+    | "String" -> "char*"
+    | _ -> "void*"
+    }
+  | _ -> "void*"
+  }
+}
+
+private fun jsToCArg(infoExpr: String, ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("Bool") ->
+    `static_cast<uint32_t>(${infoExpr}.ToBoolean().Value() ? 1 : 0)`
+  | Skbind.AbiPrim("Int") ->
+    `${infoExpr}.As<Napi::BigInt>().Int64Value(&lossless)`
+  | Skbind.AbiPrim("Int8" | "Int16" | "Int32" | "Char") ->
+    `${infoExpr}.As<Napi::Number>().Int32Value()`
+  | Skbind.AbiPrim("UInt8" | "UInt16" | "UInt32") ->
+    `${infoExpr}.As<Napi::Number>().Uint32Value()`
+  | Skbind.AbiPrim("Float") -> `${infoExpr}.As<Napi::Number>().DoubleValue()`
+  | Skbind.AbiPrim("String") ->
+    `skbinding::ToSKString(${infoExpr}.As<Napi::String>().Utf8Value())`
+  | _ ->
+    `${infoExpr}.IsNull() ? nullptr : ${infoExpr}.As<Napi::External<void>>().Data()`
+  }
+}
+
+private fun cToJsVal(valExpr: String, ty: Skbind.AbiType): String {
+  ty.unwrapModifiers() match {
+  | Skbind.AbiPrim("Void") -> "env.Undefined()"
+  | Skbind.AbiPrim("Bool") -> `Napi::Boolean::New(env, ${valExpr} != 0)`
+  | Skbind.AbiPrim("Int") -> `Napi::BigInt::New(env, ${valExpr})`
+  | Skbind.AbiPrim(
+    "Int8"
+    | "Int16"
+    | "Int32"
+    | "UInt8"
+    | "UInt16"
+    | "UInt32"
+    | "Char"
+    | "Float",
+  ) ->
+    `Napi::Number::New(env, static_cast<double>(${valExpr}))`
+  | Skbind.AbiPrim("String") -> `skbinding::FromSKString(env, ${valExpr})`
+  | _ ->
+    `${valExpr} == nullptr ? env.Null() : Napi::External<void>::New(env, ${valExpr})`
+  }
+}
+
+private fun renderNapiDecl(f: Skbind.AbiFunction): String {
+  ret = mapAbiTypeToC(f.returnType);
+  params = f.params
+    .mapWithIndex((i, p) -> `${mapAbiTypeToC(p.type)} ${paramName(p, i)}`)
+    .join(", ");
+  `  ${ret} ${f.symbol}(${params});`
+}
+
+private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  cRet = mapAbiTypeToC(f.returnType);
+  needsLossless = f.params.any(p ->
+    p.type.unwrapModifiers() is Skbind.AbiPrim("Int")
+  );
+  lines = mutable Vector<String>[];
+
+  if (f.executionMode == "async_worker") {
+    workerCls = `AsyncWorker_${sym}`;
+    ctorParams = f.params
+      .mapWithIndex((i, p) -> `${mapAbiTypeToC(p.type)} arg${i}`)
+      .join(", ");
+    ctorInits = f.params.mapWithIndex((i, _) -> `arg${i}_(arg${i})`).join(", ");
+    callArgs = f.params.mapWithIndex((i, _) -> `arg${i}_`).join(", ");
+    lines.push(`class ${workerCls} final : public Napi::AsyncWorker {`);
+    lines.push(" public:");
+    ctorSep = if (ctorParams.isEmpty()) "" else `, ${ctorParams}`;
+    initSep = if (ctorInits.isEmpty()) "" else `, ${ctorInits}`;
+    lines.push(
+      `  ${workerCls}(Napi::Env env, Napi::Promise::Deferred deferred${ctorSep})`,
+    );
+    lines.push(
+      `      : Napi::AsyncWorker(env), deferred_(deferred)${initSep} {}`,
+    );
+    lines.push("  void Execute() override {");
+    if (cRet == "void") {
+      lines.push(`    ${f.symbol}(${callArgs});`)
+    } else {
+      lines.push(`    result_ = ${f.symbol}(${callArgs});`)
+    };
+    lines.push("  }");
+    lines.push("  void OnOK() override {");
+    lines.push("    Napi::Env env = Env();");
+    resolveVal = if (cRet == "void") {
+      "env.Undefined()"
+    } else {
+      cToJsVal("result_", f.returnType)
+    };
+    lines.push(`    deferred_.Resolve(${resolveVal});`);
+    lines.push("  }");
+    lines.push("  void OnError(const Napi::Error& err) override {");
+    lines.push("    deferred_.Reject(err.Value());");
+    lines.push("  }");
+    lines.push(" private:");
+    lines.push("  Napi::Promise::Deferred deferred_;");
+    if (cRet != "void") {
+      lines.push(`  ${cRet} result_{};`)
+    };
+    for (i => p in f.params) {
+      lines.push(`  ${mapAbiTypeToC(p.type)} arg${i}_;`)
+    };
+    lines.push("};");
+    lines.push("");
+    lines.push(`Napi::Value Wrap_${sym}(const Napi::CallbackInfo& info) {`);
+    lines.push("  Napi::Env env = info.Env();");
+    lines.push(`  if (info.Length() != ${f.params.size()}) {`);
+    lines.push(
+      `    throw Napi::TypeError::New(env, "Expected ${f.params.size()} argument(s) for ${
+        f.symbol
+      }");`,
+    );
+    lines.push("  }");
+    if (needsLossless) {
+      lines.push("  bool lossless = true;");
+      lines.push("  (void)lossless;")
+    };
+    argVars = mutable Vector<String>[];
+    for (i => p in f.params) {
+      argVars.push(`arg${i}`);
+      lines.push(
+        `  ${mapAbiTypeToC(p.type)} arg${i} = ${jsToCArg(
+          `info[${i}]`,
+          p.type,
+        )};`,
+      )
+    };
+    lines.push("  auto deferred = Napi::Promise::Deferred::New(env);");
+    argsSep = if (argVars.isEmpty()) "" else {
+      `, ${argVars.toArray().join(", ")}`
+    };
+    lines.push(`  auto* worker = new ${workerCls}(env, deferred${argsSep});`);
+    lines.push("  worker->Queue();");
+    lines.push("  return deferred.Promise();");
+    lines.push("}")
+  } else {
+    lines.push(`Napi::Value Wrap_${sym}(const Napi::CallbackInfo& info) {`);
+    lines.push("  Napi::Env env = info.Env();");
+    lines.push(`  if (info.Length() != ${f.params.size()}) {`);
+    lines.push(
+      `    throw Napi::TypeError::New(env, "Expected ${f.params.size()} argument(s) for ${
+        f.symbol
+      }");`,
+    );
+    lines.push("  }");
+    if (needsLossless) {
+      lines.push("  bool lossless = true;");
+      lines.push("  (void)lossless;")
+    };
+    argVars = mutable Vector<String>[];
+    for (i => p in f.params) {
+      argVars.push(`arg${i}`);
+      lines.push(
+        `  ${mapAbiTypeToC(p.type)} arg${i} = ${jsToCArg(
+          `info[${i}]`,
+          p.type,
+        )};`,
+      )
+    };
+    callExpr = `${f.symbol}(${argVars.toArray().join(", ")})`;
+    if (cRet == "void") {
+      lines.push(`  skbinding::NatTryCatch(env, [&]() { ${callExpr}; });`);
+      lines.push("  return env.Undefined();")
+    } else {
+      lines.push(`  ${cRet} res = {};`);
+      lines.push(
+        `  skbinding::NatTryCatch(env, [&]() { res = ${callExpr}; });`,
+      );
+      lines.push(`  return ${cToJsVal("res", f.returnType)};`)
+    };
+    lines.push("}")
+  };
+  lines.toArray().join("\n")
+}
+
+private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
+  sym = Skbind.sanitizeIdent(f.symbol);
+  cRet = mapAbiTypeToC(f.returnType);
+  params = f.params
+    .mapWithIndex((i, p) -> `${mapAbiTypeToC(p.type)} ${paramName(p, i)}`)
+    .join(", ");
+  lines = mutable Vector<String>[];
+
+  if (f.executionMode == "callback_async" && cRet == "void") {
+    lines.push(`void ${f.symbol}(${params}) {`);
+    fields = mutable Vector<String>[];
+    captures = mutable Vector<String>[];
+    jsArgs = mutable Vector<String>[];
+    for (i => p in f.params) {
+      pName = paramName(p, i);
+      if (p.type.unwrapModifiers() is Skbind.AbiPrim("String")) {
+        fields.push(`std::string ${pName};`);
+        captures.push(`skbinding::SKStringToStdString(${pName})`);
+        jsArgs.push(`Napi::String::New(env, p->${pName})`)
+      } else {
+        fields.push(`${mapAbiTypeToC(p.type)} ${pName};`);
+        captures.push(pName);
+        jsArgs.push(cToJsVal(`p->${pName}`, p.type))
+      }
+    };
+    lines.push(`  struct Payload { ${fields.toArray().join(" ")} };`);
+    lines.push(`  auto* data = new Payload{${captures.toArray().join(", ")}};`);
+    lines.push(
+      `  kTsfn_${sym}.NonBlockingCall(data, [](Napi::Env env, Napi::Function jsFn, Payload* p) {`,
+    );
+    lines.push(`    jsFn.Call({${jsArgs.toArray().join(", ")}});`);
+    lines.push("    delete p;");
+    lines.push("  });");
+    lines.push("}")
+  } else {
+    lines.push(`${cRet} ${f.symbol}(${params}) {`);
+    lines.push("  Napi::Env env = kGeneratedToBinding.Env();");
+    lines.push("  Napi::HandleScope scope(env);");
+    lines.push("  Napi::Object cb = kGeneratedToBinding.Value();");
+    jsArgs = f.params
+      .mapWithIndex((i, p) -> cToJsVal(paramName(p, i), p.type))
+      .join(", ");
+    lines.push(`  std::vector<napi_value> args = {${jsArgs}};`);
+    if (cRet == "void") {
+      lines.push(
+        `  skbinding::CallJSVoidFunction(env, cb, "${f.symbol}", args);`,
+      )
+    } else if (cRet == "char*") {
+      lines.push(
+        `  return skbinding::CallJSStringFunction(env, cb, "${
+          f.symbol
+        }", args);`,
+      )
+    } else if (cRet == "void*") {
+      lines.push(
+        `  return skbinding::CallJSNullableFunction(env, cb, "${
+          f.symbol
+        }", args);`,
+      )
+    } else {
+      lines.push(
+        `  return static_cast<${cRet}>(skbinding::CallJSNumberFunction(env, cb, "${
+          f.symbol
+        }", args));`,
+      )
+    };
+    lines.push("}")
+  };
+  lines.toArray().join("\n")
+}
+
+private fun collectSortedValues(
+  context: mutable SKStore.Context,
+  handle: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+): Array<String> {
+  dir = context.getEagerDir(handle.dirName);
+  out = mutable Vector<String>[];
+  for (rawKey in dir.keys()) {
+    vals = handle.getArray(context, SKStore.SID::keyType(rawKey));
+    for (v in vals) {
+      out.push(v.value)
+    }
+  };
+  out.toArray()
+}
+
+/**
+ * Build the reactive SKStore binding generator graph for TypeScript, Wasm,
+ * and N-API C++.
+ *
+ * Returns a `ContextDir` (`EHandle<SKStore.SID, SKStore.StringFile>`) keyed by
+ * output filename (`binding.generated.ts`, `wasm.generated.ts`,
+ * `tojs.generated.cc`, `fromjs.generated.cc`).
+ */
+fun graph(
+  context: mutable SKStore.Context,
+  abiDirs: Skbind.AbiDirs,
+  prefix: String = "/skbind-js",
+): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+  // Per-symbol mappers (recompute only the changed symbol).
+  tsTypeDefDir = abiDirs.types.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/ts/type_def/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderTsTypeDef(values.first)))
+    },
+  );
+  tsExportSigDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/ts/export_sig/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderTsMethodSig(values.first, true)))
+    },
+  );
+  tsImportSigDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/ts/import_sig/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(
+        key,
+        SKStore.StringFile(renderTsMethodSig(values.first, false)),
+      )
+    },
+  );
+
+  wasmExportRawDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/wasm/export_raw/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderWasmRawExportSig(values.first)))
+    },
+  );
+  wasmExportWrapDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/wasm/export_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderWasmExportWrap(values.first)))
+    },
+  );
+  wasmImportWrapDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/wasm/import_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderWasmImportWrap(values.first)))
+    },
+  );
+
+  napiToJsDeclDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/tojs_decl/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderNapiDecl(values.first)))
+    },
+  );
+  napiToJsWrapDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/tojs_wrap/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderNapiToJsWrap(values.first)))
+    },
+  );
+  napiToJsRegDir = abiDirs.exports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/tojs_reg/`),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      writer.set(
+        key,
+        SKStore.StringFile(
+          `  skbinding::AddFunction(env, exports, "${
+            f.symbol
+          }", Wrap_${Skbind.sanitizeIdent(f.symbol)});`,
+        ),
+      )
+    },
+  );
+
+  napiFromJsTsfnDeclDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/fromjs_tsfn_decl/`),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      if (f.executionMode == "callback_async") {
+        writer.set(
+          key,
+          SKStore.StringFile(
+            `static Napi::ThreadSafeFunction kTsfn_${Skbind.sanitizeIdent(
+              f.symbol,
+            )};`,
+          ),
+        )
+      }
+    },
+  );
+  napiFromJsTsfnInitDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/fromjs_tsfn_init/`),
+    (_ctx, writer, key, values) ~> {
+      f = values.first;
+      if (f.executionMode == "callback_async") {
+        sym = Skbind.sanitizeIdent(f.symbol);
+        writer.set(
+          key,
+          SKStore.StringFile(
+            Array[
+              `  if (callbacks.Has("${f.symbol}") && callbacks.Get("${
+                f.symbol
+              }").IsFunction()) {`,
+              `    kTsfn_${sym} = Napi::ThreadSafeFunction::New(env, callbacks.Get("${
+                f.symbol
+              }").As<Napi::Function>(), "${f.symbol}", 0, 1);`,
+              `    kTsfn_${sym}.Unref(env);`,
+              `  }`,
+            ].join("\n"),
+          ),
+        )
+      }
+    },
+  );
+  napiFromJsImplDir = abiDirs.imports.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/napi/fromjs_impl/`),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.StringFile(renderNapiFromJsImpl(values.first)))
+    },
+  );
+
+  // Per-file assembly dirs (each subscribes ONLY to its own upstream dirs).
+  tsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/file/ts/`),
+    (ctx, writer, _key, values) ~> {
+      meta = values.first;
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "",
+        "export type OpaqueHandle<Tag extends string = string> = number & {",
+        "  readonly __skipHandleTag?: Tag;",
+        "};",
+        "",
+      ];
+      for (td in collectSortedValues(ctx, tsTypeDefDir)) {
+        lines.push(td);
+        lines.push("")
+      };
+      lines.push("export interface FromBinding {");
+      for (sig in collectSortedValues(ctx, tsExportSigDir)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("export interface ToBinding {");
+      for (sig in collectSortedValues(ctx, tsImportSigDir)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      writer.set(
+        SKStore.SID("binding.generated.ts"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  wasmFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/file/wasm/`),
+    (ctx, writer, _key, values) ~> {
+      meta = values.first;
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "",
+        "import type { FromBinding, ToBinding } from \"./binding.generated.js\";",
+        "",
+        "export interface WasmBridgeHelpers {",
+        "  exportString(str: string): number;",
+        "  importString(ptr: number): string;",
+        "  runWithGC<T>(fn: () => T): T;",
+        "}",
+        "",
+        "export interface WasmRawExports {",
+      ];
+      for (sig in collectSortedValues(ctx, wasmExportRawDir)) {
+        lines.push(sig)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("export function createWasmBinding(");
+      lines.push("  raw: WasmRawExports,");
+      lines.push("  helpers: WasmBridgeHelpers,");
+      lines.push("): FromBinding {");
+      lines.push("  return {");
+      for (w in collectSortedValues(ctx, wasmExportWrapDir)) {
+        lines.push(w)
+      };
+      lines.push("  };");
+      lines.push("}");
+      lines.push("");
+      lines.push("export function createWasmImports(");
+      lines.push("  toBinding: ToBinding,");
+      lines.push("  helpers: WasmBridgeHelpers,");
+      lines.push("): Record<string, (...args: never[]) => unknown> {");
+      lines.push("  return {");
+      for (w in collectSortedValues(ctx, wasmImportWrapDir)) {
+        lines.push(w)
+      };
+      lines.push(
+        "  } as unknown as Record<string, (...args: never[]) => unknown>;",
+      );
+      lines.push("}");
+      lines.push("");
+      writer.set(
+        SKStore.SID("wasm.generated.ts"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  napiToJsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/file/napi_tojs/`),
+    (ctx, writer, _key, values) ~> {
+      meta = values.first;
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "",
+        "#include <cstdint>",
+        "#include \"common.h\"",
+        "",
+        "namespace skipruntime::generated {",
+        "",
+        "extern \"C\" {",
+      ];
+      for (d in collectSortedValues(ctx, napiToJsDeclDir)) {
+        lines.push(d)
+      };
+      lines.push("}");
+      lines.push("");
+      for (w in collectSortedValues(ctx, napiToJsWrapDir)) {
+        lines.push(w);
+        lines.push("")
+      };
+      lines.push(
+        "void InitGeneratedFromBinding(Napi::Env env, Napi::Object exports) {",
+      );
+      for (r in collectSortedValues(ctx, napiToJsRegDir)) {
+        lines.push(r)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("}  // namespace skipruntime::generated");
+      lines.push("");
+      writer.set(
+        SKStore.SID("tojs.generated.cc"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  napiFromJsFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${prefix}/file/napi_fromjs/`),
+    (ctx, writer, _key, values) ~> {
+      meta = values.first;
+      lines = mutable Vector<String>[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "",
+        "#include <cstdint>",
+        "#include <string>",
+        "#include <vector>",
+        "#include \"common.h\"",
+        "",
+        "namespace skipruntime::generated {",
+        "",
+        "static Napi::ObjectReference kGeneratedToBinding;",
+      ];
+      for (d in collectSortedValues(ctx, napiFromJsTsfnDeclDir)) {
+        lines.push(d)
+      };
+      lines.push("");
+      lines.push(
+        "void InitGeneratedToBinding(Napi::Env env, Napi::Object callbacks) {",
+      );
+      lines.push("  kGeneratedToBinding = Napi::Persistent(callbacks);");
+      lines.push("  kGeneratedToBinding.SuppressDestruct();");
+      for (init in collectSortedValues(ctx, napiFromJsTsfnInitDir)) {
+        lines.push(init)
+      };
+      lines.push("}");
+      lines.push("");
+      lines.push("extern \"C\" {");
+      lines.push("");
+      for (impl in collectSortedValues(ctx, napiFromJsImplDir)) {
+        lines.push(impl);
+        lines.push("")
+      };
+      lines.push("}  // extern \"C\"");
+      lines.push("");
+      lines.push("}  // namespace skipruntime::generated");
+      lines.push("");
+      writer.set(
+        SKStore.SID("fromjs.generated.cc"),
+        SKStore.StringFile(lines.toArray().join("\n")),
+      )
+    },
+  );
+
+  // Merge all 4 independently reactive file dirs into a single output ContextDir.
+  passthrough = (
+    _ctx: mutable SKStore.Context,
+    writer: mutable SKStore.TWriter<SKStore.SID, SKStore.StringFile>,
+    key: SKStore.SID,
+    values: mutable SKStore.NonEmptyIterator<SKStore.StringFile>,
+  ) ~> {
+    writer.set(key, values.first)
+  };
+  SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    Array[
+      (tsFileDir, (passthrough, None())),
+      (wasmFileDir, (passthrough, None())),
+      (napiToJsFileDir, (passthrough, None())),
+      (napiFromJsFileDir, (passthrough, None())),
+    ],
+    SKStore.DirName::create(`${prefix}/out/`),
+  )
+}
+
+module end;

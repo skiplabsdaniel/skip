@@ -1,0 +1,226 @@
+module alias T = SKTest;
+
+module SkbindJsTests;
+
+const kSampleAbiJson: String = `{
+  "version": 1,
+  "target": "x86_64-pc-linux-gnu",
+  "exports": [
+    {
+      "symbol": "compute_area",
+      "skip_name": "computeArea",
+      "direction": "export",
+      "annotations": ["export"],
+      "execution_mode": "async_worker",
+      "tparams": [],
+      "params": [
+        {"name": "shape", "type": {"kind": "apply", "name": "Shape", "args": []}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Float"}
+    },
+    {
+      "symbol": "greet",
+      "skip_name": "greet",
+      "direction": "export",
+      "annotations": ["bind"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [
+        {"name": "name", "type": {"kind": "primitive", "name": "String"}, "mutable": false},
+        {"name": "loud", "type": {"kind": "primitive", "name": "Bool"}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "String"}
+    }
+  ],
+  "imports": [
+    {
+      "symbol": "host_notify",
+      "skip_name": "hostNotify",
+      "direction": "import",
+      "annotations": ["cpp_extern"],
+      "execution_mode": "callback_async",
+      "tparams": [],
+      "params": [
+        {"name": "msg", "type": {"kind": "primitive", "name": "String"}, "mutable": false}
+      ],
+      "return_type": {"kind": "primitive", "name": "Void"}
+    },
+    {
+      "symbol": "host_get_id",
+      "skip_name": "hostGetId",
+      "direction": "import",
+      "annotations": ["cpp_extern"],
+      "execution_mode": "sync",
+      "tparams": [],
+      "params": [],
+      "return_type": {"kind": "primitive", "name": "Int"}
+    }
+  ],
+  "types": {
+    "Circle": {
+      "kind": "class",
+      "is_value": false,
+      "is_mutable": false,
+      "is_native": false,
+      "tparams": [],
+      "fields": [
+        {"name": "radius", "type": {"kind": "primitive", "name": "Float"}, "mutable": false}
+      ],
+      "children": []
+    },
+    "Shape": {
+      "kind": "base",
+      "is_value": false,
+      "is_mutable": false,
+      "is_native": false,
+      "tparams": [],
+      "fields": [],
+      "children": ["Circle"]
+    }
+  }
+}`;
+
+@test
+fun testParseAbiJsonValidation(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  T.expectEq(doc.meta.version, 1);
+  T.expectEq(doc.exports.size(), 2);
+  T.expectEq(doc.imports.size(), 2);
+  T.expectEq(doc.types.size(), 2);
+  T.expectThrow(() -> _ = Skbind.parseAbiJson(`{"version": 99}`))
+}
+
+@test
+fun testReactiveGraphEmitsAllTargets(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  ts = out.get(context, SKStore.SID("binding.generated.ts")).value;
+  T.expectTrue(ts.contains("export type Shape = Circle;"));
+  T.expectTrue(
+    ts.contains(
+      "compute_area(shape: OpaqueHandle<\"Shape\">): Promise<number>;",
+    ),
+  );
+  T.expectTrue(ts.contains("greet(name: string, loud: boolean): string;"));
+  T.expectTrue(ts.contains("host_notify(msg: string): void;"));
+
+  wasm = out.get(context, SKStore.SID("wasm.generated.ts")).value;
+  T.expectTrue(wasm.contains("export function createWasmBinding("));
+  T.expectTrue(wasm.contains("helpers.exportString(name)"));
+  T.expectTrue(wasm.contains("export function createWasmImports("));
+
+  tojs = out.get(context, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(
+    tojs.contains(
+      "class AsyncWorker_compute_area final : public Napi::AsyncWorker",
+    ),
+  );
+  T.expectTrue(tojs.contains("skbinding::NatTryCatch"));
+  T.expectTrue(
+    tojs.contains(
+      "skbinding::AddFunction(env, exports, \"greet\", Wrap_greet);",
+    ),
+  );
+
+  fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(
+    fromjs.contains("static Napi::ThreadSafeFunction kTsfn_host_notify;"),
+  );
+  T.expectTrue(fromjs.contains("kTsfn_host_notify.NonBlockingCall"));
+  T.expectTrue(
+    fromjs.contains("CallJSNumberFunction(env, cb, \"host_get_id\", args)"),
+  )
+}
+
+@test
+fun testReactiveIncrementalityCutoff(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  // 1. Mutate only an export -> tojs changes, fromjs stays completely untouched!
+  tick1 = context.getTick();
+  updatedGreet = Skbind.AbiFunction(
+    "greet",
+    "greet",
+    "export",
+    Array["bind"],
+    "sync",
+    Array[],
+    Array[Skbind.AbiParam("name", Skbind.AbiPrim("String"), false)],
+    Skbind.AbiPrim("String"),
+  );
+  abiDirs.exports.writeArray(
+    context,
+    SKStore.SID("greet"),
+    Array[updatedGreet],
+  );
+  context.update();
+
+  changedDirs1 = context.getDirsChangesAfter(tick1);
+  T.expectTrue(
+    changedDirs1.contains(SKStore.DirName::create("/skbind-js/file/ts/")),
+  );
+  T.expectTrue(
+    changedDirs1.contains(SKStore.DirName::create("/skbind-js/file/wasm/")),
+  );
+  T.expectTrue(
+    changedDirs1.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_tojs/"),
+    ),
+  );
+  T.expectFalse(
+    changedDirs1.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_fromjs/"),
+    ),
+  );
+  T.expectTrue(
+    out
+      .get(context, SKStore.SID("binding.generated.ts"))
+      .value.contains("greet(name: string): string;"),
+  );
+
+  // 2. Mutate only an import -> fromjs changes, tojs stays completely untouched!
+  tick2 = context.getTick();
+  updatedNotify = Skbind.AbiFunction(
+    "host_notify",
+    "hostNotify",
+    "import",
+    Array["cpp_extern"],
+    "callback_async",
+    Array[],
+    Array[
+      Skbind.AbiParam("msg", Skbind.AbiPrim("String"), false),
+      Skbind.AbiParam("code", Skbind.AbiPrim("Int"), false),
+    ],
+    Skbind.AbiPrim("Void"),
+  );
+  abiDirs.imports.writeArray(
+    context,
+    SKStore.SID("host_notify"),
+    Array[updatedNotify],
+  );
+  context.update();
+
+  changedDirs2 = context.getDirsChangesAfter(tick2);
+  T.expectTrue(
+    changedDirs2.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_fromjs/"),
+    ),
+  );
+  T.expectFalse(
+    changedDirs2.contains(
+      SKStore.DirName::create("/skbind-js/file/napi_tojs/"),
+    ),
+  )
+}
+
+module end;
