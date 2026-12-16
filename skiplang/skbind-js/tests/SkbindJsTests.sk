@@ -495,7 +495,16 @@ fun testStandaloneNapiHeaderAndPrefixFilter(): void {
   T.expectFalse(tojs.contains("common.h"));
   fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
   T.expectTrue(fromjs.contains("#include \"skbind_napi.generated.h\""));
-  T.expectFalse(fromjs.contains("common.h"))
+  T.expectFalse(fromjs.contains("common.h"));
+
+  wasmRt = out.get(
+    context,
+    SKStore.SID("skbind_wasm_runtime.generated.ts"),
+  ).value;
+  T.expectTrue(wasmRt.contains("export function createWasmHelpers("));
+  T.expectTrue(wasmRt.contains("export async function instantiateSkipWasm("));
+  T.expectTrue(wasmRt.contains("extraImports"));
+  T.expectFalse(wasmRt.contains("sk_posix"))
 }
 
 module end;
