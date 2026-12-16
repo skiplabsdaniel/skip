@@ -1,0 +1,1 @@
+to-review 5b16edd86 bench:OK tagged-int: alloc -77.5%, match -54.7%, vcall -68.7%, native_eq -98.4%, region_copy -88.2%, gc_pause -96.5%, peak_live -64.4%, evac_objs 2.45M->0; runtime-graph A/B vs upstream/main: free-sparse -15.3%, native-eq-sparse -35.2%, intern-sparse +0.5%, hash-graph +0.1%/+4.1%
