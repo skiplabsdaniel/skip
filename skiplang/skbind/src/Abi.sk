@@ -11,6 +11,151 @@ module Skbind;
 
 const kSupportedSchemaVersion: Int = 1;
 
+const kReservedIdents: UnorderedSet<String> = UnorderedSet[
+  // JS/TS reserved words and contextual keywords
+  "abstract",
+  "any",
+  "arguments",
+  "as",
+  "async",
+  "await",
+  "bigint",
+  "boolean",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "declare",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "eval",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "from",
+  "function",
+  "get",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "infer",
+  "instanceof",
+  "interface",
+  "is",
+  "keyof",
+  "let",
+  "module",
+  "namespace",
+  "never",
+  "new",
+  "null",
+  "number",
+  "object",
+  "of",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "readonly",
+  "require",
+  "return",
+  "set",
+  "static",
+  "string",
+  "super",
+  "switch",
+  "symbol",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "type",
+  "typeof",
+  "undefined",
+  "unique",
+  "unknown",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+  // C++ reserved words
+  "alignas",
+  "alignof",
+  "and",
+  "and_eq",
+  "asm",
+  "auto",
+  "bitand",
+  "bitor",
+  "bool",
+  "char",
+  "char8_t",
+  "char16_t",
+  "char32_t",
+  "co_await",
+  "co_return",
+  "co_yield",
+  "compl",
+  "concept",
+  "const_cast",
+  "consteval",
+  "constexpr",
+  "constinit",
+  "decltype",
+  "double",
+  "dynamic_cast",
+  "explicit",
+  "extern",
+  "final",
+  "float",
+  "friend",
+  "goto",
+  "inline",
+  "int",
+  "long",
+  "mutable",
+  "noexcept",
+  "not",
+  "not_eq",
+  "nullptr",
+  "operator",
+  "or",
+  "or_eq",
+  "override",
+  "register",
+  "reinterpret_cast",
+  "requires",
+  "short",
+  "signed",
+  "sizeof",
+  "static_assert",
+  "static_cast",
+  "struct",
+  "template",
+  "thread_local",
+  "typedef",
+  "typeid",
+  "typename",
+  "union",
+  "unsigned",
+  "using",
+  "virtual",
+  "volatile",
+  "wchar_t",
+  "xor",
+  "xor_eq",
+];
+
 base class AbiType uses Equality {
   children =
   | AbiPrim(name: String)
@@ -70,6 +215,20 @@ class AbiParseError(msg: String) extends Exception {
   }
 }
 
+fun normalizePrefix(prefix: String): String {
+  s = prefix;
+  while (s.endsWith("/")) {
+    !s = s.stripSuffix("/")
+  };
+  if (s.isEmpty()) {
+    ""
+  } else if (s.startsWith("/")) {
+    s
+  } else {
+    `/${s}`
+  }
+}
+
 /**
  * Reactive SKStore input directories representing an ABI document.
  *
@@ -87,26 +246,27 @@ class AbiDirs(
     context: mutable SKStore.Context,
     prefix: String = "/skbind",
   ): AbiDirs {
+    base = normalizePrefix(prefix);
     AbiDirs(
       context.mkdir(
         SKStore.UnitID::keyType,
         AbiMeta::type,
-        SKStore.DirName::create(`${prefix}/abi/meta/`),
+        SKStore.DirName::create(`${base}/abi/meta/`),
       ),
       context.mkdir(
         SKStore.SID::keyType,
         AbiFunction::type,
-        SKStore.DirName::create(`${prefix}/abi/exports/`),
+        SKStore.DirName::create(`${base}/abi/exports/`),
       ),
       context.mkdir(
         SKStore.SID::keyType,
         AbiFunction::type,
-        SKStore.DirName::create(`${prefix}/abi/imports/`),
+        SKStore.DirName::create(`${base}/abi/imports/`),
       ),
       context.mkdir(
         SKStore.SID::keyType,
         AbiTypeDef::type,
-        SKStore.DirName::create(`${prefix}/abi/types/`),
+        SKStore.DirName::create(`${base}/abi/types/`),
       ),
     )
   }
@@ -142,6 +302,9 @@ private fun writeKeyedDir<T: SKStore.File>(
 ): void {
   newKeys = mutable UnorderedSet<String>[];
   for ((k, v) in entries) {
+    if (newKeys.contains(k.value)) {
+      throw AbiParseError(`Duplicate key '${k.value}' for ${handle.dirName}`)
+    };
     newKeys.insert(k.value);
     handle.writeArray(context, k, Array[v])
   };
@@ -158,22 +321,116 @@ private fun writeKeyedDir<T: SKStore.File>(
   }
 }
 
+fun isValidSymbol(name: String): Bool {
+  if (name.isEmpty()) return false;
+  first = true;
+  for (c in name.chars()) {
+    isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    isDigit = c >= '0' && c <= '9';
+    if (first) {
+      if (!isAlpha) return false;
+      !first = false
+    } else if (!isAlpha && !isDigit) {
+      return false
+    }
+  };
+  true
+}
+
+private fun hexChar(n: Int): Char {
+  if (n < 10) Char::fromCode('0'.code() + n) else {
+    Char::fromCode('a'.code() + (n - 10))
+  }
+}
+
+private fun appendHex(out: mutable Vector<Char>, code: Int): void {
+  digits = mutable Vector<Char>[];
+  v = code;
+  if (v == 0) {
+    digits.push('0')
+  } else {
+    while (v > 0) {
+      digits.push(hexChar(v % 16));
+      !v = v / 16
+    }
+  };
+  i = digits.size() - 1;
+  while (i >= 0) {
+    out.push(digits[i]);
+    !i = i - 1
+  }
+}
+
 fun sanitizeIdent(name: String): String {
+  if (name.isEmpty()) return "_";
   out = mutable Vector<Char>[];
   first = true;
   for (c in name.chars()) {
-    ok =
-      (c >= 'a' && c <= 'z') ||
-      (c >= 'A' && c <= 'Z') ||
-      (c >= '0' && c <= '9') ||
-      c == '_';
-    if (first && c >= '0' && c <= '9') {
+    isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    isDigit = c >= '0' && c <= '9';
+    if (first && isDigit) {
       out.push('_')
     };
     !first = false;
-    out.push(if (ok) c else '_')
+    if (isAlpha || isDigit || c == '_') {
+      out.push(c)
+    } else {
+      out.push('_');
+      out.push('x');
+      appendHex(out, c.code());
+      out.push('_')
+    }
+  };
+  res = String::fromChars(out.toArray());
+  if (kReservedIdents.contains(res)) `${res}_` else res
+}
+
+fun escapeStringLiteral(s: String): String {
+  out = mutable Vector<Char>[];
+  for (c in s.chars()) {
+    c match {
+    | '\\' ->
+      out.push('\\');
+      out.push('\\')
+    | '"' ->
+      out.push('\\');
+      out.push('"')
+    | '\n' ->
+      out.push('\\');
+      out.push('n')
+    | '\r' ->
+      out.push('\\');
+      out.push('r')
+    | '\t' ->
+      out.push('\\');
+      out.push('t')
+    | '\0' ->
+      out.push('\\');
+      out.push('0')
+    | _ -> out.push(c)
+    }
   };
   String::fromChars(out.toArray())
+}
+
+fun sanitizeCommentLine(s: String): String {
+  out = mutable Vector<Char>[];
+  for (c in s.chars()) {
+    if (c == '\n' || c == '\r') {
+      out.push(' ')
+    } else {
+      out.push(c)
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun getField(o: JSON.Object, field: String, what: String): JSON.Value {
+  o.maybeGet(field) match {
+  | Some(v) -> v
+  | None() ->
+    throw AbiParseError(`Missing required field '${field}' in ${what}`)
+  }
 }
 
 private fun expectObject(v: JSON.Value, what: String): JSON.Object {
@@ -218,23 +475,28 @@ private fun parseStringArray(v: JSON.Value, what: String): Array<String> {
 
 private fun parseAbiType(v: JSON.Value): AbiType {
   o = expectObject(v, "AbiType");
-  expectString(o["kind"], "AbiType.kind") match {
-  | "primitive" -> AbiPrim(expectString(o["name"], "AbiType.name"))
+  expectString(getField(o, "kind", "AbiType"), "AbiType.kind") match {
+  | "primitive" ->
+    AbiPrim(expectString(getField(o, "name", "AbiType"), "AbiType.name"))
   | "never" -> AbiNever()
   | "apply" ->
-    name = expectString(o["name"], "AbiType.name");
-    args = expectArray(o["args"], "AbiType.args").value
+    name = expectString(getField(o, "name", "AbiType"), "AbiType.name");
+    args = expectArray(getField(o, "args", "AbiType"), "AbiType.args").value
       .toArray()
       .map(parseAbiType);
     AbiApply(name, args)
-  | "mutable" -> AbiMutable(parseAbiType(o["inner"]))
-  | "readonly" -> AbiReadonly(parseAbiType(o["inner"]))
-  | "tparam" -> AbiTparam(expectString(o["name"], "AbiType.name"))
+  | "mutable" -> AbiMutable(parseAbiType(getField(o, "inner", "AbiType")))
+  | "readonly" -> AbiReadonly(parseAbiType(getField(o, "inner", "AbiType")))
+  | "tparam" ->
+    AbiTparam(expectString(getField(o, "name", "AbiType"), "AbiType.name"))
   | "fun" ->
-    params = expectArray(o["params"], "AbiType.params").value
+    params = expectArray(
+      getField(o, "params", "AbiType"),
+      "AbiType.params",
+    ).value
       .toArray()
       .map(parseAbiType);
-    ret = parseAbiType(o["return_type"]);
+    ret = parseAbiType(getField(o, "return_type", "AbiType"));
     AbiFun(params, ret)
   | other -> throw AbiParseError(`Unknown AbiType.kind '${other}'`)
   }
@@ -243,68 +505,231 @@ private fun parseAbiType(v: JSON.Value): AbiType {
 private fun parseAbiParam(v: JSON.Value): AbiParam {
   o = expectObject(v, "AbiParam");
   AbiParam(
-    expectString(o["name"], "AbiParam.name"),
-    parseAbiType(o["type"]),
-    expectBool(o["mutable"], "AbiParam.mutable"),
+    expectString(getField(o, "name", "AbiParam"), "AbiParam.name"),
+    parseAbiType(getField(o, "type", "AbiParam")),
+    expectBool(getField(o, "mutable", "AbiParam"), "AbiParam.mutable"),
   )
 }
 
-private fun parseAbiFunction(v: JSON.Value): AbiFunction {
+private fun parseAbiFunction(
+  v: JSON.Value,
+  expectedDirection: String,
+): AbiFunction {
   o = expectObject(v, "AbiFunction");
+  symbol = expectString(
+    getField(o, "symbol", "AbiFunction"),
+    "AbiFunction.symbol",
+  );
+  if (!isValidSymbol(symbol)) {
+    throw AbiParseError(`Invalid AbiFunction.symbol '${symbol}'`)
+  };
+  skipName = expectString(
+    getField(o, "skip_name", "AbiFunction"),
+    "AbiFunction.skip_name",
+  );
+  direction = expectString(
+    getField(o, "direction", "AbiFunction"),
+    "AbiFunction.direction",
+  );
+  if (direction != "export" && direction != "import") {
+    throw AbiParseError(
+      `Invalid AbiFunction.direction '${direction}' for '${symbol}'`,
+    )
+  };
+  if (direction != expectedDirection) {
+    throw AbiParseError(
+      `AbiFunction '${symbol}' has direction '${direction}' but appears in '${expectedDirection}s'`,
+    )
+  };
+  annotations = parseStringArray(
+    getField(o, "annotations", "AbiFunction"),
+    "AbiFunction.annotations",
+  );
+  executionMode = expectString(
+    getField(o, "execution_mode", "AbiFunction"),
+    "AbiFunction.execution_mode",
+  );
+  executionMode match {
+  | "sync" -> void
+  | "async_worker" ->
+    if (direction != "export") {
+      throw AbiParseError(
+        `execution_mode 'async_worker' is only valid for exports ('${symbol}')`,
+      )
+    }
+  | "callback_async" ->
+    if (direction != "import") {
+      throw AbiParseError(
+        `execution_mode 'callback_async' is only valid for imports ('${symbol}')`,
+      )
+    }
+  | other ->
+    throw AbiParseError(
+      `Invalid AbiFunction.execution_mode '${other}' for '${symbol}'`,
+    )
+  };
+  tparams = parseStringArray(
+    getField(o, "tparams", "AbiFunction"),
+    "AbiFunction.tparams",
+  );
+  params = expectArray(
+    getField(o, "params", "AbiFunction"),
+    "AbiFunction.params",
+  ).value
+    .toArray()
+    .map(parseAbiParam);
+  returnType = parseAbiType(getField(o, "return_type", "AbiFunction"));
+  if (
+    executionMode == "callback_async" &&
+    !(returnType.unwrapModifiers() is AbiPrim("Void"))
+  ) {
+    throw AbiParseError(
+      `execution_mode 'callback_async' requires Void return type ('${symbol}')`,
+    )
+  };
   AbiFunction(
-    expectString(o["symbol"], "AbiFunction.symbol"),
-    expectString(o["skip_name"], "AbiFunction.skip_name"),
-    expectString(o["direction"], "AbiFunction.direction"),
-    parseStringArray(o["annotations"], "AbiFunction.annotations"),
-    expectString(o["execution_mode"], "AbiFunction.execution_mode"),
-    parseStringArray(o["tparams"], "AbiFunction.tparams"),
-    expectArray(o["params"], "AbiFunction.params").value
-      .toArray()
-      .map(parseAbiParam),
-    parseAbiType(o["return_type"]),
+    symbol,
+    skipName,
+    direction,
+    annotations,
+    executionMode,
+    tparams,
+    params,
+    returnType,
   )
 }
 
 private fun parseAbiTypeDef(name: String, v: JSON.Value): AbiTypeDef {
+  if (name.isEmpty()) {
+    throw AbiParseError("Empty type name in types map")
+  };
   o = expectObject(v, `AbiTypeDef(${name})`);
+  kind = expectString(
+    getField(o, "kind", `AbiTypeDef(${name})`),
+    `AbiTypeDef(${name}).kind`,
+  );
+  if (kind != "class" && kind != "base") {
+    throw AbiParseError(`Invalid AbiTypeDef(${name}).kind '${kind}'`)
+  };
   AbiTypeDef(
     name,
-    expectString(o["kind"], `AbiTypeDef(${name}).kind`),
-    expectBool(o["is_value"], `AbiTypeDef(${name}).is_value`),
-    expectBool(o["is_mutable"], `AbiTypeDef(${name}).is_mutable`),
-    expectBool(o["is_native"], `AbiTypeDef(${name}).is_native`),
-    parseStringArray(o["tparams"], `AbiTypeDef(${name}).tparams`),
-    expectArray(o["fields"], `AbiTypeDef(${name}).fields")`).value
+    kind,
+    expectBool(
+      getField(o, "is_value", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).is_value`,
+    ),
+    expectBool(
+      getField(o, "is_mutable", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).is_mutable`,
+    ),
+    expectBool(
+      getField(o, "is_native", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).is_native`,
+    ),
+    parseStringArray(
+      getField(o, "tparams", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).tparams`,
+    ),
+    expectArray(
+      getField(o, "fields", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).fields`,
+    ).value
       .toArray()
       .map(parseAbiParam),
-    parseStringArray(o["children"], `AbiTypeDef(${name}).children`),
+    parseStringArray(
+      getField(o, "children", `AbiTypeDef(${name})`),
+      `AbiTypeDef(${name}).children`,
+    ),
   )
+}
+
+private fun checkUniqueFunctions(
+  fns: Array<AbiFunction>,
+  section: String,
+): void {
+  seenSymbols = mutable UnorderedSet<String>[];
+  seenIdents = mutable UnorderedSet<String>[];
+  for (f in fns) {
+    if (seenSymbols.contains(f.symbol)) {
+      throw AbiParseError(`Duplicate symbol '${f.symbol}' in ${section}`)
+    };
+    seenSymbols.insert(f.symbol);
+    ident = sanitizeIdent(f.symbol);
+    if (seenIdents.contains(ident)) {
+      throw AbiParseError(
+        `Sanitized identifier collision '${ident}' for symbol '${
+          f.symbol
+        }' in ${section}`,
+      )
+    };
+    seenIdents.insert(ident)
+  }
 }
 
 /**
  * Parse and validate an `abi.json` (schema v1) emitted by `skc --emit-abi`.
  */
 fun parseAbiJson(raw: String): AbiDocument {
-  root = expectObject(JSON.decode(raw), "abi.json root");
-  version = expectInt(root["version"], "version");
+  decoded = try {
+    JSON.decode(raw)
+  } catch {
+  | exn -> throw AbiParseError(`Invalid JSON in abi.json: ${exn.getMessage()}`)
+  };
+  root = expectObject(decoded, "abi.json root");
+  version = expectInt(getField(root, "version", "abi.json root"), "version");
   if (version != kSupportedSchemaVersion) {
     throw AbiParseError(
       `Unsupported abi.json version: ${version} (expected ${kSupportedSchemaVersion})`,
     )
   };
-  target = expectString(root["target"], "target");
-  exports = expectArray(root["exports"], "exports").value
+  target = expectString(getField(root, "target", "abi.json root"), "target");
+  if (target.isEmpty() || target.contains("\n") || target.contains("\r")) {
+    throw AbiParseError(`Invalid target string in abi.json`)
+  };
+  exports = expectArray(
+    getField(root, "exports", "abi.json root"),
+    "exports",
+  ).value
     .toArray()
-    .map(parseAbiFunction);
-  imports = expectArray(root["imports"], "imports").value
+    .map(v -> parseAbiFunction(v, "export"));
+  checkUniqueFunctions(exports, "exports");
+
+  imports = expectArray(
+    getField(root, "imports", "abi.json root"),
+    "imports",
+  ).value
     .toArray()
-    .map(parseAbiFunction);
-  typesObj = expectObject(root["types"], "types");
+    .map(v -> parseAbiFunction(v, "import"));
+  checkUniqueFunctions(imports, "imports");
+
+  typesObj = expectObject(getField(root, "types", "abi.json root"), "types");
   typesVec = mutable Vector<AbiTypeDef>[];
+  seenTypeIdents = mutable UnorderedSet<String>[];
   for (name => defVal in typesObj.value) {
+    ident = sanitizeIdent(name);
+    if (seenTypeIdents.contains(ident)) {
+      throw AbiParseError(
+        `Sanitized type identifier collision '${ident}' for '${name}'`,
+      )
+    };
+    seenTypeIdents.insert(ident);
     typesVec.push(parseAbiTypeDef(name, defVal))
   };
   AbiDocument(AbiMeta(version, target), exports, imports, typesVec.toArray())
+}
+
+private fun validateGeneratedFilename(name: String): void {
+  if (
+    name.isEmpty() ||
+    name == "." ||
+    name == ".." ||
+    name.contains("/") ||
+    name.contains("\\") ||
+    name.contains("\0") ||
+    name.contains("..")
+  ) {
+    throw AbiParseError(`Unsafe generated filename '${name}'`)
+  }
 }
 
 /**
@@ -325,18 +750,38 @@ fun writeGeneratedFiles(
   written = mutable Vector<String>[];
   for (rawKey in dir.keys()) {
     name = SKStore.SID::keyType(rawKey).value;
+    validateGeneratedFilename(name);
     files = dir.getArrayRaw(rawKey);
     if (files.isEmpty()) continue;
+    invariant(
+      files.size() == 1,
+      `Expected unique generated file for '${name}', got ${files.size()}`,
+    );
     content = SKStore.StringFile::type(files[0]).value;
     dest = Path.join(outDir, name);
-    if (FileSystem.exists(dest) && FileSystem.readTextFile(dest) == content) {
-      continue
+    if (FileSystem.exists(dest)) {
+      if (FileSystem.isDirectory(dest)) {
+        invariant_violation(
+          `Destination '${dest}' is a directory, cannot write generated file`,
+        )
+      };
+      if (FileSystem.readTextFile(dest) == content) {
+        continue
+      }
     };
-    tmp = `${dest}.tmp.${Time.time_ns()}`;
-    FileSystem.writeTextFile(tmp, content);
-    p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
-    if (!p.success()) {
-      invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
+    tmp = `${dest}.tmp.${Time.time_ns()}.${SKStore.genSym(0)}`;
+    try {
+      FileSystem.writeTextFile(tmp, content);
+      p = System.subprocess(Array["mv", "-f", "--", tmp, dest]).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(`Failed to move '${tmp}' to '${dest}': ${p.stderr}`)
+      }
+    } catch {
+    | exn ->
+      if (FileSystem.exists(tmp)) {
+        _ = System.subprocess(Array["rm", "-f", "--", tmp])
+      };
+      throw exn
     };
     written.push(name)
   };

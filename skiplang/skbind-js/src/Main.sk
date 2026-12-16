@@ -37,13 +37,19 @@ fun main(): void {
     skipExit(1)
   };
 
-  doc = Skbind.parseAbiJson(FileSystem.readTextFile(abiPath));
-  context = SKStore.Context::create{}.mclone();
-  abiDirs = Skbind.AbiDirs::create(context);
-  out = SkbindJs.graph(context, abiDirs);
-  abiDirs.writeDocument(context, doc);
-  context.update();
-  _ = Skbind.writeGeneratedFiles(context, outDir, out);
+  try {
+    doc = Skbind.parseAbiJson(FileSystem.readTextFile(abiPath));
+    context = SKStore.Context::create{}.mclone();
+    abiDirs = Skbind.AbiDirs::create(context);
+    out = SkbindJs.graph(context, abiDirs);
+    abiDirs.writeDocument(context, doc);
+    context.update();
+    _ = Skbind.writeGeneratedFiles(context, outDir, out)
+  } catch {
+  | exn ->
+    print_error_ln(`skbind-js: ${exn.getMessage()}`);
+    skipExit(1)
+  };
   void
 }
 
