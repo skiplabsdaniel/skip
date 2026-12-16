@@ -497,7 +497,7 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     } else {
       lines.push(`      result_ = ${callExpr};`)
     };
-    lines.push("    } catch (const skbinding::SkipException& e) {");
+    lines.push("    } catch (const skbind::napi::SkipException& e) {");
     lines.push("      SetError(std::string(e.name()) + \": \" + e.what());");
     lines.push("    } catch (const std::exception& e) {");
     lines.push("      SetError(e.what());");
@@ -597,13 +597,13 @@ private fun renderNapiToJsWrap(f: Skbind.AbiFunction): String {
     callExpr = `${f.symbol}(${argVars.toArray().join(", ")})`;
     if (cRet == "void") {
       lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
+        `  skbind::napi::NatTryCatch(env, [&](Napi::Env) { ${callExpr}; });`,
       );
       lines.push("  return env.Undefined();")
     } else {
       lines.push(`  ${cRet} sk_res = {};`);
       lines.push(
-        `  skbinding::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
+        `  skbind::napi::NatTryCatch(env, [&](Napi::Env) { sk_res = ${callExpr}; });`,
       );
       lines.push("  if (env.IsExceptionPending()) {");
       lines.push("    return env.Undefined();");
@@ -715,19 +715,19 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
     lines.push(`    std::vector<napi_value> sk_args = {${jsArgs}};`);
     if (cRet == "void") {
       lines.push(
-        `    skbinding::CallJSVoidFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `    skbind::napi::CallJSVoidFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
       )
     } else if (isOptionStringType(f.returnType)) {
       lines.push(
-        `    return skbinding::CallJSNullableStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `    return skbind::napi::CallJSNullableStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
       )
     } else if (cRet == "char*") {
       lines.push(
-        `    return skbinding::CallJSStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `    return skbind::napi::CallJSStringFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
       )
     } else if (cRet == "void*") {
       lines.push(
-        `    return skbinding::CallJSNullableFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
+        `    return skbind::napi::CallJSNullableFunction(sk_env, sk_cb, "${rawSym}", sk_args);`,
       )
     } else if (f.returnType.unwrapModifiers() is Skbind.AbiPrim("Int")) {
       lines.push(
@@ -735,7 +735,7 @@ private fun renderNapiFromJsImpl(f: Skbind.AbiFunction): String {
       )
     } else {
       lines.push(
-        `    return static_cast<${cRet}>(skbinding::CallJSNumberFunction(sk_env, sk_cb, "${rawSym}", sk_args));`,
+        `    return static_cast<${cRet}>(skbind::napi::CallJSNumberFunction(sk_env, sk_cb, "${rawSym}", sk_args));`,
       )
     };
     lines.push("  } catch (...) {");
@@ -885,7 +885,7 @@ fun graph(
       writer.set(
         key,
         SKStore.StringFile(
-          `  skbinding::AddFunction(env, exports, "${Skbind.escapeStringLiteral(
+          `  skbind::napi::AddFunction(env, exports, "${Skbind.escapeStringLiteral(
             f.symbol,
           )}", Wrap_${Skbind.sanitizeIdent(f.symbol)});`,
         ),
@@ -1166,9 +1166,9 @@ fun graph(
         "#include <optional>",
         "#include <string>",
         "#include <utility>",
-        "#include \"common.h\"",
+        "#include \"skbind_napi.generated.h\"",
         "",
-        "namespace skipruntime::generated {",
+        "namespace skbind::generated {",
         "",
         "extern \"C\" {",
         "  char* sk_string_create(const char* buffer, uint32_t size);",
@@ -1277,7 +1277,7 @@ fun graph(
         "    throw Napi::TypeError::New(env, \"Argument \" + std::to_string(idx) + \" must be a string\");",
       );
       lines.push("  }");
-      lines.push("  return skbinding::ToSKString(v);");
+      lines.push("  return skbind::napi::ToSKString(v);");
       lines.push("}");
       lines.push("");
       lines.push(
@@ -1341,7 +1341,7 @@ fun graph(
       };
       lines.push("}");
       lines.push("");
-      lines.push("}  // namespace skipruntime::generated");
+      lines.push("}  // namespace skbind::generated");
       lines.push("");
       writer.set(
         SKStore.SID("tojs.generated.cc"),
@@ -1368,9 +1368,9 @@ fun graph(
         "#include <optional>",
         "#include <string>",
         "#include <vector>",
-        "#include \"common.h\"",
+        "#include \"skbind_napi.generated.h\"",
         "",
-        "namespace skipruntime::generated {",
+        "namespace skbind::generated {",
         "",
         "extern \"C\" {",
         "  uint32_t SKIP_String_byteSize(char* str);",
@@ -1514,7 +1514,7 @@ fun graph(
       };
       lines.push("}  // extern \"C\"");
       lines.push("");
-      lines.push("}  // namespace skipruntime::generated");
+      lines.push("}  // namespace skbind::generated");
       lines.push("");
       writer.set(
         SKStore.SID("fromjs.generated.cc"),
@@ -1523,7 +1523,121 @@ fun graph(
     },
   );
 
-  // Merge all 4 independently reactive file dirs into a single output ContextDir.
+  napiHeaderFileDir = abiDirs.meta.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    SKStore.DirName::create(`${base}/file/napi_header/`),
+    (_ctx, writer, _key, values) ~> {
+      meta = uniqueValue(values, "meta");
+      header = Array[
+        "// AUTO-GENERATED by skbind-js — DO NOT EDIT.",
+        `// Source target: ${meta.target}`,
+        "#ifndef SKBIND_NAPI_GENERATED_H",
+        "#define SKBIND_NAPI_GENERATED_H",
+        "",
+        "#include <napi.h>",
+        "#include <cstdint>",
+        "#include <exception>",
+        "#include <functional>",
+        "#include <string>",
+        "#include <vector>",
+        "",
+        "extern \"C\" {",
+        "  char* sk_string_create(const char* buffer, uint32_t size);",
+        "  uint32_t SKIP_String_byteSize(const char* str);",
+        "  const char* SKIP_getExceptionMessage(void* exc);",
+        "}",
+        "",
+        "namespace skbind::napi {",
+        "",
+        "struct SkipException : std::exception {",
+        "  explicit SkipException(void* exc) : m_skipException(exc) {",
+        "    if (exc != nullptr) {",
+        "      const char* msg = SKIP_getExceptionMessage(exc);",
+        "      if (msg != nullptr) {",
+        "        m_what.assign(msg, SKIP_String_byteSize(msg));",
+        "      }",
+        "    }",
+        "    if (m_what.empty()) m_what = \"Skip exception\";",
+        "  }",
+        "  const char* what() const noexcept override { return m_what.c_str(); }",
+        "  void* m_skipException;",
+        " private:",
+        "  std::string m_what;",
+        "};",
+        "",
+        "inline char* ToSKString(Napi::Value val) {",
+        "  std::string s = val.As<Napi::String>().Utf8Value();",
+        "  return sk_string_create(s.data(), static_cast<uint32_t>(s.size()));",
+        "}",
+        "",
+        "inline char* ToNullableSKString(Napi::Value val) {",
+        "  if (val.IsNull() || val.IsUndefined()) return nullptr;",
+        "  return ToSKString(val);",
+        "}",
+        "",
+        "inline std::string SKStringToStdString(const char* s) {",
+        "  if (s == nullptr) return std::string();",
+        "  return std::string(s, SKIP_String_byteSize(s));",
+        "}",
+        "",
+        "inline Napi::String FromSKString(Napi::Env env, const char* s) {",
+        "  return Napi::String::New(env, s, SKIP_String_byteSize(s));",
+        "}",
+        "",
+        "inline Napi::Value FromNullableSKString(Napi::Env env, const char* s) {",
+        "  if (s == nullptr) return env.Null();",
+        "  return FromSKString(env, s);",
+        "}",
+        "",
+        "inline void AddFunction(Napi::Env env, Napi::Object exports, const char* name, Napi::Function::Callback cb) {",
+        "  exports.Set(Napi::String::New(env, name), Napi::Function::New(env, cb));",
+        "}",
+        "",
+        "inline void NatTryCatch(Napi::Env env, const std::function<void(Napi::Env)>& fn) {",
+        "  try {",
+        "    fn(env);",
+        "  } catch (const std::exception& e) {",
+        "    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();",
+        "  }",
+        "}",
+        "",
+        "inline void CallJSVoidFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  obj.Get(name).As<Napi::Function>().Call(obj, args);",
+        "}",
+        "",
+        "inline double CallJSNumberFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  return obj.Get(name).As<Napi::Function>().Call(obj, args).As<Napi::Number>().DoubleValue();",
+        "}",
+        "",
+        "inline char* CallJSStringFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  return ToSKString(obj.Get(name).As<Napi::Function>().Call(obj, args));",
+        "}",
+        "",
+        "inline char* CallJSNullableStringFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  return ToNullableSKString(obj.Get(name).As<Napi::Function>().Call(obj, args));",
+        "}",
+        "",
+        "inline void* CallJSNullableFunction(Napi::Env env, Napi::Object obj, const char* name, const std::vector<napi_value>& args) {",
+        "  Napi::Value v = obj.Get(name).As<Napi::Function>().Call(obj, args);",
+        "  if (v.IsNull() || v.IsUndefined()) return nullptr;",
+        "  return v.As<Napi::External<void>>().Data();",
+        "}",
+        "",
+        "}  // namespace skbind::napi",
+        "",
+        "#endif  // SKBIND_NAPI_GENERATED_H",
+        "",
+      ].join("\n");
+      writer.set(
+        SKStore.SID("skbind_napi.generated.h"),
+        SKStore.StringFile(header),
+      )
+    },
+  );
+
+  // Merge all 5 independently reactive file dirs into a single output ContextDir.
   passthrough = (
     _ctx: mutable SKStore.Context,
     writer: mutable SKStore.TWriter<SKStore.SID, SKStore.StringFile>,
@@ -1539,6 +1653,7 @@ fun graph(
     Array[
       (tsFileDir, (passthrough, None())),
       (wasmFileDir, (passthrough, None())),
+      (napiHeaderFileDir, (passthrough, None())),
       (napiToJsFileDir, (passthrough, None())),
       (napiFromJsFileDir, (passthrough, None())),
     ],

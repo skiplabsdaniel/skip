@@ -241,12 +241,12 @@ fun testReactiveGraphEmitsAllTargets(): void {
       "class AsyncWorker_compute_area final : public Napi::AsyncWorker",
     ),
   );
-  T.expectTrue(tojs.contains("skbinding::NatTryCatch(env, [&](Napi::Env)"));
+  T.expectTrue(tojs.contains("skbind::napi::NatTryCatch(env, [&](Napi::Env)"));
   T.expectTrue(tojs.contains("if (env.IsExceptionPending())"));
-  T.expectTrue(tojs.contains("skbinding::ToSKString(v)"));
+  T.expectTrue(tojs.contains("skbind::napi::ToSKString(v)"));
   T.expectTrue(
     tojs.contains(
-      "skbinding::AddFunction(env, exports, \"greet\", Wrap_greet);",
+      "skbind::napi::AddFunction(env, exports, \"greet\", Wrap_greet);",
     ),
   );
 
@@ -469,6 +469,33 @@ fun testRejectsUnsupportedOptionScalarAndUnsafeFilename(): void {
   T.expectThrow(() ->
     _ = Skbind.writeGeneratedFiles(ctx2, "/tmp/skbind-bad-out", badDir)
   )
+}
+
+@test
+fun testStandaloneNapiHeaderAndPrefixFilter(): void {
+  doc = Skbind.parseAbiJson(kSampleAbiJson);
+  filtered = doc.filterPrefix("host_");
+  T.expectEq(filtered.exports.size(), 0);
+  T.expectEq(filtered.imports.size(), 2);
+
+  context = SKStore.Context::create{}.mclone();
+  abiDirs = Skbind.AbiDirs::create(context);
+  out = SkbindJs.graph(context, abiDirs);
+  abiDirs.writeDocument(context, doc);
+  context.update();
+
+  hdr = out.get(context, SKStore.SID("skbind_napi.generated.h")).value;
+  T.expectTrue(hdr.contains("namespace skbind::napi"));
+  T.expectTrue(hdr.contains("ToNullableSKString"));
+  T.expectTrue(hdr.contains("FromNullableSKString"));
+  T.expectFalse(hdr.contains("skipruntime"));
+
+  tojs = out.get(context, SKStore.SID("tojs.generated.cc")).value;
+  T.expectTrue(tojs.contains("#include \"skbind_napi.generated.h\""));
+  T.expectFalse(tojs.contains("common.h"));
+  fromjs = out.get(context, SKStore.SID("fromjs.generated.cc")).value;
+  T.expectTrue(fromjs.contains("#include \"skbind_napi.generated.h\""));
+  T.expectFalse(fromjs.contains("common.h"))
 }
 
 module end;
