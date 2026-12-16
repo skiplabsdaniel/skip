@@ -1,1 +1,1 @@
-testing 7aafa311b by fixer
+to-review 7aafa311b bench:OK skjson cjfields -19.3% (1.24x) decode_encode -5.7% (1.06x), gc minor-alloc min -4.4% (6.74 vs 7.05 ns/op) rss -0.1%
