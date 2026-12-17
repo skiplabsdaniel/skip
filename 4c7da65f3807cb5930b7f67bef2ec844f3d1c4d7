@@ -1,0 +1,3 @@
+Remove `"runtime/context_sync.c"` from `skiplang/prelude/build.sk`.
+
+With release pre-LTO enabled (`#2182`), `llvm-link` merges `context_sync.bc` into `libskip_runtime_lto.o` inside `stage1/lib/libstd.sklib`, causing every binary linked against `stage1/lib/libstd.sklib` to fail with undefined symbols `SKIP_resolve_context` and `SKIP_call_after_unlock` (referenced by `SKIP_context_sync_no_lock_v2` / `SKIP_context_sync_v2`). `context_sync.c` is only needed in `skiplang/prelude/runtime/Makefile` (non-LTO) for `stage0` bootstrap binaries, not in `prelude/build.sk`.
