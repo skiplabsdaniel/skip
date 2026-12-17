@@ -1,0 +1,6 @@
+Restrict `isPeerFrontendStage` in `skiplang/compiler/src/backend/ContextGraphPipeline.sk` to shared, non-extern-scoped peer frontends only (`frontend/<target>` or `frontend/<target>/mpa`).
+
+After #2199, frontends with an `[[extern]]` upstream are scoped per profile/binary as `frontend/<target>[/mpa]/<prof>/<bin>`. The current `isPeerFrontendStage` (`candidate.endsWith("/mpa") || candidate.contains("/mpa/")`) still matches extern-scoped frontends, so a shared or different-target frontend can accidentally clone from a binary/profile-specific extern frontend (with `kFrontendMountExternDir` and generated files specific to that binary) instead of a shared peer frontend. Check segment structure instead:
+- `parts = candidate.split("/")`
+- non-mpa: `parts.size() == 2 && parts[0] == "frontend"`
+- mpa: `parts.size() == 3 && parts[0] == "frontend" && parts[2] == "mpa"`
