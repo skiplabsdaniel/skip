@@ -1,6 +1,21 @@
-Restrict `isPeerFrontendStage` in `skiplang/compiler/src/backend/ContextGraphPipeline.sk` to shared, non-extern-scoped peer frontends only (`frontend/<target>` or `frontend/<target>/mpa`).
+Replace string-parsing peer discovery (`isPeerFrontendStage` + `knownStages()` + `stageClonePolicy()` loop in `ContextGraphPipeline.sk`) with a first-class `peerGroup` concept in `SKStore.ContextGraph`.
 
-After #2199, frontends with an `[[extern]]` upstream are scoped per profile/binary as `frontend/<target>[/mpa]/<prof>/<bin>`. The current `isPeerFrontendStage` (`candidate.endsWith("/mpa") || candidate.contains("/mpa/")`) still matches extern-scoped frontends, so a shared or different-target frontend can accidentally clone from a binary/profile-specific extern frontend (with `kFrontendMountExternDir` and generated files specific to that binary) instead of a shared peer frontend. Check segment structure instead:
-- `parts = candidate.split("/")`
-- non-mpa: `parts.size() == 2 && parts[0] == "frontend"`
-- mpa: `parts.size() == 3 && parts[0] == "frontend" && parts[2] == "mpa"`
+Why: `ContextGraph` is a brand-new API; encoding stage role/mpa/extern-scoping in opaque stage ID strings and re-parsing them with `startsWith`/`endsWith`/`contains` is fragile (e.g. `frontend/<target>[/mpa]/<prof>/<bin>` extern-scoped frontends currently leak into `isPeerFrontendStage`).
+
+Clean design:
+1. In `skiplang/prelude/src/skstore/ContextGraph.sk`:
+   - Add `class PeerCloneGroup{ group: String, rebaseAfterCommonEdits: Int = 64 } uses Equality` (or `peerGroup: ?String` + `rebaseAfterCommonEdits` on `addStage` / `addStageFun`, or `addPeerStage`).
+   - Persist `peerGroup: ?String` in `SysStageSpecFile` (`/sys/stages/`).
+   - Inside `ContextGraph` (using the pinned System Context), automatically resolve star-topology cloning per `peerGroup`:
+     - If stage `id` is already persisted in `/sys/stages/` as primary (no `ClonePolicy`), keep it primary (no cycle possible).
+     - If stage `id` is already persisted with a `ClonePolicy` whose `sourceStage` still exists in `/sys/stages/`, keep that `ClonePolicy` (updating `rebaseAfterCommonEdits` if overridden).
+     - If stage `id` is new in `group`, look up an existing primary stage in `/sys/stages/` with the same `peerGroup` (and `clonePolicy.isNone()`); if found, automatically clone from it via `ClonePolicy{ sourceStage => primaryId, rebaseAfterCommonEdits }`, otherwise register `id` as the group's primary stage using its `builder`.
+     - Stages with `peerGroup => None()` never participate in peer cloning (neither as source nor as target).
+   - Remove `stageClonePolicy()` from the public API if nothing else needs it.
+   - Update `TestContextGraph.sk` to test `peerGroup` resolution across reopened persistent `ContextGraph` instances (primary creation, second peer auto-cloning, no-op O(1) cut-off, primary re-run staying primary with zero cycles, non-grouped stages excluded, and `rebaseAfterCommonEdits` / `forceRebase`).
+2. In `skiplang/compiler/src/backend/ContextGraphPipeline.sk`:
+   - Delete `isPeerFrontendStage` and the `knownStages()`/`stageClonePolicy()` loop completely.
+   - Pass `peerGroup`:
+     - `None()` when `feHasExtern` is true (extern-scoped `frontend/<target>[/mpa]/<prof>/<bin>`),
+     - `Some(PeerCloneGroup{ group => if (config.allowModulePrivateAccess) "frontend/mpa" else "frontend", rebaseAfterCommonEdits })` for shared frontends.
+   - Keep `SKC_REBASE_AFTER` and `SKC_FORCE_REBASE=1` working cleanly (`forceRebase` when the stage resolved to cloned, or no-op / ignored on primary).
