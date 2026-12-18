@@ -47,3 +47,49 @@
 - **`azure_ai/claude-opus-5-5`** : violation RFC 3339 / JSON Schema 2020-12 sur `format: "time"` sans offset (`[HAUT]`), désaccord validateur vs `SKDate` sur `'t'` minuscule / fractions / `:60` (`[HAUT]`, confirmés dans `parser.sk:117, 186-204`), risque sur `year = 0`, sémantique `tz`/offset de `maybeGetDate`, seconde intercalaire `:60`, et lacunes de tests.
 - **`azure_ai/gpt-6-astra`** : confirmation indépendante de `format: "time"` sans offset et des secondes intercalaires `:60` impossibles, plus vérifications `Date::create(0, ...)` et `normalizeIsoForSkDate` (confirmées dans `parser.sk`).
 - **`vertex_ai/gemini-4-neon`** : confirmation indépendante des bugs `normalizeIsoForSkDate` (`.123Z`/microsecondes, `'t'` minuscule, suffixe `Z` aveugle), rollover silencieux de `maybeGetDate("2026-02-29")`, `format: "time"` sans offset, seconde intercalaire `:60`, et couverture de tests.
+
+---
+
+# Passe 2 (`8c8682f70`)
+
+- **Commit de correction analysé** : `8c8682f70`
+- **Modèles sollicités** : `azure_ai/claude-opus-5-5`, `azure_ai/gpt-6-astra`, `vertex_ai/gemini-4-neon` (HTTP 200 sur les 3 modèles)
+- **Verdict** : **Modifications requises (`reviewed`) — 2 `[MOYEN]`, 1 `[BAS]`**
+
+## Suivi des points de la passe 1
+
+| # | Point passe 1 | État passe 2 (vérifié dans le code) |
+|---|---|---|
+| 1 | Désaccord validateur RFC 3339 vs `SKDate` | **Presque corrigé** (`t`/`z`, fractions 1/3/6 chiffres, dates invalides rejetées, suffixe `Z`/`z` strict, heure-seule rejetée). **Reste la seconde intercalaire `:60`** (point #1 ci-dessous). |
+| 2 | `format: "time"` sans offset & `:60` | **Corrigé sur `time`** (offset obligatoire et `utcMinutes == 23*60+59`) ; **reste la date de fin de mois sur `date-time` avec `:60`** (point #2 ci-dessous). |
+| 3 | Grégorien proleptique (`0000`, `1900`, `2000`, `9999`) | **Corrigé** (`daysInGregorianMonth` pur + tests aux bornes). |
+| 4 | Couverture de tests | **Très améliorée** ; il manque les tests `Params` pour `:60`, `maybeGetCalendar("day")` et `-00:00` (point #3 ci-dessous). |
+
+## Points validés (passe 2 — à corriger)
+
+### 1. [MOYEN] `Validation.sk:828-863`, `Skapi.sk:703-730` : la seconde intercalaire `:60` passe la validation `date-time` mais échoue silencieusement dans `SKDate` (`parser.sk:175`)
+- **Fichiers** : `skiplang/skapi/src/Validation.sk:845`, `skiplang/skapi/src/Skapi.sk:703-730` (vérifié dans `skiplang/skdate/src/parser.sk:175`)
+- **Problème vérifié** (relevé indépendamment par Opus, GPT et Gemini) :
+  - `skiplang/skdate/src/parser.sk:175` rejette explicitement `seconds >= 60` (`if (seconds >= 60) return None();`).
+  - `normalizeRfc3339ForSkDate` recopie `:60` tel quel (`Range(11, 19)`), donc une chaîne `date-time` valide selon `format: "date-time"` (ex. `"2016-12-31T23:59:60Z"` ou `"2017-01-01T00:59:60+01:00"`) renvoie **`None()`** dans `maybeGetCalendar` et `maybeGetDate` (désaccord validateur/parseur).
+- **Correctif proposé** :
+  - Dans `normalizeRfc3339ForSkDate`, lorsque `cs[17] == '6' && cs[18] == '0'`, borner explicitement `:60` (et toute fraction éventuelle) à `:59.999` (pratique standard sans rollover sur le jour suivant, en documentant ce clamping) et ajouter des tests `maybeGetCalendar` / `maybeGetDate` pour `"2016-12-31T23:59:60Z"` et `"2017-01-01T00:59:60+01:00"` (vérifiant que la date civile est préservée sans bascule au lendemain).
+
+### 2. [MOYEN] `Validation.sk:815-819, 977-984` & `ValidationTests.sk:549` : `format: "date-time"` accepte `:60` sur un jour quelconque du mois (`"2026-12-18T23:59:60Z"`)
+- **Fichiers** : `skiplang/skapi/src/Validation.sk:815-819, 977-984`, `skiplang/skapi/tests/ValidationTests.sk:548-550`
+- **Problème vérifié** (relevé par GPT) :
+  - En RFC 3339 §5.7, une seconde intercalaire positive n'est admise qu'au dernier jour d'un mois en UTC (pas un 18 décembre). Actuellement `ValidationTests.sk:549` asserte même que `"2026-12-18T23:59:60Z"` est valide.
+- **Correctif proposé** :
+  - Pour `date-time` avec `sec == 60`, vérifier aussi que la date ajustée en UTC (après report d'offset `-1`/`0`/`+1` jour) est le dernier jour du mois (`utcDay == daysInGregorianMonth(utcYear, utcMonth)`). Remplacer le test positif par `"2016-12-31T23:59:60Z"` (+ `"2017-01-01T00:59:60+01:00"`) et ajouter un test rejetant `"2026-12-18T23:59:60Z"`. Garder `format: "time"` indépendant de la date.
+
+### 3. [BAS] Visibilité publique de `normalizeRfc3339ForSkDate` (`Validation.sk:828`) et tests `Params` manquants (`ValidationTests.sk`)
+- **Fichiers** : `skiplang/skapi/src/Validation.sk:828`, `skiplang/skapi/tests/ValidationTests.sk:594-647`
+- **Points vérifiés** :
+  1. `normalizeRfc3339ForSkDate` est exposée en `fun` publique dans `module Skapi;` (alors que tous les autres helpers de `Validation.sk` sont `private fun`) ; la garder interne (`private` dans le module si accessible depuis `Skapi.sk`, ou interne à `Params`).
+  2. Vérifié dans `skiplang/skdate/src/date.sk:55-57, 564-566` et `parser.sk:233-250` : `Calendar::parse("2024-02-29", tz)` fonctionne (`00:00:00` dans `tz`) et `"-00:00"` fonctionne (`toSeconds() == 0`), mais aucun test ne les couvre — ajouter des assertions pour `params.maybeGetCalendar("day")` (date 10 caractères) et `"2026-12-18T14:30:00-00:00"` dans `ValidationTests.sk`.
+
+## Synthèse par modèle (passe 2)
+
+- **`azure_ai/claude-opus-5-5`** : désaccord `:60` entre validateur et `SKDate` (`[MOYEN]`, confirmé à `parser.sk:175`), couverture `maybeGetCalendar("day")` / `-00:00`, visibilité publique de `normalizeRfc3339ForSkDate`.
+- **`azure_ai/gpt-6-astra`** : **date invalide pour `:60` en `date-time` (`"2026-12-18T23:59:60Z"`, `[MOYEN]`)**, gestion `:60` non testée dans `Params`, `maybeGetCalendar("day")` non testé.
+- **`vertex_ai/gemini-4-neon`** : confirmation indépendante du rejet/désaccord `:60` dans `SKDate` (`[MOYEN]`), couverture `maybeGetCalendar("day")` et `-00:00`, visibilité publique de `normalizeRfc3339ForSkDate`.
