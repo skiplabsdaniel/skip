@@ -693,8 +693,10 @@ class Params(
 
   // Parse a strict RFC 3339 `date-time` or `date` parameter as an
   // `SKDate.Calendar`, converting the parsed instant into `tz` (via
-  // `SKDate.Calendar::parse` / `deriveTimeZone`). Returns `None()` for
-  // missing/non-string values, time-only strings, or invalid Gregorian dates.
+  // `SKDate.Calendar::parse` / `deriveTimeZone`). Valid RFC 3339 leap seconds
+  // (`:60`) are clamped to `:59.999` so `SKDate` preserves the civil date
+  // without rolling over. Returns `None()` for missing/non-string values,
+  // time-only strings, or invalid Gregorian dates.
   fun maybeGetCalendar(
     name: String,
     tz: SKDate.TZKind = SKDate.utc,
