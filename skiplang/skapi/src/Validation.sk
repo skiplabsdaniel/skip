@@ -702,12 +702,33 @@ private fun isAsciiAlpha(c: Char): Bool {
   (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+private fun daysInGregorianMonth(year: Int, month: Int): Int {
+  month match {
+  | 1
+  | 3
+  | 5
+  | 7
+  | 8
+  | 10
+  | 12 ->
+    31
+  | 4
+  | 6
+  | 9
+  | 11 ->
+    30
+  | 2 ->
+    isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (isLeap) 29 else 28
+  | _ -> 0
+  }
+}
+
 private fun isStrictGregorianDate(year: Int, month: Int, day: Int): Bool {
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  d = SKDate.Date::create(year, month, day);
-  d.getYear() == year &&
-    d.getMonth().getCode() == month &&
-    d.getDayOfMonth() == day
+  month >= 1 &&
+    month <= 12 &&
+    day >= 1 &&
+    day <= daysInGregorianMonth(year, month)
 }
 
 private fun parseTwoDigits(cs: Vector<Char>, i: Int): Int {
@@ -741,11 +762,10 @@ private fun isValidDateYmd(cs: Vector<Char>): Bool {
   )
 }
 
-private fun matchesTimeSuffix(
-  cs: Vector<Char>,
-  start: Int,
-  requireTz: Bool,
-): Bool {
+// RFC 3339 `full-time` (`partial-time time-offset`): timezone offset is
+// required (`Z`/`z` or `[+-]HH:MM`), and leap second `:60` is only valid when
+// the UTC-adjusted time is `23:59`.
+private fun matchesTimeSuffix(cs: Vector<Char>, start: Int): Bool {
   n = cs.size();
   if (start + 8 > n) return false;
   if (
@@ -771,10 +791,11 @@ private fun matchesTimeSuffix(
     while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
     if (idx == fracStart) return false
   };
-  if (idx == n) {
-    !requireTz
-  } else if (idx == n - 1 && (cs[idx] == 'Z' || cs[idx] == 'z')) {
-    true
+  (offsetSign, offH, offM) = if (
+    idx == n - 1 &&
+    (cs[idx] == 'Z' || cs[idx] == 'z')
+  ) {
+    (0, 0, 0)
   } else if (
     idx + 6 == n &&
     (cs[idx] == '+' || cs[idx] == '-') &&
@@ -784,10 +805,61 @@ private fun matchesTimeSuffix(
     isAsciiDigit(cs[idx + 4]) &&
     isAsciiDigit(cs[idx + 5])
   ) {
-    parseTwoDigits(cs, idx + 1) <= 23 && parseTwoDigits(cs, idx + 4) <= 59
+    oh = parseTwoDigits(cs, idx + 1);
+    om = parseTwoDigits(cs, idx + 4);
+    if (oh > 23 || om > 59) return false;
+    (if (cs[idx] == '+') 1 else -1, oh, om)
   } else {
-    false
-  }
+    return false
+  };
+  if (sec == 60) {
+    utcMinutes =
+      ((hour * 60 + minute - offsetSign * (offH * 60 + offM)) % 1440 + 1440) %
+      1440;
+    if (utcMinutes != 23 * 60 + 59) return false
+  };
+  true
+}
+
+// Validate a strict RFC 3339 `date` (`YYYY-MM-DD`) or `date-time` and normalize
+// it for `SKDate`'s parser: uppercase `'T'`, fractional seconds normalized to
+// exactly 3 digits (millisecond precision), and trailing `Z`/`z` rewritten to
+// `+00:00` only in timezone position.
+fun normalizeRfc3339ForSkDate(s: String): ?String {
+  cs = s.chars();
+  n = cs.size();
+  if (n == 10) {
+    return if (isValidDateYmd(cs)) Some(s) else None()
+  };
+  if (
+    n < 20 ||
+    !isValidDateYmd(cs) ||
+    !(cs[10] == 'T' || cs[10] == 't') ||
+    !matchesTimeSuffix(cs, 11)
+  ) {
+    return None()
+  };
+  out = mutable Vector<Char>[];
+  for (i in Range(0, 10)) out.push(cs[i]);
+  out.push('T');
+  for (i in Range(11, 19)) out.push(cs[i]);
+  idx = 19;
+  if (idx < n && cs[idx] == '.') {
+    !idx = idx + 1;
+    fracStart = idx;
+    while (idx < n && isAsciiDigit(cs[idx])) !idx = idx + 1;
+    fracLen = idx - fracStart;
+    out.push('.');
+    out.push(cs[fracStart]);
+    out.push(if (fracLen >= 2) cs[fracStart + 1] else '0');
+    out.push(if (fracLen >= 3) cs[fracStart + 2] else '0');
+  };
+  if (idx == n - 1 && (cs[idx] == 'Z' || cs[idx] == 'z')) {
+    for (c in "+00:00".chars()) out.push(c)
+  } else {
+    for (i in Range(idx, n)) out.push(cs[i])
+  };
+  Some(String::fromChars(out.toArray()))
 }
 
 private fun isValidIpv4(s: String): Bool {
@@ -901,14 +973,14 @@ private fun matchesFormat(fmt: String, s: String): Bool {
   | "date" ->
     cs = s.chars();
     cs.size() == 10 && isValidDateYmd(cs)
-  | "time" -> matchesTimeSuffix(s.chars(), 0, false)
+  | "time" -> matchesTimeSuffix(s.chars(), 0)
   | "date-time" ->
-    // RFC 3339 check backed by SKDate Gregorian calendar validation.
+    // RFC 3339 date-time validation (strict proleptic Gregorian calendar).
     cs = s.chars();
     cs.size() >= 20 &&
       isValidDateYmd(cs) &&
       (cs[10] == 'T' || cs[10] == 't') &&
-      matchesTimeSuffix(cs, 11, true)
+      matchesTimeSuffix(cs, 11)
   | "ipv4" -> isValidIpv4(s)
   | "ipv6" -> isValidIpv6(s)
   | _ -> true

@@ -691,34 +691,42 @@ class Params(
     }
   }
 
-  private static fun normalizeIsoForSkDate(s: String): String {
-    if (s.endsWith("Z")) {
-      s.stripSuffix("Z") + "+00:00"
-    } else if (s.endsWith("z")) {
-      s.stripSuffix("z") + "+00:00"
-    } else {
-      s
-    }
-  }
-
+  // Parse a strict RFC 3339 `date-time` or `date` parameter as an
+  // `SKDate.Calendar`, converting the parsed instant into `tz` (via
+  // `SKDate.Calendar::parse` / `deriveTimeZone`). Returns `None()` for
+  // missing/non-string values, time-only strings, or invalid Gregorian dates.
   fun maybeGetCalendar(
     name: String,
     tz: SKDate.TZKind = SKDate.utc,
   ): ?SKDate.Calendar {
     this.maybeGetString(name).flatMap(s ->
-      SKDate.Calendar::parse(static::normalizeIsoForSkDate(s), tz)
+      normalizeRfc3339ForSkDate(s).flatMap(norm ->
+        try {
+          SKDate.Calendar::parse(norm, tz)
+        } catch {
+        | _ -> None()
+        }
+      )
     )
   }
 
+  // Parse a strict RFC 3339 `date` (`YYYY-MM-DD`) or `date-time` parameter as
+  // an `SKDate.Date` (preserving the date component in the input string's own
+  // timezone offset when a `date-time` is given, or UTC when `Z`). Returns
+  // `None()` for missing/non-string values, time-only strings, or invalid
+  // Gregorian dates (no silent rollover).
   fun maybeGetDate(name: String): ?SKDate.Date {
     this.maybeGetString(name).flatMap(s ->
-      SKDate.parseFullDate(
-        static::normalizeIsoForSkDate(s),
-        SKDate.utc,
-      ).flatMap(e ->
-        e match {
-        | d @ SKDate.Date _ -> Some(d)
-        | c @ SKDate.Calendar _ -> Some(c.date)
+      normalizeRfc3339ForSkDate(s).flatMap(norm ->
+        try {
+          SKDate.parseFullDate(norm, SKDate.utc).flatMap(e ->
+            e match {
+            | d @ SKDate.Date _ -> Some(d)
+            | c @ SKDate.Calendar _ -> Some(c.date)
+            | _ -> None()
+            }
+          )
+        } catch {
         | _ -> None()
         }
       )
