@@ -93,3 +93,23 @@
 - **`azure_ai/claude-opus-5-5`** : désaccord `:60` entre validateur et `SKDate` (`[MOYEN]`, confirmé à `parser.sk:175`), couverture `maybeGetCalendar("day")` / `-00:00`, visibilité publique de `normalizeRfc3339ForSkDate`.
 - **`azure_ai/gpt-6-astra`** : **date invalide pour `:60` en `date-time` (`"2026-12-18T23:59:60Z"`, `[MOYEN]`)**, gestion `:60` non testée dans `Params`, `maybeGetCalendar("day")` non testé.
 - **`vertex_ai/gemini-4-neon`** : confirmation indépendante du rejet/désaccord `:60` dans `SKDate` (`[MOYEN]`), couverture `maybeGetCalendar("day")` et `-00:00`, visibilité publique de `normalizeRfc3339ForSkDate`.
+
+---
+
+# Passe 3 (`cc1b6f2f0`)
+
+- **Commit de correction analysé** : `cc1b6f2f0`
+- **Modèles sollicités** : `azure_ai/claude-opus-5-5`, `azure_ai/gpt-6-astra`, `vertex_ai/gemini-4-neon` (HTTP 200 sur les 3 modèles)
+- **Verdict** : **Approuvé à l'unanimité (`to-clean`) — aucun point bloquant.**
+
+## Vérification des points de la passe 2
+
+1. **Clamping `:60` -> `:59.999` (`Validation.sk:888-908`, `Skapi.sk:696-699`)** : **Corrigé** — `isLeapSec` consomme d'éventuelles fractions (`.500`, etc.) et émet `59.999` en conservant le fuseau ; documenté et testé sur `"2016-12-31T23:59:60Z"` et `"2017-01-01T00:59:60+01:00"` (`maybeGetCalendar` -> UTC `2016-12-31 23:59:59.999`, `maybeGetDate` -> `2016-12-31` / `2017-01-01` sans rollover).
+2. **Fin de mois UTC pour `:60` en `date-time` (`Validation.sk:765-791, 849-858, 1029-1047`)** : **Corrigé** — `isUtcMonthEnd` contrôle la date ajustée en UTC après report `dayDelta`, rejette `"2026-12-18T23:59:60Z"` (et `"2016-12-30T22:59:60-01:00"`), accepte les fins de mois UTC (`2016-12-31`, `2017-01-01+01:00`, `2016-02-29`, `2015-02-28`, `0000-01-01+01:00`) ; `format: "time"` reste indépendant de la date.
+3. **Visibilité & tests (`Validation.sk:868`, `ValidationTests.sk:583-678`)** : **Corrigé** — `normalizeRfc3339ForSkDate` passé en `private fun` ; tests ajoutés pour `maybeGetCalendar("day")` (date 10 caractères) et `"-00:00"`.
+
+## Synthèse par modèle (passe 3)
+
+- **`azure_ai/claude-opus-5-5`** : Approuvé (tous les points passe 2 corrigés, aucun point bloquant).
+- **`azure_ai/gpt-6-astra`** : Approuvé (arithmétique de report UTC et clamping validés, aucun finding résiduel).
+- **`vertex_ai/gemini-4-neon`** : Approuvé (les 3 constats passe 2 proprement corrigés, prêt pour nettoyage/PR).
