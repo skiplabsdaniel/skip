@@ -525,4 +525,44 @@ fun testSkapiValidationReviewEdgeCases(): void {
   )
 }
 
+@test
+fun testSkapiSkDateFormatsAndTypedParams(): void {
+  // Real Gregorian leap-year validation via SKDate for `date` and `date-time`.
+  dateSchema = Skapi.Schema::string{format => Some("date")};
+  T.expectTrue(dateSchema.validate(JSON.String("2024-02-29")).isEmpty());
+  T.expectEq(dateSchema.validate(JSON.String("2026-02-29")).size(), 1);
+  T.expectEq(dateSchema.validate(JSON.String("2026-04-31")).size(), 1);
+
+  dtSchema = Skapi.Schema::string{format => Some("date-time")};
+  T.expectTrue(
+    dtSchema.validate(JSON.String("2024-02-29T12:00:00Z")).isEmpty(),
+  );
+  T.expectEq(dtSchema.validate(JSON.String("2026-02-29T12:00:00Z")).size(), 1);
+
+  timeSchema = Skapi.Schema::string{format => Some("time")};
+  T.expectTrue(timeSchema.validate(JSON.String("14:30:00")).isEmpty());
+  T.expectTrue(timeSchema.validate(JSON.String("14:30:00.500Z")).isEmpty());
+  T.expectEq(timeSchema.validate(JSON.String("25:00:00")).size(), 1);
+
+  // Typed Params::maybeGetDate / maybeGetCalendar helpers.
+  params = Skapi.Params(
+    Map[
+      "day" => JSON.String("2024-02-29"),
+      "ts" => JSON.String("2026-12-18T14:30:00Z"),
+    ],
+  );
+  T.expectEq(
+    params.maybeGetDate("day"),
+    Some(SKDate.Date::create(2024, 2, 29)),
+  );
+  T.expectEq(
+    params.maybeGetDate("ts"),
+    Some(SKDate.Date::create(2026, 12, 18)),
+  );
+  cal = params.maybeGetCalendar("ts").fromSome();
+  T.expectEq(cal.date, SKDate.Date::create(2026, 12, 18));
+  T.expectEq(cal.time.getHours(), 14);
+  T.expectEq(cal.time.getMinutes(), 30)
+}
+
 module end;
